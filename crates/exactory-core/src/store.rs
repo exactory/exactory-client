@@ -406,6 +406,10 @@ impl FileLockGuard {
     pub fn from_locked_file(file: File) -> Self {
         Self(file)
     }
+
+    pub fn try_clone_file(&self) -> io::Result<File> {
+        self.0.try_clone()
+    }
 }
 
 impl Drop for FileLockGuard {
@@ -487,6 +491,10 @@ impl StoreSnapshot {
     }
 
     #[must_use]
+    pub fn records_of_kind(&self, kind: &str) -> Option<&BTreeMap<String, StoredRecord>> {
+        self.records.get(kind)
+    }
+
     pub fn list_kind(&self, kind: &str) -> BTreeMap<String, Value> {
         self.records
             .get(kind)
@@ -518,16 +526,26 @@ impl StoreSnapshot {
 #[derive(Debug, Clone)]
 pub struct StoreTx {
     records: BTreeMap<String, BTreeMap<String, StoredRecord>>,
+    events: Vec<StoreEvent>,
     changes: Vec<StoreChange>,
 }
 
 impl StoreTx {
+    #[must_use]
+    pub fn events(&self) -> &[StoreEvent] {
+        &self.events
+    }
+
     #[must_use]
     pub fn get_record(&self, kind: &str, key: &str) -> Option<&Value> {
         self.records.get(kind)?.get(key).map(|r| &r.value)
     }
 
     #[must_use]
+    pub fn records_of_kind(&self, kind: &str) -> Option<&BTreeMap<String, StoredRecord>> {
+        self.records.get(kind)
+    }
+
     pub fn list_kind(&self, kind: &str) -> BTreeMap<String, Value> {
         self.records
             .get(kind)
@@ -1435,6 +1453,7 @@ impl ResearchStore {
 
         let mut tx = StoreTx {
             records: snapshot.records.clone(),
+            events: snapshot.events.clone(),
             changes: Vec::new(),
         };
         let result = apply(&mut tx, next_revision)?;
@@ -1893,6 +1912,36 @@ mod tests {
             payload_conflict,
             Err(CoreError::Validation(msg)) if msg.starts_with("request_id_conflict:")
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn file_lock_guard_explicitly_unlocks_even_with_live_duplicated_descriptor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let lock_path = dir.path().join("explicit-unlock.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        file.lock()?;
+        let guard = FileLockGuard::from_locked_file(file);
+        // Retain a duplicated descriptor (modeling a forked child inheriting the open fd).
+        let retained_dup = guard.try_clone_file()?;
+
+        // While the guard is held, an independently opened descriptor cannot acquire the lock.
+        let probe_while_held = OpenOptions::new().read(true).write(true).open(&lock_path)?;
+        assert!(probe_while_held.try_lock().is_err());
+
+        // Drop the owning guard while keeping `retained_dup` alive; explicit unlock must release
+        // the advisory lock immediately so an independently opened descriptor succeeds.
+        drop(guard);
+        let probe_after_drop = OpenOptions::new().read(true).write(true).open(&lock_path)?;
+        probe_after_drop.try_lock()?;
+        let _ = probe_after_drop.unlock();
+        drop(retained_dup);
         Ok(())
     }
 }

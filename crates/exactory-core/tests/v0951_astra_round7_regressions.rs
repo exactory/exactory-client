@@ -1549,6 +1549,13 @@ async fn round7_p1_1_p1_2_p1_3_prespawn_staged_reconcile_confinement_and_log_tam
             .as_u64()
             .ok_or("rev")?;
 
+        let bind_dig = store
+            .load_snapshot()?
+            .get_record("execution_binding", "adm-1")
+            .and_then(|r| r.get("binding_digest"))
+            .and_then(Value::as_str)
+            .ok_or("bind_dig")?
+            .to_string();
         let run_dir = ws.join("research/runs/run-pre");
         fs::create_dir_all(run_dir.join("work"))?;
         write_atomic_bytes(&run_dir.join("stdout"), b"", false)?;
@@ -1560,6 +1567,8 @@ async fn round7_p1_1_p1_2_p1_3_prespawn_staged_reconcile_confinement_and_log_tam
                 json!({
                     "id": "adm-1",
                     "admission_id": "adm-1",
+                    "cycle_id": "cyc-1",
+                    "binding_digest": bind_dig,
                     "run_id": "run-pre",
                     "generation_id": "gen-v2-1",
                     "status": "claimed",
@@ -1580,14 +1589,39 @@ async fn round7_p1_1_p1_2_p1_3_prespawn_staged_reconcile_confinement_and_log_tam
         assert_eq!(prev_v2["preview"]["status"], json!("reconciled"));
         assert_eq!(prev_v2["preview"]["interrupted_stage"], json!("staged"));
 
-        // Downgrade to legacy protocol_version: 1 -> conservatively classifies "spawned"!
+        // Legacy protocol_version: 1 admission (without v2 layout_version) -> conservatively classifies "spawned"!
         rev = store.mutate("test.seed_v1_legacy", json!({}), rev, "seed-v1", |tx| {
+            let v1_bind = json!({
+                "admission_id": "adm-1-v1",
+                "cycle_id": "cyc-1",
+                "script": script_rel,
+                "backend": "local"
+            });
+            let v1_dig = exactory_core::store::compute_canonical_digest(&v1_bind)?;
+            let mut v1_bind_rec = v1_bind;
+            v1_bind_rec["id"] = json!("adm-1-v1");
+            v1_bind_rec["binding_digest"] = json!(v1_dig);
+            tx.put_record(
+                "execution_admission",
+                "adm-1-v1",
+                json!({
+                    "id": "adm-1-v1",
+                    "admission_id": "adm-1-v1",
+                    "cycle_id": "cyc-1",
+                    "script": script_rel,
+                    "backend": "local",
+                    "binding_digest": v1_dig
+                }),
+            )?;
+            tx.put_record("execution_binding", "adm-1-v1", v1_bind_rec)?;
             tx.put_record(
                 "execution_prelaunch",
-                "adm-1",
+                "adm-1-v1",
                 json!({
-                    "id": "adm-1",
-                    "admission_id": "adm-1",
+                    "id": "adm-1-v1",
+                    "admission_id": "adm-1-v1",
+                    "cycle_id": "cyc-1",
+                    "binding_digest": v1_dig,
                     "run_id": "run-pre",
                     "generation_id": "gen-v1-1",
                     "status": "claimed",
@@ -1600,7 +1634,7 @@ async fn round7_p1_1_p1_2_p1_3_prespawn_staged_reconcile_confinement_and_log_tam
             .ok_or("rev")?;
         let prev_v1 = preview_reconcile_experiment_run(
             &ws,
-            json!({"admission_id": "adm-1"}),
+            json!({"admission_id": "adm-1-v1"}),
             rev,
             "prev-v1",
         )?;
@@ -1639,6 +1673,22 @@ async fn round7_p1_1_p1_2_p1_3_prespawn_staged_reconcile_confinement_and_log_tam
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
+        rev = bind_experiment_run_request(
+            &ws,
+            &make_bind_req("adm-sym", "cyc-1", script_rel, "local"),
+            rev,
+            "bind-sym",
+            false,
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        let sym_bind_dig = store
+            .load_snapshot()?
+            .get_record("execution_binding", "adm-sym")
+            .and_then(|r| r.get("binding_digest"))
+            .and_then(Value::as_str)
+            .ok_or("sym_bind_dig")?
+            .to_string();
         fs::create_dir_all(ws.join("research/runs"))?;
         symlink(&outside, ws.join("research/runs/run-sym"))?;
         rev = store.mutate("test.seed_sym", json!({}), rev, "seed-sym", |tx| {
@@ -1648,6 +1698,8 @@ async fn round7_p1_1_p1_2_p1_3_prespawn_staged_reconcile_confinement_and_log_tam
                 json!({
                     "id": "adm-sym",
                     "admission_id": "adm-sym",
+                    "cycle_id": "cyc-1",
+                    "binding_digest": sym_bind_dig,
                     "run_id": "run-sym",
                     "generation_id": "gen-sym-1",
                     "status": "claimed",

@@ -1681,88 +1681,243 @@ fn round5_p0_6_problem_v7_strict_author_lineage_blocking_objections_duplicates_a
         "duplicate/conflicting claim review entries must fail closed"
     );
 
-    // (e) Native result support_ref binding: mismatched statement AND counterexample outcome refused;
-    // exact proved statement accepted!
+    // (e) Native result support_ref binding: mismatched statement, counterexample outcome, AND
+    // linkless v2 cross-family acceptance refused; exact proved statement WITH authenticated
+    // review lineage accepted! (Astra Round 19 P0-1)
     let ws2 = tempdir()?;
-    let rev2 = init_problem_with_openai_route(ws2.path(), Some(clean_google_prov))?;
+    let mut rev2 = init_problem_with_openai_route(ws2.path(), Some(clean_google_prov))?;
     let store2 = ResearchStore::open(ws2.path(), false)?;
     let artifacts2 = store2.build_artifact_store();
     let cur_key = compute_canonical_digest(&json!({"attack_root": "/a", "objective_id": "obj-1"}))?;
-    let _ = store2.mutate("test.seed_native_claims", json!({}), rev2, "req-sn", |tx| {
-        let mk_v2_item = |ob_id: &str, ck_id: &str, acc_id: &str, statement: &str, outcome: &str|
-         -> Result<(Value, Value, Value), Box<dyn std::error::Error>> {
-            let claim = json!({
-                "statement": statement,
-                "quantifiers": ["forall n >= 1"],
-                "assumption_ids": [],
-                "proof_policy": "reviewed",
-                "scope": {"kind": "named", "name": "round5_p06"}
-            });
-            let cid = exactory_core::math_search::compute_claim_identity(&claim)?;
-            let cand = json!({
-                "outcome": outcome,
+    let cur_key_linkless =
+        compute_canonical_digest(&json!({"attack_root": "/a-linkless", "objective_id": "obj-ll"}))?;
+    let mk_v2_item = |ob_id: &str,
+                      ck_id: &str,
+                      acc_id: &str,
+                      statement: &str,
+                      outcome: &str|
+     -> Result<(Value, Value, Value), Box<dyn std::error::Error>> {
+        let claim = json!({
+            "statement": statement,
+            "quantifiers": ["forall n >= 1"],
+            "assumption_ids": [],
+            "proof_policy": "reviewed",
+            "scope": {"kind": "named", "name": "round5_p06"}
+        });
+        let cid = exactory_core::math_search::compute_claim_identity(&claim)?;
+        let cand = json!({
+            "outcome": outcome,
+            "claim_identity": cid,
+            "classification": "analytical",
+            "standard": "reviewed",
+            "dependency_ids": []
+        });
+        let cdig = compute_canonical_digest(&cand)?;
+        let ck_sha = compute_canonical_digest(&json!({"id": ck_id, "cdig": cdig}))?;
+        Ok((
+            json!({"id": ob_id, "status": "accepted", "proof_policy": "reviewed", "claim": claim}),
+            json!({
+                "id": ck_id,
+                "obligation_id": ob_id,
+                "kind": "proof",
+                "claim": claim,
                 "claim_identity": cid,
+                "checkpoint_sha256": ck_sha,
+                "result_candidate": cand,
+                "result_candidate_digest": cdig
+            }),
+            json!({
+                "id": acc_id,
+                "obligation_id": ob_id,
+                "checkpoint_id": ck_id,
+                "status": "accepted",
+                "outcome": outcome,
                 "classification": "analytical",
                 "standard": "reviewed",
-                "dependency_ids": []
-            });
-            let cdig = compute_canonical_digest(&cand)?;
-            let ck_sha = compute_canonical_digest(&json!({"id": ck_id, "cdig": cdig}))?;
-            Ok((
-                json!({"id": ob_id, "status": "accepted", "proof_policy": "reviewed", "claim": claim}),
-                json!({
-                    "id": ck_id,
-                    "obligation_id": ob_id,
-                    "kind": "proof",
-                    "claim": claim,
-                    "claim_identity": cid,
-                    "checkpoint_sha256": ck_sha,
-                    "result_candidate": cand,
-                    "result_candidate_digest": cdig
-                }),
-                json!({
-                    "id": acc_id,
-                    "obligation_id": ob_id,
-                    "checkpoint_id": ck_id,
-                    "status": "accepted",
-                    "outcome": outcome,
-                    "classification": "analytical",
-                    "standard": "reviewed",
-                    "witness_eligible": true,
-                    "dependency_ids": [],
-                    "claim": claim,
-                    "claim_identity": cid,
-                    "checkpoint_sha256": ck_sha,
-                    "result_candidate_digest": cdig,
-                    "independence_standing": "cross_family_attested",
-                    "isolation_assurance_tier": "harness_constructed_http_wire"
-                }),
-            ))
-        };
-        let (ob_exact, ck_exact, acc_exact) = mk_v2_item(
-            "obligation-000001",
-            "ck-exact",
-            "acc-exact",
-            stmt_text,
-            "proof",
-        )
-        .map_err(|e| exactory_core::error::CoreError::Validation(e.to_string()))?;
-        let (ob_diff, ck_diff, acc_diff) = mk_v2_item(
-            "obligation-000002",
-            "ck-diff",
-            "acc-diff",
-            "Completely unrelated theorem Z.",
-            "proof",
-        )
-        .map_err(|e| exactory_core::error::CoreError::Validation(e.to_string()))?;
-        let (ob_cex, ck_cex, acc_cex) = mk_v2_item(
-            "obligation-000003",
-            "ck-cex",
-            "acc-cex",
-            stmt_text,
-            "counterexample",
-        )
-        .map_err(|e| exactory_core::error::CoreError::Validation(e.to_string()))?;
+                "witness_eligible": true,
+                "dependency_ids": [],
+                "claim": claim,
+                "claim_identity": cid,
+                "checkpoint_sha256": ck_sha,
+                "result_candidate_digest": cdig,
+                "independence_standing": "cross_family_attested",
+                "isolation_assurance_tier": "harness_constructed_http_wire"
+            }),
+        ))
+    };
+    let (ob_exact, mut ck_exact, mut acc_exact) = mk_v2_item(
+        "obligation-000001",
+        "checkpoint-exact",
+        "acc-exact",
+        stmt_text,
+        "proof",
+    )?;
+    let (ob_diff, ck_diff, acc_diff) = mk_v2_item(
+        "obligation-000002",
+        "checkpoint-diff",
+        "acc-diff",
+        "Completely unrelated theorem Z.",
+        "proof",
+    )?;
+    let (ob_cex, ck_cex, acc_cex) = mk_v2_item(
+        "obligation-000003",
+        "checkpoint-cex",
+        "acc-cex",
+        stmt_text,
+        "counterexample",
+    )?;
+    let (ob_ll, ck_ll, acc_ll) = mk_v2_item(
+        "obligation-000001",
+        "checkpoint-linkless",
+        "acc-linkless",
+        stmt_text,
+        "proof",
+    )?;
+    // Genuine authenticated review lineage for acc-exact via real create_review_assignment + record_review_run.
+    let contract_na1 = json!({
+        "root_obligation": "obligation-000001",
+        "proof_policy": "reviewed",
+        "original_claim": ob_exact["claim"]
+    });
+    let contract_na1_dig = compute_canonical_digest(&contract_na1)?;
+    let pkt_exact = json!({
+        "id": "checkpoint-exact",
+        "obligation_id": "obligation-000001",
+        "kind": "proof",
+        "claim": ob_exact["claim"],
+        "result_candidate": ck_exact["result_candidate"]
+    });
+    let ck_exact_sha = compute_canonical_digest(&pkt_exact)?;
+    let out_exact = json!({
+        "decision": "approve",
+        "objective_id": "obj-1",
+        "contract_digest": contract_na1_dig,
+        "target_id": "checkpoint-exact",
+        "packet_sha256": ck_exact_sha,
+        "checkpoint_sha256": ck_exact_sha,
+        "reviewer_id": "rev-r5-exact",
+        "blocking_objections": [],
+        "findings": {"openness": {"outcome": "supported_open"}}
+    });
+    let out_exact_ref = artifacts2.put_bytes(
+        exactory_core::store::encode_canonical_json(&out_exact)?.as_bytes(),
+        "application/json",
+    )?;
+    rev2 = create_review_assignment(
+        ws2.path(),
+        json!({
+            "id": "asg-r5-exact",
+            "dossier_id": "checkpoint-exact",
+            "role": "result",
+            "route_id": "route-openai",
+            "reviewer_id": "rev-r5-exact",
+            "author_id": "author-1",
+            "context": {
+                "objective_id": "obj-1",
+                "contract_digest": contract_na1_dig,
+                "target_id": "checkpoint-exact",
+                "packet_sha256": ck_exact_sha,
+                "checkpoint_sha256": ck_exact_sha,
+                "native_packet": pkt_exact
+            }
+        }),
+        rev2,
+        "req-asg-r5-exact",
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    rev2 = record_review_run(
+        ws2.path(),
+        json!({
+            "id": "run-r5-exact",
+            "assignment_id": "asg-r5-exact",
+            "route_id": "route-openai",
+            "status": "completed",
+            "output": out_exact_ref,
+            "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+            "context_evidence": {
+                "input_verified": true,
+                "context_provenance": "harness_constructed_http_wire",
+                "excluded_sources": EXCLUDED_SOURCES,
+                "tool_calls_count": 0,
+                "compaction_detected": false,
+                "canary_clean": true,
+                "email_leak_clean": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire"
+            }
+        }),
+        rev2,
+        "req-run-r5-exact",
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    ck_exact["checkpoint_sha256"] = json!(ck_exact_sha);
+    acc_exact["checkpoint_sha256"] = json!(ck_exact_sha);
+    acc_exact["review_assignment_id"] = json!("asg-r5-exact");
+    acc_exact["acceptance_policy_version"] = json!(2);
+    acc_exact["attestation_invocation_id"] = json!("run-r5-exact");
+    acc_exact["attestation_output_digest"] = json!(out_exact_ref.sha256);
+    let mut deliv_proj = serde_json::Map::new();
+    for key in [
+        "id",
+        "checkpoint_id",
+        "obligation_id",
+        "outcome",
+        "classification",
+        "standard",
+        "status",
+        "claims_openness",
+        "evidence_digests",
+        "dependency_ids",
+        "route_id",
+        "claim_identity",
+        "checkpoint_sha256",
+        "result_candidate_digest",
+        "acceptance_policy_version",
+        "formal_target",
+        "formal_semantics",
+        "formal_correspondence_standing",
+        "formal_correspondence_attestation_digest",
+        "review_id",
+        "review_assignment_id",
+        "attestation_invocation_id",
+        "attestation_output_digest",
+    ] {
+        if let Some(val) = acc_exact.get(key)
+            && !val.is_null()
+        {
+            deliv_proj.insert(key.to_string(), val.clone());
+        }
+    }
+    let exact_deliv_dig = compute_canonical_digest(&Value::Object(deliv_proj))?;
+    let exact_link_key = compute_canonical_digest(&json!({
+        "attack_root": "/a",
+        "objective_id": "obj-1",
+        "acceptance_id": "acc-exact"
+    }))?;
+    let _ = store2.mutate("test.seed_native_claims", json!({}), rev2, "req-sn", |tx| {
+        tx.put_record(
+            "native_acceptance_review",
+            &exact_link_key,
+            json!({
+                "attack_root": "/a",
+                "objective_id": "obj-1",
+                "acceptance_id": "acc-exact",
+                "checkpoint_id": "checkpoint-exact",
+                "delivered_acceptance_digest": exact_deliv_dig,
+                "review": {
+                    "assignment_id": "asg-r5-exact",
+                    "invocation_id": "run-r5-exact",
+                    "output_digest": out_exact_ref.sha256,
+                    "reviewer_id": "rev-r5-exact",
+                    "checkpoint_sha256": ck_exact_sha,
+                    "contract_digest": contract_na1_dig,
+                    "strict_envelope": true,
+                    "acceptance_policy_version": 2,
+                    "summary_policy_version": 2
+                }
+            }),
+        )?;
         tx.put_record(
             "native_attempt",
             "na-1",
@@ -1772,11 +1927,7 @@ fn round5_p0_6_problem_v7_strict_author_lineage_blocking_objections_duplicates_a
                 "summary_policy_version": 2,
                 "attack_root": "/a",
                 "objective_id": "obj-1",
-                "contract": {
-                    "root_obligation": "obligation-000001",
-                    "proof_policy": "reviewed",
-                    "original_claim": ob_exact["claim"]
-                },
+                "contract": contract_na1,
                 "state": {
                     "proof_status": "open",
                     "execution_status": "active",
@@ -1797,6 +1948,43 @@ fn round5_p0_6_problem_v7_strict_author_lineage_blocking_objections_duplicates_a
             "native_attempt_current",
             &cur_key,
             json!({"native_attempt_digest": "na-1"}),
+        )?;
+        // Negative control retained from Round 19 P0-1: linkless v2 cross-family native attempt
+        // without authenticated review lineage MUST fail closed.
+        tx.put_record(
+            "native_attempt",
+            "na-linkless",
+            json!({
+                "id": "na-linkless",
+                "schema_version": 1,
+                "summary_policy_version": 2,
+                "attack_root": "/a-linkless",
+                "objective_id": "obj-ll",
+                "contract": {
+                    "root_obligation": "obligation-000001",
+                    "proof_policy": "reviewed",
+                    "original_claim": ob_ll["claim"]
+                },
+                "state": {
+                    "proof_status": "open",
+                    "execution_status": "active",
+                    "witness_mode": "strict_v2",
+                    "root_resolution_eligible": false,
+                    "root_resolution_outcome": null,
+                    "root_witness_kind": null,
+                    "root_witness_acceptance_ids": [],
+                    "root_witness_route_ids": []
+                },
+                "obligations": [ob_ll],
+                "routes": [],
+                "checkpoints": [ck_ll],
+                "acceptances": [acc_ll]
+            }),
+        )?;
+        tx.put_record(
+            "native_attempt_current",
+            &cur_key_linkless,
+            json!({"native_attempt_digest": "na-linkless"}),
         )?;
         Ok(json!({}))
     })?;
@@ -1833,10 +2021,14 @@ fn round5_p0_6_problem_v7_strict_author_lineage_blocking_objections_duplicates_a
         validate_auxiliary_claims(&make_res_aux("acc-cex"), &snap2, &artifacts2).is_err(),
         "counterexample native acceptance must be refused as proof support"
     );
+    let err_ll = validate_auxiliary_claims(&make_res_aux("acc-linkless"), &snap2, &artifacts2)
+        .err()
+        .ok_or("linkless v2 cross-family acceptance must fail closed")?;
     assert!(
-        validate_auxiliary_claims(&make_res_aux("acc-exact"), &snap2, &artifacts2).is_ok(),
-        "exact matching proved cross-family native acceptance must succeed"
+        err_ll.to_string().contains("native_review_link_missing"),
+        "expected native_review_link_missing for linkless v2 cross-family fixture, got: {err_ll}"
     );
+    validate_auxiliary_claims(&make_res_aux("acc-exact"), &snap2, &artifacts2)?;
     Ok(())
 }
 

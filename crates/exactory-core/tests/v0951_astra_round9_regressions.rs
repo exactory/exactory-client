@@ -2301,13 +2301,34 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
             acc["independence_standing"] = json!("cross_family_attested");
         }
     }
+    let mut xf_body = xf_native.as_object().cloned().ok_or("xf_body")?;
+    xf_body.remove("provenance");
+    xf_body.remove("recorded_at");
+    xf_body.remove("recorded_revision");
+    let xf_dig = compute_canonical_digest(&Value::Object(xf_body))?;
     let mut snap_xf_clean = snap_clean.clone();
-    if let Some(rec) = snap_xf_clean
-        .records
-        .get_mut("native_attempt")
-        .and_then(|m| m.get_mut(&native_dig))
-    {
-        rec.value = xf_native.clone();
+    if let Some(m) = snap_xf_clean.records.get_mut("native_attempt") {
+        let mut stored = m.remove(&native_dig).ok_or("stored native")?;
+        stored.value = xf_native.clone();
+        m.insert(xf_dig.clone(), stored);
+    }
+    if let Some(m) = snap_xf_clean.records.get_mut("native_attempt_current") {
+        for rec in m.values_mut() {
+            if rec.value["native_attempt_digest"].as_str() == Some(native_dig.as_str()) {
+                rec.value["native_attempt_digest"] = json!(xf_dig);
+            }
+        }
+    }
+    for ev in &mut snap_xf_clean.events {
+        if ev.operation == "native_math.deliver_attempt" {
+            for ch in &mut ev.changes {
+                if ch.kind == "native_attempt_current"
+                    && ch.value["native_attempt_digest"].as_str() == Some(native_dig.as_str())
+                {
+                    ch.value["native_attempt_digest"] = json!(xf_dig);
+                }
+            }
+        }
     }
     let aux_xf = json!([{
         "id": "aux-root-xf",
@@ -3057,9 +3078,22 @@ async fn round9_p1_b_p1_h_p2_c_dirfd_publication_overflow_and_supervision() -> T
             let rdir = ws.join("research/runs").join(&run_id);
             fs::create_dir_all(rdir.join("work"))?;
             write_atomic_bytes(&rdir.join("stdout"), b"", false)?;
+            let sup_bind_base = json!({
+                "admission_id": adm_id,
+                "cycle_id": "cyc-sup",
+                "script": "experiment/code/sup.py",
+                "backend": "local",
+                "layout_version": 2
+            });
+            let sup_bind_dig = compute_canonical_digest(&sup_bind_base)?;
+            let mut sup_bind_rec = sup_bind_base;
+            sup_bind_rec["id"] = json!(adm_id);
+            sup_bind_rec["binding_digest"] = json!(sup_bind_dig);
             let mut pre = json!({
                 "id": adm_id,
                 "admission_id": adm_id,
+                "cycle_id": "cyc-sup",
+                "binding_digest": sup_bind_dig,
                 "run_id": run_id,
                 "generation_id": format!("gen-{idx}"),
                 "protocol_version": 2,
@@ -3074,6 +3108,19 @@ async fn round9_p1_b_p1_h_p2_c_dirfd_publication_overflow_and_supervision() -> T
                 rev,
                 &format!("sup-{idx}"),
                 |tx| {
+                    tx.put_record(
+                        "execution_admission",
+                        adm_id,
+                        json!({
+                            "id": adm_id,
+                            "admission_id": adm_id,
+                            "cycle_id": "cyc-sup",
+                            "script": "experiment/code/sup.py",
+                            "backend": "local",
+                            "binding_digest": sup_bind_dig
+                        }),
+                    )?;
+                    tx.put_record("execution_binding", adm_id, sup_bind_rec)?;
                     tx.put_record("execution_prelaunch", adm_id, pre)?;
                     Ok(json!({}))
                 },
@@ -3525,7 +3572,7 @@ fn round9_p2_a_complete_solver_and_literature_outcome_validation() -> TestResult
     let obs_cand_dig = compute_canonical_digest(&obs_cand)?;
     let obs_ck_sha =
         compute_canonical_digest(&json!({"ckpt": "checkpoint-000003", "cand": obs_cand_dig}))?;
-    let native_att = json!({
+    let mut native_att = json!({
         "schema_version": 1,
         "summary_policy_version": 2,
         "objective_id": "objective-000001",
@@ -3602,8 +3649,164 @@ fn round9_p2_a_complete_solver_and_literature_outcome_validation() -> TestResult
         ],
         "totals": {"moves": 1, "runs": 1, "elapsed_seconds": null, "workers": 1, "timeout_seconds": 60, "historical_usage": "known"}
     });
+    let arts_p2a = store.build_artifact_store();
+    let p2a_contract_dig = compute_canonical_digest(&native_att["contract"])?;
+    let mut p2a_link_recs: Vec<(String, Value)> = Vec::new();
+    for idx in 0..2 {
+        let aid = native_att["acceptances"][idx]["id"]
+            .as_str()
+            .ok_or("aid")?
+            .to_string();
+        let cid = native_att["acceptances"][idx]["checkpoint_id"]
+            .as_str()
+            .ok_or("cid")?
+            .to_string();
+        let cand = native_att["checkpoints"][idx]["result_candidate"].clone();
+        let ck_claim = native_att["checkpoints"][idx]["claim"].clone();
+        let ck_kind = native_att["checkpoints"][idx]["kind"]
+            .as_str()
+            .unwrap_or("proof")
+            .to_string();
+        let ck_ob_id = native_att["checkpoints"][idx]["obligation_id"]
+            .as_str()
+            .unwrap_or("obligation-000002")
+            .to_string();
+        let pkt_obj = json!({
+            "id": cid,
+            "obligation_id": ck_ob_id,
+            "kind": ck_kind,
+            "claim": ck_claim,
+            "result_candidate": cand
+        });
+        let ck_sha = compute_canonical_digest(&pkt_obj)?;
+        let asg_id = format!("asg-p2a-{aid}");
+        let run_id = format!("run-p2a-{aid}");
+        let rev_id = format!("rev-p2a-{aid}");
+        let out_doc = json!({
+            "decision": "approve",
+            "objective_id": "objective-000001",
+            "contract_digest": p2a_contract_dig,
+            "target_id": cid,
+            "packet_sha256": ck_sha,
+            "checkpoint_sha256": ck_sha,
+            "reviewer_id": rev_id,
+            "blocking_objections": [],
+            "findings": {"openness": {"outcome": "supported_open"}}
+        });
+        let out_ref = arts_p2a.put_bytes(
+            encode_canonical_json(&out_doc)?.as_bytes(),
+            "application/json",
+        )?;
+        rev = create_review_assignment(
+            &ws,
+            json!({
+                "id": asg_id,
+                "dossier_id": cid,
+                "role": "result",
+                "route_id": "route-openai",
+                "reviewer_id": rev_id,
+                "author_id": "author-1",
+                "context": {
+                    "objective_id": "objective-000001",
+                    "contract_digest": p2a_contract_dig,
+                    "target_id": cid,
+                    "packet_sha256": ck_sha,
+                    "checkpoint_sha256": ck_sha,
+                    "native_packet": pkt_obj
+                }
+            }),
+            rev,
+            &format!("ca-p2a-{aid}"),
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        rev = record_review_run(
+            &ws,
+            json!({
+                "id": run_id,
+                "assignment_id": asg_id,
+                "route_id": "route-openai",
+                "status": "completed",
+                "output": out_ref,
+                "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                "context_evidence": build_verified_context_evidence()
+            }),
+            rev,
+            &format!("rr-p2a-{aid}"),
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        native_att["checkpoints"][idx]["checkpoint_sha256"] = json!(ck_sha);
+        native_att["acceptances"][idx]["checkpoint_sha256"] = json!(ck_sha);
+        native_att["acceptances"][idx]["review_assignment_id"] = json!(asg_id);
+        native_att["acceptances"][idx]["acceptance_policy_version"] = json!(2);
+        native_att["acceptances"][idx]["attestation_invocation_id"] = json!(run_id);
+        native_att["acceptances"][idx]["attestation_output_digest"] = json!(out_ref.sha256);
+        let mut deliv_proj = serde_json::Map::new();
+        for key in [
+            "id",
+            "checkpoint_id",
+            "obligation_id",
+            "outcome",
+            "classification",
+            "standard",
+            "status",
+            "claims_openness",
+            "evidence_digests",
+            "dependency_ids",
+            "route_id",
+            "claim_identity",
+            "checkpoint_sha256",
+            "result_candidate_digest",
+            "acceptance_policy_version",
+            "formal_target",
+            "formal_semantics",
+            "formal_correspondence_standing",
+            "formal_correspondence_attestation_digest",
+            "review_id",
+            "review_assignment_id",
+            "attestation_invocation_id",
+            "attestation_output_digest",
+        ] {
+            if let Some(val) = native_att["acceptances"][idx].get(key)
+                && !val.is_null()
+            {
+                deliv_proj.insert(key.to_string(), val.clone());
+            }
+        }
+        let deliv_dig = compute_canonical_digest(&Value::Object(deliv_proj))?;
+        let link_key = compute_canonical_digest(&json!({
+            "attack_root": attack_root,
+            "objective_id": "objective-000001",
+            "acceptance_id": aid
+        }))?;
+        p2a_link_recs.push((
+            link_key,
+            json!({
+                "attack_root": attack_root,
+                "objective_id": "objective-000001",
+                "acceptance_id": aid,
+                "checkpoint_id": cid,
+                "delivered_acceptance_digest": deliv_dig,
+                "review": {
+                    "assignment_id": asg_id,
+                    "invocation_id": run_id,
+                    "output_digest": out_ref.sha256,
+                    "reviewer_id": rev_id,
+                    "checkpoint_sha256": ck_sha,
+                    "contract_digest": p2a_contract_dig,
+                    "strict_envelope": true,
+                    "acceptance_policy_version": 2,
+                    "summary_policy_version": 2
+                }
+            }),
+        ));
+    }
     let native_dig = compute_canonical_digest(&native_att)?;
     rev = store.mutate("test.seed_p2a", json!({}), rev, "seed-p2a", |tx| {
+        for (k, v) in &p2a_link_recs {
+            tx.put_record("native_acceptance_review", k, v.clone())?;
+        }
         tx.put_record("native_attempt", &native_dig, native_att)?;
         tx.put_record(
             "native_attempt_current",

@@ -657,6 +657,12 @@ pub(crate) fn matches_authoritative_record_exact_version_with_doi_bridge(
     if raw_req.is_some() && requested_id.is_none() {
         return false;
     }
+    if let Some(k) = record_key.map(str::trim).filter(|s| !s.is_empty())
+        && has_explicit_revision_suffix(k)
+        && !matches_exact_identifier_or_doi(k, expected_version_id)
+    {
+        return false;
+    }
     let matches_req_alias = |rq: &str, target: &str| -> bool {
         if matches_exact_identifier_or_doi(rq, target) {
             return true;
@@ -681,6 +687,31 @@ pub(crate) fn matches_authoritative_record_exact_version_with_doi_bridge(
             .filter(|s| !s.is_empty())
             .is_some_and(|k| matches_exact_identifier_or_doi(k, expected_version_id)),
     }
+}
+
+fn has_explicit_revision_suffix(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let (has_scholarly_prefix, body) = if let Some(rest) = lowered.strip_prefix("arxiv:") {
+        (true, rest)
+    } else if let Some(rest) = lowered.strip_prefix("hexagon:") {
+        (true, rest)
+    } else {
+        (false, lowered.as_str())
+    };
+    let Some((stem, version)) = body.rsplit_once('v') else {
+        return false;
+    };
+    if version.is_empty()
+        || !version.bytes().all(|b| b.is_ascii_digit())
+        || !stem.as_bytes().last().is_some_and(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    has_scholarly_prefix || stem.contains('.') || stem.contains('/')
 }
 
 pub(crate) fn matches_authoritative_record_exact_version(
@@ -819,12 +850,20 @@ fn validate_reading_inspections_binding(
         if !matches_authoritative_record_exact_version(Some(work_id.as_str()), &work, version_id) {
             continue;
         }
-        let mut work_vids = vec![version_id.to_string(), work_id.clone()];
+        // P1-3: Keep one authoritative target revision (`version_id`, plus explicit equivalent
+        // `work.version_id` or equivalent `work_id`); never expand `work_vids` with an unversioned
+        // or differently versioned storage key that could authorize a contradicting source.
+        let mut work_vids = vec![version_id.to_string()];
+        if matches_exact_identifier_or_doi(&work_id, version_id) && !work_vids.contains(&work_id) {
+            work_vids.push(work_id.clone());
+        }
         if let Some(wvid) = work
             .get("version_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            && matches_exact_identifier_or_doi(wvid, version_id)
+            && !work_vids.iter().any(|existing| existing == wvid)
         {
             work_vids.push(wvid.to_string());
         }
@@ -849,14 +888,12 @@ fn validate_reading_inspections_binding(
                         .get("requested_identifier")
                         .is_some_and(|v| !v.is_null());
                 has_explicit_rev
-                    && !work_vids.iter().any(|wv| {
-                        matches_authoritative_record_exact_version_with_doi_bridge(
-                            Some(sid),
-                            src,
-                            wv,
-                            work_doi.as_deref(),
-                        )
-                    })
+                    && !matches_authoritative_record_exact_version_with_doi_bridge(
+                        Some(sid),
+                        src,
+                        version_id,
+                        work_doi.as_deref(),
+                    )
             });
             if source_contradicts_version {
                 rejected_source_ids.insert(sid.to_string());
@@ -882,42 +919,68 @@ fn validate_reading_inspections_binding(
     }
 
     for (key, capture) in tx.list_kind("fulltext_capture") {
-        let mut cap_vids: Option<Vec<String>> = None;
+        let mut cap_match: Option<(Vec<String>, Option<String>)> = None;
         if matches_authoritative_record_exact_version(Some(key.as_str()), &capture, version_id) {
-            let mut vids = vec![version_id.to_string(), key.clone()];
+            let mut vids = vec![version_id.to_string()];
+            if matches_exact_identifier_or_doi(&key, version_id) && !vids.contains(&key) {
+                vids.push(key.clone());
+            }
             if let Some(cvid) = capture
                 .get("version_id")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                && matches_exact_identifier_or_doi(cvid, version_id)
+                && !vids.iter().any(|existing| existing == cvid)
             {
                 vids.push(cvid.to_string());
             }
-            cap_vids = Some(vids);
+            let cap_doi = matched_work_links
+                .get(&key)
+                .and_then(|(_, d)| d.clone())
+                .or_else(|| matched_work_links.values().find_map(|(_, d)| d.clone()));
+            cap_match = Some((vids, cap_doi));
         } else if let Some((work_vids, work_doi)) = matched_work_links.get(&key)
-            && work_vids.iter().any(|wv| {
-                matches_authoritative_record_exact_version_with_doi_bridge(
-                    Some(key.as_str()),
-                    &capture,
-                    wv,
-                    work_doi.as_deref(),
-                )
+            && matches_authoritative_record_exact_version_with_doi_bridge(
+                Some(key.as_str()),
+                &capture,
+                version_id,
+                work_doi.as_deref(),
+            )
+        {
+            cap_match = Some((work_vids.clone(), work_doi.clone()));
+        } else if let Some((_, (work_vids, work_doi))) =
+            matched_work_links.iter().find(|(_, (_, wdoi))| {
+                wdoi.is_some()
+                    && matches_authoritative_record_exact_version_with_doi_bridge(
+                        Some(key.as_str()),
+                        &capture,
+                        version_id,
+                        wdoi.as_deref(),
+                    )
             })
         {
-            cap_vids = Some(work_vids.clone());
+            cap_match = Some((work_vids.clone(), work_doi.clone()));
         }
-        let Some(vids) = cap_vids else {
+        let Some((vids, cap_doi)) = cap_match else {
             continue;
         };
         let mut sids = BTreeSet::new();
-        if let Some(sid) = capture
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && !rejected_source_ids.contains(sid)
-        {
-            sids.insert(sid.to_string());
+        for field in ["id", "source_id"] {
+            if let Some(sid) = capture
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !rejected_source_ids.contains(sid)
+            {
+                sids.insert(sid.to_string());
+                // P1-4: Register the captured fulltext source_id with the work's DOI bridge
+                // so the subsequent `all_sources` loop accepts DOI-bridged fulltext imports.
+                matched_work_by_source_id
+                    .entry(sid.to_string())
+                    .or_insert_with(|| (vids.clone(), cap_doi.clone()));
+            }
         }
         let mut shas = BTreeSet::new();
         collect_artifact_sha256s_for_record(&capture, &mut shas);
@@ -937,14 +1000,12 @@ fn validate_reading_inspections_binding(
             None
         } else if let Some((work_vids, work_doi)) = matched_work_by_source_id.get(&sid) {
             if !has_explicit_rev
-                || work_vids.iter().any(|wv| {
-                    matches_authoritative_record_exact_version_with_doi_bridge(
-                        Some(sid.as_str()),
-                        &src,
-                        wv,
-                        work_doi.as_deref(),
-                    )
-                })
+                || matches_authoritative_record_exact_version_with_doi_bridge(
+                    Some(sid.as_str()),
+                    &src,
+                    version_id,
+                    work_doi.as_deref(),
+                )
             {
                 Some(work_vids.clone())
             } else {
@@ -958,6 +1019,8 @@ fn validate_reading_inspections_binding(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                && matches_exact_identifier_or_doi(svid, version_id)
+                && !vids.iter().any(|existing| existing == svid)
             {
                 vids.push(svid.to_string());
             }
@@ -2724,6 +2787,12 @@ pub fn record_cycle_assessment(
                         let declared_exec_ids = collect_declared_execution_ids(&obj);
                         let plans = tx.list_kind("cycle_plan");
                         let admissions = tx.list_kind("execution_admission");
+                        let plan_ctx = AssessmentPlanContext {
+                            plans: &plans,
+                            admissions: &admissions,
+                            events: tx.events(),
+                            artifacts: &artifacts,
+                        };
                         let mut missing_ids: Vec<String> = Vec::new();
                         for (idx, chk) in checks.iter().enumerate() {
                             if let Some(chk_obj) = chk.as_object()
@@ -2732,9 +2801,7 @@ pub fn record_cycle_assessment(
                                     chk_obj,
                                     &cycle_id,
                                     &declared_exec_ids,
-                                    &plans,
-                                    &admissions,
-                                    &artifacts,
+                                    &plan_ctx,
                                     &mut |kind, key| tx.get_record(kind, key),
                                 )
                             {
@@ -2754,13 +2821,17 @@ pub fn record_cycle_assessment(
                             let declared_exec_ids = collect_declared_execution_ids(&obj);
                             let plans = tx.list_kind("cycle_plan");
                             let admissions = tx.list_kind("execution_admission");
+                            let plan_ctx = AssessmentPlanContext {
+                                plans: &plans,
+                                admissions: &admissions,
+                                events: tx.events(),
+                                artifacts: &artifacts,
+                            };
                             if !is_positive_validity_check_object_with_lookup(
                                 chk_obj,
                                 &cycle_id,
                                 &declared_exec_ids,
-                                &plans,
-                                &admissions,
-                                &artifacts,
+                                &plan_ctx,
                                 &mut |kind, key| tx.get_record(kind, key),
                             ) {
                                 let label = resolve_validity_check_label(chk_obj, 0);
@@ -4478,18 +4549,27 @@ struct ExecutionRecordRef<'a> {
     kind: ExecutionRecordKind,
 }
 
+struct AssessmentPlanContext<'a> {
+    plans: &'a BTreeMap<String, Value>,
+    admissions: &'a BTreeMap<String, Value>,
+    events: &'a [crate::store::StoreEvent],
+    artifacts: &'a ArtifactStore,
+}
+
 /// Resolves the prospective validation requirements strictly for the governing `cycle_plan`
-/// of a specific cited execution (P1-2, P1-3, P1-4). For protocol v2 managed executions,
-/// requires complete, mutually consistent prelaunch and execution prospective plan pins and
-/// never falls back to retrospective live governing-plan lookup.
+/// of a specific cited execution (P1-1, P1-2, P1-3, P1-4, P1-5). For protocol v2 managed
+/// executions, validates admission-specific plan governance and original committed
+/// `execution.prelaunch` event provenance, requires explicit non-null source discriminators,
+/// and never falls back to retrospective live governing-plan lookup.
 fn resolve_planned_requirements_for_execution<'a>(
     cycle_id: &str,
     cycle: Option<&Value>,
-    plans: &BTreeMap<String, Value>,
-    admissions: &BTreeMap<String, Value>,
+    plan_ctx: &AssessmentPlanContext<'_>,
     exec_ref: ExecutionRecordRef<'_>,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> Option<PlannedRequirementsIndex> {
+    let plans = plan_ctx.plans;
+    let admissions = plan_ctx.admissions;
     let expected_exec_key = exec_ref.key;
     let exec_rec = exec_ref.record;
     let record_kind = exec_ref.kind;
@@ -4501,17 +4581,20 @@ fn resolve_planned_requirements_for_execution<'a>(
         )?;
         if auth.is_v2 {
             let prelaunch_rec = auth.prelaunch;
-            if prelaunch_rec
-                .get("prospective_plan_pinned")
-                .and_then(Value::as_bool)
-                != Some(true)
-                || exec_rec
-                    .get("prospective_plan_pinned")
-                    .and_then(Value::as_bool)
-                    != Some(true)
-            {
-                return None;
-            }
+            let admission_id = prelaunch_rec
+                .get("admission_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            crate::execution::validate_prospective_prelaunch_consistency(
+                admission_id,
+                cycle_id,
+                prelaunch_rec,
+                plans,
+                admissions,
+                plan_ctx.events,
+            )
+            .ok()?;
             fn parse_opt_pinned_str<'r>(rec: &'r Value, field: &str) -> Option<Option<&'r str>> {
                 match rec.get(field)? {
                     Value::Null => Some(None),
@@ -4546,43 +4629,25 @@ fn resolve_planned_requirements_for_execution<'a>(
                 exec_rec,
                 "prospective_non_validation_requirement_ids",
             )?;
-            if e_plan_id != p_plan_id
+            if exec_rec
+                .get("prospective_plan_pinned")
+                .and_then(Value::as_bool)
+                != Some(true)
+                || e_plan_id != p_plan_id
                 || e_plan_dig != p_plan_dig
                 || e_val_ids != p_val_ids
                 || e_non_val_ids != p_non_val_ids
             {
                 return None;
             }
-            let verified_plan_opt = match (p_plan_id, p_plan_dig) {
-                (Some(pid), Some(expected_digest)) => {
-                    let plan_val = plans.get(pid)?;
-                    if !crate::execution::cycle_plan_owns_cycle(pid, plan_val, cycle_id, admissions)
-                    {
-                        return None;
-                    }
-                    let live_digest = crate::store::compute_canonical_digest(plan_val).ok()?;
-                    if live_digest != expected_digest {
-                        return None;
-                    }
-                    Some(plan_val)
-                }
-                (None, None) => None,
-                _ => return None,
-            };
-            // P1-5: Re-derive requirement classifications directly from the digest-verified
-            // governing plan or authenticated prospective cycle projection instead of trusting
-            // mutable copied lists.
-            let p_src = parse_opt_pinned_str(prelaunch_rec, "prospective_requirements_source")?;
-            let e_src = parse_opt_pinned_str(exec_rec, "prospective_requirements_source")?;
+            let p_src = parse_opt_pinned_str(prelaunch_rec, "prospective_requirements_source")??;
+            let e_src = parse_opt_pinned_str(exec_rec, "prospective_requirements_source")??;
             if p_src != e_src {
                 return None;
             }
-            if let Some(plan_val) = verified_plan_opt
-                && value_declares_requirements(plan_val)
-            {
-                if p_src.is_some_and(|s| s != "plan") {
-                    return None;
-                }
+            if p_src == "plan" {
+                let pid = p_plan_id?;
+                let plan_val = plans.get(pid)?;
                 let mut derived = PlannedRequirementsIndex::default();
                 collect_requirements_from_value(plan_val, &mut derived);
                 if p_val_ids != derived.validation_ids
@@ -4592,17 +4657,16 @@ fn resolve_planned_requirements_for_execution<'a>(
                 }
                 return Some(derived);
             }
-            if p_src.is_some_and(|s| s != "cycle") {
+            if p_src != "cycle" {
                 return None;
             }
             let p_cyc_dig =
-                parse_opt_pinned_str(prelaunch_rec, "prospective_cycle_requirements_digest")?;
+                parse_opt_pinned_str(prelaunch_rec, "prospective_cycle_requirements_digest")??;
             let e_cyc_dig =
-                parse_opt_pinned_str(exec_rec, "prospective_cycle_requirements_digest")?;
+                parse_opt_pinned_str(exec_rec, "prospective_cycle_requirements_digest")??;
             if p_cyc_dig != e_cyc_dig {
                 return None;
             }
-            let cyc_dig = p_cyc_dig?;
             let p_cyc_proj = prelaunch_rec
                 .get("prospective_cycle_requirements_projection")
                 .filter(|v| v.is_object())?;
@@ -4611,12 +4675,12 @@ fn resolve_planned_requirements_for_execution<'a>(
                 .filter(|v| v.is_object())?;
             let p_proj_dig = crate::store::compute_canonical_digest(p_cyc_proj).ok()?;
             let e_proj_dig = crate::store::compute_canonical_digest(e_cyc_proj).ok()?;
-            if p_proj_dig != cyc_dig || e_proj_dig != cyc_dig {
+            if p_proj_dig != p_cyc_dig || e_proj_dig != p_cyc_dig {
                 return None;
             }
             let live_cyc_proj = build_cycle_requirements_projection(cycle);
             let live_cyc_dig = crate::store::compute_canonical_digest(&live_cyc_proj).ok()?;
-            if live_cyc_dig != cyc_dig {
+            if live_cyc_dig != p_cyc_dig {
                 return None;
             }
             let mut derived = PlannedRequirementsIndex::default();
@@ -5483,13 +5547,19 @@ fn validate_source_link_evidence<'a>(
         return None;
     }
 
-    // P1-5, P1-6, P1-7: Resolve one authoritative source/version record, enforce exact
-    // revision agreement (preserving explicit v1/v2 suffixes), and verify link.artifact
-    // matches an authoritative artifact recorded on that exact source/capture record.
+    // P1-4, P1-5, P1-6, P1-7: Resolve one authoritative source/version record, enforce exact
+    // revision agreement (preserving explicit v1/v2 suffixes and legitimate work DOI bridges),
+    // and verify link.artifact matches an authoritative artifact on that record.
     let authoritative_record: &'a Value = match (source_id, version_id) {
         (Some(sid), Some(vid)) => {
+            let bridge_doi = lookup_record("work", vid).and_then(extract_work_doi);
             let src_rec = lookup_record("source", sid)?;
-            if !matches_exact_evidence_version_id(src_rec, vid) {
+            if !matches_authoritative_record_exact_version_with_doi_bridge(
+                Some(sid),
+                src_rec,
+                vid,
+                bridge_doi.as_deref(),
+            ) {
                 return None;
             }
             if let Some(cap_rec) = lookup_record("fulltext_capture", vid)
@@ -5506,14 +5576,25 @@ fn validate_source_link_evidence<'a>(
         }
         (Some(sid), None) => lookup_record("source", sid)?,
         (None, Some(vid)) => {
+            let bridge_doi = lookup_record("work", vid).and_then(extract_work_doi);
             if let Some(cap_rec) = lookup_record("fulltext_capture", vid) {
-                if !matches_exact_evidence_version_id(cap_rec, vid) {
+                if !matches_authoritative_record_exact_version_with_doi_bridge(
+                    Some(vid),
+                    cap_rec,
+                    vid,
+                    bridge_doi.as_deref(),
+                ) {
                     return None;
                 }
                 cap_rec
             } else {
                 let src_rec = lookup_record("source", vid)?;
-                if !matches_exact_evidence_version_id(src_rec, vid) {
+                if !matches_authoritative_record_exact_version_with_doi_bridge(
+                    Some(vid),
+                    src_rec,
+                    vid,
+                    bridge_doi.as_deref(),
+                ) {
                     return None;
                 }
                 src_rec
@@ -6191,11 +6272,10 @@ fn is_positive_validity_check_object_with_lookup<'a>(
     chk_obj: &Map<String, Value>,
     expected_cycle_id: &str,
     declared_exec_ids: &BTreeSet<String>,
-    plans: &BTreeMap<String, Value>,
-    admissions: &BTreeMap<String, Value>,
-    artifacts: &ArtifactStore,
+    plan_ctx: &AssessmentPlanContext<'_>,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> bool {
+    let artifacts = plan_ctx.artifacts;
     if !is_validity_check_claiming_passed(chk_obj) {
         return false;
     }
@@ -6286,8 +6366,7 @@ fn is_positive_validity_check_object_with_lookup<'a>(
         let Some(exec_planned_reqs) = resolve_planned_requirements_for_execution(
             expected_cycle_id,
             cycle_rec,
-            plans,
-            admissions,
+            plan_ctx,
             ExecutionRecordRef {
                 key: Some(out.execution_key.as_str()),
                 record: out.execution_record,
@@ -6310,11 +6389,10 @@ fn is_positive_validity_check_object_with_lookup<'a>(
 fn is_valid_positive_assessment_with_lookup<'a>(
     assessment: &Value,
     expected_cycle_id: &str,
-    plans: &BTreeMap<String, Value>,
-    admissions: &BTreeMap<String, Value>,
-    artifacts: &ArtifactStore,
+    plan_ctx: &AssessmentPlanContext<'_>,
     mut lookup_record: impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> bool {
+    let artifacts = plan_ctx.artifacts;
     if assessment
         .get("cycle_id")
         .and_then(Value::as_str)
@@ -6397,9 +6475,7 @@ fn is_valid_positive_assessment_with_lookup<'a>(
                     chk_obj,
                     expected_cycle_id,
                     &declared_exec_ids,
-                    plans,
-                    admissions,
-                    artifacts,
+                    plan_ctx,
                     &mut lookup_record,
                 ) {
                     return false;
@@ -6411,9 +6487,7 @@ fn is_valid_positive_assessment_with_lookup<'a>(
                 vc_obj,
                 expected_cycle_id,
                 &declared_exec_ids,
-                plans,
-                admissions,
-                artifacts,
+                plan_ctx,
                 &mut lookup_record,
             ) {
                 return false;
@@ -6441,12 +6515,16 @@ fn is_valid_positive_assessment_record(
 ) -> bool {
     let plans = snap.list_kind("cycle_plan");
     let admissions = snap.list_kind("execution_admission");
+    let plan_ctx = AssessmentPlanContext {
+        plans: &plans,
+        admissions: &admissions,
+        events: &snap.events,
+        artifacts,
+    };
     is_valid_positive_assessment_with_lookup(
         assessment,
         expected_cycle_id,
-        &plans,
-        &admissions,
-        artifacts,
+        &plan_ctx,
         |kind, id| snap.get_record(kind, id),
     )
 }
@@ -6797,13 +6875,17 @@ pub fn record_checkpoint(
                 }
                 let plans = tx.list_kind("cycle_plan");
                 let admissions = tx.list_kind("execution_admission");
+                let plan_ctx = AssessmentPlanContext {
+                    plans: &plans,
+                    admissions: &admissions,
+                    events: tx.events(),
+                    artifacts: &artifacts,
+                };
                 if is_positive_checkpoint
                     && !is_valid_positive_assessment_with_lookup(
                         &ass,
                         &cycle_id,
-                        &plans,
-                        &admissions,
-                        &artifacts,
+                        &plan_ctx,
                         |kind, key| tx.get_record(kind, key),
                     )
                 {

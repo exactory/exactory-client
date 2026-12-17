@@ -789,33 +789,33 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
             "axiom_check_status": auth_axiom_status
         }]
     });
-    let _ = store.mutate("test.seed_p0a", json!({}), rev, "req-p0a", |tx| {
-        let sv_key = compute_canonical_digest(&json!({
-            "attack_root": auth_canon_root,
-            "objective_id": "obj-r6-p0a",
-            "receipt_sha256": auth_receipt_sha
-        }))?;
-        tx.put_record("native_step_verification", &sv_key, auth_step_rec.clone())?;
-        let unrel_sv_key = compute_canonical_digest(&json!({
-            "attack_root": auth_canon_root,
-            "objective_id": "obj-r6-p0a",
-            "receipt_sha256": unrel_receipt_sha
-        }))?;
-        tx.put_record(
-            "native_step_verification",
-            &unrel_sv_key,
-            unrel_step_rec.clone(),
-        )?;
-        let mk_v2_lean_attempt = |na_id: &str,
-                                  acc_id: &str,
-                                  outcome: &str,
-                                  ob_stmt: &str,
-                                  acc_claim_val: Value,
-                                  ft_opt: Option<Value>,
-                                  fs_val: Value,
-                                  ax_status: &str,
-                                  step_ev: Value|
-         -> exactory_core::error::CoreResult<Value> {
+    let arts_r6 = store.build_artifact_store();
+    let mut r6_rev = rev;
+    let mut r6_native_recs: Vec<(String, Value)> = Vec::new();
+    let mut r6_link_recs: Vec<(String, Value)> = Vec::new();
+    let mut r6_sv_recs: Vec<(String, Value)> = Vec::new();
+    {
+        let mut prepare_v2_lean_attempt = |na_id: &str,
+                                           acc_id: &str,
+                                           outcome: &str,
+                                           ob_stmt: &str,
+                                           acc_claim_val: Value,
+                                           ft_opt: Option<Value>,
+                                           fs_val: Value,
+                                           ax_status: &str,
+                                           step_ev: Value,
+                                           step_rcpt_sha: &str,
+                                           step_rec_tmpl: &Value|
+         -> Result<(), Box<dyn std::error::Error>> {
+            let obj_id = format!("obj-r6-{na_id}");
+            let mut sv_rec = step_rec_tmpl.clone();
+            sv_rec["objective_id"] = json!(obj_id);
+            let sv_key = compute_canonical_digest(&json!({
+                "attack_root": auth_canon_root,
+                "objective_id": obj_id,
+                "receipt_sha256": step_rcpt_sha
+            }))?;
+            r6_sv_recs.push((sv_key, sv_rec));
             let ob_claim = json!({
                 "statement": ob_stmt,
                 "quantifiers": ["forall n >= 1"],
@@ -840,8 +840,87 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                 cand["formal_target"] = ft.clone();
             }
             let cdig = compute_canonical_digest(&cand)?;
-            let ck_id = format!("ck-{acc_id}");
-            let ck_sha = compute_canonical_digest(&json!({"id": ck_id, "cdig": cdig}))?;
+            let ck_id = format!("checkpoint-{acc_id}");
+            let contract_obj = json!({
+                "root_obligation": "obligation-000001",
+                "proof_policy": "lean-kernel",
+                "original_claim": ob_claim
+            });
+            let contract_dig = compute_canonical_digest(&contract_obj)?;
+            let pkt_obj = json!({
+                "id": ck_id,
+                "obligation_id": "obligation-000001",
+                "kind": ck_kind,
+                "claim": ob_claim,
+                "result_candidate": cand
+            });
+            let ck_sha = compute_canonical_digest(&pkt_obj)?;
+            let asg_id = format!("asg-r6-{acc_id}");
+            let run_id = format!("run-r6-{acc_id}");
+            let rev_id = format!("rev-r6-{acc_id}");
+            let out_doc = json!({
+                "decision": "approve",
+                "objective_id": obj_id,
+                "contract_digest": contract_dig,
+                "target_id": ck_id,
+                "packet_sha256": ck_sha,
+                "checkpoint_sha256": ck_sha,
+                "reviewer_id": rev_id,
+                "blocking_objections": [],
+                "findings": {"openness": {"outcome": "supported_open"}}
+            });
+            let out_ref = arts_r6.put_bytes(
+                exactory_core::store::encode_canonical_json(&out_doc)?.as_bytes(),
+                "application/json",
+            )?;
+            r6_rev = create_review_assignment(
+                ws.path(),
+                json!({
+                    "id": asg_id,
+                    "dossier_id": ck_id,
+                    "role": "result",
+                    "route_id": "route-openai",
+                    "reviewer_id": rev_id,
+                    "author_id": "author-1",
+                    "context": {
+                        "objective_id": obj_id,
+                        "contract_digest": contract_dig,
+                        "target_id": ck_id,
+                        "packet_sha256": ck_sha,
+                        "checkpoint_sha256": ck_sha,
+                        "native_packet": pkt_obj
+                    }
+                }),
+                r6_rev,
+                &format!("ca-r6-{acc_id}"),
+            )?["revision"]
+                .as_u64()
+                .ok_or("rev")?;
+            r6_rev = record_review_run(
+                ws.path(),
+                json!({
+                    "id": run_id,
+                    "assignment_id": asg_id,
+                    "route_id": "route-openai",
+                    "status": "completed",
+                    "output": out_ref,
+                    "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                    "context_evidence": {
+                        "input_verified": true,
+                        "context_provenance": "harness_constructed_http_wire",
+                        "excluded_sources": EXCLUDED_SOURCES,
+                        "tool_calls_count": 0,
+                        "compaction_detected": false,
+                        "canary_clean": true,
+                        "email_leak_clean": true,
+                        "isolation_assurance_tier": "harness_constructed_http_wire"
+                    }
+                }),
+                r6_rev,
+                &format!("rr-r6-{acc_id}"),
+            )?["revision"]
+                .as_u64()
+                .ok_or("rev")?;
             let mut acc_obj = json!({
                 "id": acc_id,
                 "obligation_id": "obligation-000001",
@@ -856,6 +935,10 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                 "claim_identity": cid,
                 "checkpoint_sha256": ck_sha,
                 "result_candidate_digest": cdig,
+                "review_assignment_id": asg_id,
+                "acceptance_policy_version": 2,
+                "attestation_invocation_id": run_id,
+                "attestation_output_digest": out_ref.sha256,
                 "formal_semantics": fs_val,
                 "isolation_assurance_tier": "harness_constructed_http_wire",
                 "independence_standing": "cross_family_attested",
@@ -865,127 +948,187 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
             if let Some(ft) = ft_opt {
                 acc_obj["formal_target"] = ft;
             }
-            Ok(json!({
-                "id": na_id,
-                "schema_version": 1,
-                "summary_policy_version": 2,
+            let mut deliv_proj = serde_json::Map::new();
+            for key in [
+                "id",
+                "checkpoint_id",
+                "obligation_id",
+                "outcome",
+                "classification",
+                "standard",
+                "status",
+                "claims_openness",
+                "evidence_digests",
+                "dependency_ids",
+                "route_id",
+                "claim_identity",
+                "checkpoint_sha256",
+                "result_candidate_digest",
+                "acceptance_policy_version",
+                "formal_target",
+                "formal_semantics",
+                "formal_correspondence_standing",
+                "formal_correspondence_attestation_digest",
+                "review_id",
+                "review_assignment_id",
+                "attestation_invocation_id",
+                "attestation_output_digest",
+            ] {
+                if let Some(val) = acc_obj.get(key)
+                    && !val.is_null()
+                {
+                    deliv_proj.insert(key.to_string(), val.clone());
+                }
+            }
+            let deliv_dig = compute_canonical_digest(&Value::Object(deliv_proj))?;
+            let link_key = compute_canonical_digest(&json!({
                 "attack_root": auth_canon_root,
-                "objective_id": "obj-r6-p0a",
-                "contract": {
-                    "root_obligation": "obligation-000001",
-                    "proof_policy": "lean-kernel",
-                    "original_claim": ob_claim
-                },
-                "state": {
-                    "proof_status": "open",
-                    "execution_status": "active",
-                    "witness_mode": "strict_v2",
-                    "root_resolution_eligible": false,
-                    "root_resolution_outcome": null,
-                    "root_witness_kind": null,
-                    "root_witness_acceptance_ids": [],
-                    "root_witness_route_ids": []
-                },
-                "obligations": [{
-                    "id": "obligation-000001",
-                    "status": "accepted",
-                    "proof_policy": "lean-kernel",
-                    "claim": ob_claim
-                }],
-                "routes": [],
-                "checkpoints": [{
-                    "id": ck_id,
-                    "obligation_id": "obligation-000001",
-                    "kind": ck_kind,
-                    "claim": ob_claim,
-                    "claim_identity": cid,
-                    "checkpoint_sha256": ck_sha,
-                    "result_candidate": cand,
-                    "result_candidate_digest": cdig
-                }],
-                "acceptances": [acc_obj]
-            }))
+                "objective_id": obj_id,
+                "acceptance_id": acc_id
+            }))?;
+            r6_link_recs.push((
+                link_key,
+                json!({
+                    "attack_root": auth_canon_root,
+                    "objective_id": obj_id,
+                    "acceptance_id": acc_id,
+                    "checkpoint_id": ck_id,
+                    "delivered_acceptance_digest": deliv_dig,
+                    "review": {
+                        "assignment_id": asg_id,
+                        "invocation_id": run_id,
+                        "output_digest": out_ref.sha256,
+                        "reviewer_id": rev_id,
+                        "checkpoint_sha256": ck_sha,
+                        "contract_digest": contract_dig,
+                        "strict_envelope": true,
+                        "acceptance_policy_version": 2,
+                        "summary_policy_version": 2
+                    }
+                }),
+            ));
+            r6_native_recs.push((
+                na_id.to_string(),
+                json!({
+                    "id": na_id,
+                    "schema_version": 1,
+                    "summary_policy_version": 2,
+                    "attack_root": auth_canon_root,
+                    "objective_id": obj_id,
+                    "contract": contract_obj,
+                    "state": {
+                        "proof_status": "open",
+                        "execution_status": "active",
+                        "witness_mode": "strict_v2",
+                        "root_resolution_eligible": false,
+                        "root_resolution_outcome": null,
+                        "root_witness_kind": null,
+                        "root_witness_acceptance_ids": [],
+                        "root_witness_route_ids": []
+                    },
+                    "obligations": [{
+                        "id": "obligation-000001",
+                        "status": "accepted",
+                        "proof_policy": "lean-kernel",
+                        "claim": ob_claim
+                    }],
+                    "routes": [],
+                    "checkpoints": [{
+                        "id": ck_id,
+                        "obligation_id": "obligation-000001",
+                        "kind": ck_kind,
+                        "claim": ob_claim,
+                        "claim_identity": cid,
+                        "checkpoint_sha256": ck_sha,
+                        "result_candidate": cand,
+                        "result_candidate_digest": cdig
+                    }],
+                    "acceptances": [acc_obj]
+                }),
+            ));
+            Ok(())
         };
         // Unrelated Lean proof
-        tx.put_record(
-            "native_attempt",
+        prepare_v2_lean_attempt(
             "na-unrelated",
-            mk_v2_lean_attempt(
-                "na-unrelated",
-                "acc-unrelated",
-                "proof",
-                unrelated_stmt,
-                json!(unrelated_stmt),
-                Some(unrel_formal_target),
-                unrel_formal_semantics,
-                &unrel_axiom_status,
-                unrel_step_ev,
-            )?,
+            "acc-unrelated",
+            "proof",
+            unrelated_stmt,
+            json!(unrelated_stmt),
+            Some(unrel_formal_target),
+            unrel_formal_semantics,
+            &unrel_axiom_status,
+            unrel_step_ev,
+            &unrel_receipt_sha,
+            &unrel_step_rec,
         )?;
         // Matching statement but counterexample outcome
-        tx.put_record(
-            "native_attempt",
+        prepare_v2_lean_attempt(
             "na-cex",
-            mk_v2_lean_attempt(
-                "na-cex",
-                "acc-cex",
-                "counterexample",
-                target_stmt,
-                json!(target_stmt),
-                None,
-                auth_formal_semantics.clone(),
-                &auth_axiom_status,
-                real_step_ev.clone(),
-            )?,
+            "acc-cex",
+            "counterexample",
+            target_stmt,
+            json!(target_stmt),
+            None,
+            auth_formal_semantics.clone(),
+            &auth_axiom_status,
+            real_step_ev.clone(),
+            &auth_receipt_sha,
+            &auth_step_rec,
         )?;
         // Matching statement but reduction outcome
-        tx.put_record(
-            "native_attempt",
+        prepare_v2_lean_attempt(
             "na-red",
-            mk_v2_lean_attempt(
-                "na-red",
-                "acc-red",
-                "reduction",
-                target_stmt,
-                json!(target_stmt),
-                None,
-                auth_formal_semantics.clone(),
-                &auth_axiom_status,
-                real_step_ev.clone(),
-            )?,
+            "acc-red",
+            "reduction",
+            target_stmt,
+            json!(target_stmt),
+            None,
+            auth_formal_semantics.clone(),
+            &auth_axiom_status,
+            real_step_ev.clone(),
+            &auth_receipt_sha,
+            &auth_step_rec,
         )?;
         // Contradictory claim between acceptance.claim and obligation.claim
-        tx.put_record(
-            "native_attempt",
+        prepare_v2_lean_attempt(
             "na-conflict",
-            mk_v2_lean_attempt(
-                "na-conflict",
-                "acc-conflict",
-                "proof",
-                "Different obligation claim.",
-                json!(target_stmt),
-                None,
-                auth_formal_semantics.clone(),
-                &auth_axiom_status,
-                real_step_ev.clone(),
-            )?,
+            "acc-conflict",
+            "proof",
+            "Different obligation claim.",
+            json!(target_stmt),
+            None,
+            auth_formal_semantics.clone(),
+            &auth_axiom_status,
+            real_step_ev.clone(),
+            &auth_receipt_sha,
+            &auth_step_rec,
         )?;
         // Exact matching Lean proof
-        tx.put_record(
-            "native_attempt",
+        prepare_v2_lean_attempt(
             "na-exact",
-            mk_v2_lean_attempt(
-                "na-exact",
-                "acc-exact",
-                "proof",
-                target_stmt,
-                json!(target_stmt),
-                Some(auth_formal_target),
-                auth_formal_semantics,
-                &auth_axiom_status,
-                real_step_ev,
-            )?,
+            "acc-exact",
+            "proof",
+            target_stmt,
+            json!(target_stmt),
+            Some(auth_formal_target),
+            auth_formal_semantics,
+            &auth_axiom_status,
+            real_step_ev,
+            &auth_receipt_sha,
+            &auth_step_rec,
         )?;
+    }
+    let _ = store.mutate("test.seed_p0a", json!({}), r6_rev, "req-p0a", |tx| {
+        for (k, v) in &r6_sv_recs {
+            tx.put_record("native_step_verification", k, v.clone())?;
+        }
+        for (k, v) in &r6_link_recs {
+            tx.put_record("native_acceptance_review", k, v.clone())?;
+        }
+        for (k, v) in &r6_native_recs {
+            tx.put_record("native_attempt", k, v.clone())?;
+        }
         // Seed current subject authoring provenance (anthropic family) + reading/computation for P0-6 / P1-6
         // so the already-verified route-openai acts as a genuine cross-family review route.
         tx.put_record(
@@ -4126,19 +4269,44 @@ async fn round6_p1_j_p1_k_authoritative_durable_identity_and_confined_run_dirs()
     let run_dir = ws.path().join("research/runs/run-j1");
     fs::create_dir_all(&run_dir)?;
     let store = ResearchStore::open(ws.path(), false)?;
+    let bind_j_base = json!({
+        "admission_id": "adm-j",
+        "cycle_id": "c1",
+        "script": "experiment/code/ok.py",
+        "backend": "local",
+        "layout_version": 2
+    });
+    let bind_j_dig = compute_canonical_digest(&bind_j_base)?;
+    let mut bind_j_rec = bind_j_base;
+    bind_j_rec["id"] = json!("adm-j");
+    bind_j_rec["binding_digest"] = json!(bind_j_dig);
     rev = store.mutate("test.seed_p1j", json!({}), rev, "seed-j", |tx| {
+        tx.put_record(
+            "execution_admission",
+            "adm-j",
+            json!({
+                "id": "adm-j",
+                "admission_id": "adm-j",
+                "cycle_id": "c1",
+                "script": "experiment/code/ok.py",
+                "backend": "local",
+                "binding_digest": bind_j_dig
+            }),
+        )?;
+        tx.put_record("execution_binding", "adm-j", bind_j_rec)?;
         // Durable execution_prelaunch has child_pid WITHOUT child_start_time!
         tx.put_record(
             "execution_prelaunch",
             "adm-j",
             json!({
+                "id": "adm-j",
                 "admission_id": "adm-j",
                 "cycle_id": "c1",
                 "run_id": "run-j1",
                 "generation_id": "gen-j1",
                 "request_id": "req-j1",
                 "invocation_digest": "a".repeat(64),
-                "binding_digest": "b".repeat(64),
+                "binding_digest": bind_j_dig,
                 "config_sha256": "c".repeat(64),
                 "program_sha256": "d".repeat(64),
                 "backend": "local",
@@ -4172,11 +4340,10 @@ async fn round6_p1_j_p1_k_authoritative_durable_identity_and_confined_run_dirs()
         rev,
         "req-inj",
     );
+    let inject_msg = inject_err.err().map(|e| e.to_string()).unwrap_or_default();
     assert!(
-        inject_err
-            .err()
-            .is_some_and(|e| e.to_string().contains("execution_spawn_marker_mismatch")),
-        "mutable spawn.json injecting start_time absent from durable store must be rejected"
+        inject_msg.contains("execution_spawn_marker_mismatch"),
+        "mutable spawn.json injecting start_time absent from durable store must be rejected, got: {inject_msg}"
     );
 
     // (b) v2 spawn.json with status 'spawning' or missing protocol_version rejected!
@@ -4388,6 +4555,23 @@ async fn round6_p1_j_p1_k_authoritative_durable_identity_and_confined_run_dirs()
         let rdir_v1 = ws_p1.path().join("research/runs/run-prespawn-v1");
         fs::create_dir_all(rdir_v1.join("work"))?;
         fs::write(rdir_v1.join("stdout"), b"")?;
+        let ps_v2_dig = st_p1
+            .load_snapshot()?
+            .get_record("execution_binding", "adm-prespawn-v2")
+            .and_then(|r| r.get("binding_digest"))
+            .and_then(Value::as_str)
+            .ok_or("ps_v2_dig")?
+            .to_string();
+        let ps_v1_bind_base = json!({
+            "admission_id": "adm-prespawn-v1",
+            "cycle_id": "c1",
+            "script": "experiment/code/ok.py",
+            "backend": "local"
+        });
+        let ps_v1_dig = compute_canonical_digest(&ps_v1_bind_base)?;
+        let mut ps_v1_bind = ps_v1_bind_base;
+        ps_v1_bind["id"] = json!("adm-prespawn-v1");
+        ps_v1_bind["binding_digest"] = json!(ps_v1_dig);
         r1 = st_p1.mutate("test.seed_prespawn", json!({}), r1, "seed-ps", |tx| {
             tx.put_record(
                 "execution_prelaunch",
@@ -4395,6 +4579,8 @@ async fn round6_p1_j_p1_k_authoritative_durable_identity_and_confined_run_dirs()
                 json!({
                     "id": "adm-prespawn-v2",
                     "admission_id": "adm-prespawn-v2",
+                    "cycle_id": "c1",
+                    "binding_digest": ps_v2_dig,
                     "run_id": "run-prespawn-v2",
                     "generation_id": "gen-v2-1",
                     "protocol_version": 2,
@@ -4403,11 +4589,26 @@ async fn round6_p1_j_p1_k_authoritative_durable_identity_and_confined_run_dirs()
                 }),
             )?;
             tx.put_record(
+                "execution_admission",
+                "adm-prespawn-v1",
+                json!({
+                    "id": "adm-prespawn-v1",
+                    "admission_id": "adm-prespawn-v1",
+                    "cycle_id": "c1",
+                    "script": "experiment/code/ok.py",
+                    "backend": "local",
+                    "binding_digest": ps_v1_dig
+                }),
+            )?;
+            tx.put_record("execution_binding", "adm-prespawn-v1", ps_v1_bind)?;
+            tx.put_record(
                 "execution_prelaunch",
                 "adm-prespawn-v1",
                 json!({
                     "id": "adm-prespawn-v1",
                     "admission_id": "adm-prespawn-v1",
+                    "cycle_id": "c1",
+                    "binding_digest": ps_v1_dig,
                     "run_id": "run-prespawn-v1",
                     "generation_id": "gen-v1-1",
                     "protocol_version": 1,
@@ -4469,13 +4670,39 @@ async fn round6_p1_j_p1_k_authoritative_durable_identity_and_confined_run_dirs()
         let ws_p2 = tempdir()?;
         let _ = init_study_workspace(ws_p2.path(), "r6-rec-sym", None)?;
         let st_p2 = ResearchStore::open(ws_p2.path(), false)?;
+        let sym_bind_base = json!({
+            "admission_id": "adm-rec-sym",
+            "cycle_id": "c1",
+            "script": "experiment/code/ok.py",
+            "backend": "local",
+            "layout_version": 2
+        });
+        let sym_dig = compute_canonical_digest(&sym_bind_base)?;
+        let mut sym_bind = sym_bind_base;
+        sym_bind["id"] = json!("adm-rec-sym");
+        sym_bind["binding_digest"] = json!(sym_dig);
         let r_sym = st_p2.mutate("test.seed_rec_sym", json!({}), 0, "seed-rs", |tx| {
+            tx.put_record(
+                "execution_admission",
+                "adm-rec-sym",
+                json!({
+                    "id": "adm-rec-sym",
+                    "admission_id": "adm-rec-sym",
+                    "cycle_id": "c1",
+                    "script": "experiment/code/ok.py",
+                    "backend": "local",
+                    "binding_digest": sym_dig
+                }),
+            )?;
+            tx.put_record("execution_binding", "adm-rec-sym", sym_bind)?;
             tx.put_record(
                 "execution_prelaunch",
                 "adm-rec-sym",
                 json!({
                     "id": "adm-rec-sym",
                     "admission_id": "adm-rec-sym",
+                    "cycle_id": "c1",
+                    "binding_digest": sym_dig,
                     "run_id": "run-sym-1",
                     "generation_id": "gen-sym-1",
                     "protocol_version": 2,

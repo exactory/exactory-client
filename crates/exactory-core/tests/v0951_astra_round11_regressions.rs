@@ -1899,11 +1899,36 @@ fn round11_p1_5_marker_only_pid_refuses_live_and_cannot_establish_durable_owners
     fs::create_dir_all(&run_dir)?;
 
     let mut rev = store.load_snapshot()?.revision;
+    let p15_bind = json!({
+        "admission_id": "adm-p15",
+        "cycle_id": "cyc-1",
+        "script": "experiment/code/p15.py",
+        "backend": "local",
+        "layout_version": 2
+    });
+    let p15_bind_dig = compute_canonical_digest(&p15_bind)?;
+    let mut p15_bind_rec = p15_bind;
+    p15_bind_rec["id"] = json!("adm-p15");
+    p15_bind_rec["binding_digest"] = json!(p15_bind_dig);
     rev = store.mutate("test.seed_p15", json!({}), rev, "seed-p15", |tx| {
+        tx.put_record(
+            "execution_admission",
+            "adm-p15",
+            json!({
+                "id": "adm-p15",
+                "admission_id": "adm-p15",
+                "cycle_id": "cyc-1",
+                "script": "experiment/code/p15.py",
+                "backend": "local",
+                "binding_digest": p15_bind_dig
+            }),
+        )?;
+        tx.put_record("execution_binding", "adm-p15", p15_bind_rec)?;
         tx.put_record(
             "execution_prelaunch",
             "adm-p15",
             json!({
+                "id": "adm-p15",
                 "admission_id": "adm-p15",
                 "cycle_id": "cyc-1",
                 "run_id": run_id,
@@ -1911,7 +1936,7 @@ fn round11_p1_5_marker_only_pid_refuses_live_and_cannot_establish_durable_owners
                 "protocol_version": 2,
                 "status": "claimed",
                 "request_id": "req-p15",
-                "binding_digest": "a".repeat(64),
+                "binding_digest": p15_bind_dig,
                 "program_sha256": "b".repeat(64),
                 "backend": "local"
             }),
@@ -2141,7 +2166,14 @@ async fn round11_p1_6_same_inode_recovery_temp_mutation_leaves_no_corrupt_dest_a
             fs::copy(src_run_dir.join(fname), run_dir.join(fname))?;
         }
     }
+    let src_cyc = snap.get_record("cycle", "cyc-1").ok_or("cyc")?.clone();
+    let src_plan = snap
+        .get_record("cycle_plan", "plan-1")
+        .ok_or("plan")?
+        .clone();
     let cur_rev = store_rec.mutate_serialized("test.seed_p16", json!({}), "s-p16", |tx, _| {
+        tx.put_record("cycle", "cyc-1", src_cyc.clone())?;
+        tx.put_record("cycle_plan", "plan-1", src_plan.clone())?;
         tx.put_record("execution_admission", "adm-p16", src_adm.clone())?;
         tx.put_record("execution_binding", "adm-p16", src_bind.clone())?;
         tx.put_record("execution_prelaunch", "adm-p16", sealed_pre.clone())?;

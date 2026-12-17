@@ -2246,14 +2246,41 @@ async fn round10_p1_4_p1_5_p1_9_recovery_classification_leaf_swap_and_new_unseal
             run_dir.join("terminal.json"),
             b"{\"status\":\"completed\"}\n",
         )?;
+        let p14_bind_base = json!({
+            "admission_id": "adm-p14",
+            "cycle_id": "cyc-1",
+            "script": "experiment/code/p14.py",
+            "backend": "local",
+            "layout_version": 2
+        });
+        let p14_bind_dig = compute_canonical_digest(&p14_bind_base)?;
+        let mut p14_bind_rec = p14_bind_base;
+        p14_bind_rec["id"] = json!("adm-p14");
+        p14_bind_rec["binding_digest"] = json!(p14_bind_dig);
         let rev = store.mutate("test.seed_p14", json!({}), rev, "seed-p14", |tx| {
+            tx.put_record(
+                "execution_admission",
+                "adm-p14",
+                json!({
+                    "id": "adm-p14",
+                    "admission_id": "adm-p14",
+                    "cycle_id": "cyc-1",
+                    "script": "experiment/code/p14.py",
+                    "backend": "local",
+                    "binding_digest": p14_bind_dig
+                }),
+            )?;
+            tx.put_record("execution_binding", "adm-p14", p14_bind_rec)?;
             tx.put_record(
                 "execution_prelaunch",
                 "adm-p14",
                 json!({
+                    "id": "adm-p14",
                     "admission_id": "adm-p14",
                     "cycle_id": "cyc-1",
+                    "binding_digest": p14_bind_dig,
                     "run_id": "run-p14",
+                    "generation_id": "gen-p14",
                     "status": "claimed",
                     "protocol_version": 2
                 }),

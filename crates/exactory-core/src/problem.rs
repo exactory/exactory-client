@@ -2828,28 +2828,20 @@ fn validate_native_lean_acceptance_formal_targets(
     // binding, policy agreement, Lean semantic edge equality, and exact exported witness ids).
     let root_witness =
         crate::math_search::validate_delivered_native_root_witness_in_snapshot(native, Some(snap))?;
-    if let Some(expected_dig) = native_key_opt
-        && expected_dig.len() == 64
-        && expected_dig.bytes().all(|b| b.is_ascii_hexdigit())
-        && let Some(mut body_obj) = native.as_object().cloned()
-    {
-        body_obj.remove("provenance");
-        body_obj.remove("recorded_at");
-        body_obj.remove("recorded_revision");
-        let actual_dig = compute_canonical_digest(&Value::Object(body_obj))?;
-        if actual_dig != expected_dig {
-            return Err(CoreError::Validation(format!(
-                "native_attempt_digest_mismatch: stored native_attempt body digest '{actual_dig}' disagrees with store key '{expected_dig}'"
-            )));
-        }
-    }
-    if root_witness.resolved {
+    crate::problem_v7::validate_native_attempt_delivery_event_and_omissions(
+        snap,
+        native_key_opt,
+        native,
+        root_witness.is_v2,
+    )?;
+    if root_witness.resolved || root_witness.is_v2 {
         let Some(art_store) = artifacts else {
             return Err(CoreError::Validation(
-                "native_review_artifacts_missing: resolving native_attempt requires artifact store for live review lineage authentication"
+                "native_review_artifacts_missing: resolving or v2 native_attempt requires artifact store for live review lineage authentication"
                     .into(),
             ));
         };
+        let mut authed_acc_ids: BTreeSet<String> = BTreeSet::new();
         for acc_id in &root_witness.witness_acceptance_ids {
             let acc = acceptances
                 .iter()
@@ -2861,9 +2853,37 @@ fn validate_native_lean_acceptance_formal_targets(
                 })?;
             let field = format!("native_attempt.witness_acceptance ({acc_id})");
             let _ = crate::problem_v7::validate_live_native_acceptance_review_standing(
-                &field, snap, art_store, native, acc, false, true,
+                &field, snap, art_store, native, acc, false,
             )?;
+            authed_acc_ids.insert(acc_id.clone());
         }
+        // P0-2: Authenticate ALL accepted records (including competing proofs and counterexamples)
+        // relevant to conflict determination on v2 summaries, not only selected witness entries.
+        if root_witness.is_v2 {
+            for acc in acceptances {
+                if acc.get("status").and_then(Value::as_str).map(str::trim) != Some("accepted") {
+                    continue;
+                }
+                let acc_id = acc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(
+                            "native_attempt_witness_invalid: accepted entry in v2 native_attempt is missing id".into(),
+                        )
+                    })?;
+                if !authed_acc_ids.insert(acc_id.to_string()) {
+                    continue;
+                }
+                let field = format!("native_attempt.acceptance ({acc_id})");
+                let _ = crate::problem_v7::validate_live_native_acceptance_review_standing(
+                    &field, snap, art_store, native, acc, false,
+                )?;
+            }
+        }
+        let mut authed_route_ids: BTreeSet<String> = BTreeSet::new();
         for route_id in &root_witness.witness_route_ids {
             let route = routes
                 .iter()
@@ -2881,6 +2901,51 @@ fn validate_native_lean_acceptance_formal_targets(
                     .map(String::as_str)
                     .unwrap_or("reviewed");
                 let field = format!("native_attempt.witness_route ({route_id})");
+                crate::problem_v7::validate_live_native_route_review_standing(
+                    &field, snap, art_store, native, route, req_pol,
+                )?;
+                authed_route_ids.insert(route_id.clone());
+            }
+        }
+        if root_witness.is_v2 {
+            for route in routes {
+                let is_established = matches!(
+                    route.get("status").and_then(Value::as_str),
+                    Some("established" | "accepted")
+                );
+                if !is_established
+                    || route.pointer("/establishment/kind").and_then(Value::as_str)
+                        != Some("route_review")
+                {
+                    continue;
+                }
+                let Some(route_id) = route
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if !authed_route_ids.insert(route_id.to_string()) {
+                    continue;
+                }
+                let req_pol = route
+                    .get("conclusion")
+                    .and_then(Value::as_str)
+                    .and_then(|cid| {
+                        native
+                            .get("obligations")
+                            .and_then(Value::as_array)
+                            .and_then(|obs| {
+                                obs.iter()
+                                    .find(|o| o.get("id").and_then(Value::as_str) == Some(cid))
+                            })
+                            .and_then(|o| o.get("proof_policy"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("reviewed");
+                let field = format!("native_attempt.route ({route_id})");
                 crate::problem_v7::validate_live_native_route_review_standing(
                     &field, snap, art_store, native, route, req_pol,
                 )?;
@@ -2906,6 +2971,8 @@ fn validate_solver_attempt_outcome_evidence(
         .and_then(Value::as_str)
         .unwrap_or("obligation-000001");
     validate_unresolved_outcomes(outcomes)?;
+    let mut shared_budget =
+        crate::math_search::WitnessWorkBudget::new(crate::math_search::MAX_WITNESS_WORK_UNITS);
     for (field_name, expect_non_root) in [("footholds", false), ("obstructions", true)] {
         let items = parse_strict_outcome_array(outcomes, field_name)?;
         for (idx, item) in items.iter().enumerate() {
@@ -2976,16 +3043,14 @@ fn validate_solver_attempt_outcome_evidence(
                     "native_review_artifacts_missing: {item_ctx} requires artifact store for live review lineage authentication"
                 ))
             })?;
-            crate::problem_v7::authenticate_delivered_native_acceptance_closure(
+            crate::problem_v7::authenticate_delivered_native_acceptance_closure_with_budget(
                 &item_ctx,
                 snap,
                 art_store,
                 native,
                 acc_id,
-                crate::problem_v7::NativeCreditAuthOptions {
-                    require_cross_family: false,
-                    require_link: true,
-                },
+                false,
+                &mut shared_budget,
             )
             .map_err(|e| {
                 CoreError::Validation(if expect_non_root {

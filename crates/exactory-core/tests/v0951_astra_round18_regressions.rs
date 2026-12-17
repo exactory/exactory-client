@@ -1373,21 +1373,21 @@ fn round18_p0_2_reviewed_witness_tampering_route_review_auth_and_v1_downgrade_re
 
     test_mutation(
         "empty_checkpoints",
-        "native_attempt_witness_mismatch",
+        "native_attempt_witness_invalid",
         &|s| s["checkpoints"] = json!([]),
         false,
         false,
     )?;
     test_mutation(
         "nonexistent_checkpoint_id",
-        "native_attempt_witness_mismatch",
+        "native_attempt_witness_invalid",
         &|s| s["acceptances"][0]["checkpoint_id"] = json!("checkpoint-999999"),
         false,
         false,
     )?;
     test_mutation(
         "mismatched_checkpoint_claim_identity",
-        "native_attempt_witness_mismatch",
+        "native_attempt_witness_invalid",
         &|s| s["checkpoints"][0]["claim_identity"] = json!("0".repeat(64)),
         false,
         false,
@@ -2450,9 +2450,16 @@ fn round18_p1_6_memoized_dag_witness_and_beyond_64_route_combinations() -> TestR
         if expect_ok {
             res.map_err(|e| format!("{tag}: expected valid witness to succeed, got: {e}"))?;
         } else {
+            let err = res
+                .err()
+                .ok_or_else(|| format!("{tag}: extraneous witness ID must be rejected"))?;
+            let msg = err.to_string();
             assert!(
-                res.is_err(),
-                "{tag}: extraneous witness ID must be rejected"
+                msg.contains("native_attempt_witness_mismatch")
+                    && (msg.contains("do not compose")
+                        || msg.contains("does not form")
+                        || msg.contains("witness")),
+                "{tag}: expected native_attempt_witness_mismatch for extraneous witness discrepancy, got: {msg}"
             );
         }
         Ok(())

@@ -3480,6 +3480,9 @@ fn verify_and_build_execution_finalization(
     prelaunch: &Value,
     artifacts: &ArtifactStore,
     allow_cas_write: bool,
+    plans: &BTreeMap<String, Value>,
+    admissions: &BTreeMap<String, Value>,
+    events: &[crate::store::StoreEvent],
 ) -> CoreResult<VerifiedExecutionFinalization> {
     let req_str = |obj: &Value, field: &str, ctx: &str| -> CoreResult<String> {
         obj.get(field)
@@ -4337,68 +4340,20 @@ fn verify_and_build_execution_finalization(
         if protocol_version >= EXECUTION_PROTOCOL_VERSION_V2 {
             obj.insert("protocol_version".into(), json!(protocol_version));
         }
-        if prelaunch
-            .get("prospective_plan_pinned")
-            .and_then(Value::as_bool)
-            == Some(true)
+        if is_v2
+            || prelaunch
+                .get("prospective_plan_pinned")
+                .and_then(Value::as_bool)
+                == Some(true)
         {
-            if prelaunch
-                .get("prospective_requirements_source")
-                .and_then(Value::as_str)
-                == Some("cycle")
-            {
-                let proj = prelaunch
-                    .get("prospective_cycle_requirements_projection")
-                    .filter(|v| v.is_object())
-                    .ok_or_else(|| {
-                        CoreError::Validation(format!(
-                            "prospective_requirements_invalid: prelaunch for '{admission_id}' is missing prospective_cycle_requirements_projection"
-                        ))
-                    })?;
-                let dig = prelaunch
-                    .get("prospective_cycle_requirements_digest")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        CoreError::Validation(format!(
-                            "prospective_requirements_invalid: prelaunch for '{admission_id}' is missing prospective_cycle_requirements_digest"
-                        ))
-                    })?;
-                let actual_dig = compute_canonical_digest(proj)?;
-                if actual_dig != dig {
-                    return Err(CoreError::Validation(format!(
-                        "prospective_requirements_mismatch: prelaunch cycle projection digest '{actual_dig}' disagrees with '{dig}'"
-                    )));
-                }
-                let (exp_val, exp_non_val) =
-                    crate::research::extract_prospective_plan_requirements(None, Some(proj));
-                let rec_val: Vec<String> = prelaunch
-                    .get("prospective_validation_requirement_ids")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let rec_non_val: Vec<String> = prelaunch
-                    .get("prospective_non_validation_requirement_ids")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if rec_val != exp_val || rec_non_val != exp_non_val {
-                    return Err(CoreError::Validation(format!(
-                        "prospective_requirements_mismatch: prelaunch requirement lists for '{admission_id}' disagree with authenticated cycle projection"
-                    )));
-                }
-            }
+            validate_prospective_prelaunch_consistency(
+                &admission_id,
+                &cycle_id,
+                prelaunch,
+                plans,
+                admissions,
+                events,
+            )?;
             obj.insert("prospective_plan_pinned".into(), Value::Bool(true));
             for field in [
                 "prospective_plan_id",
@@ -4700,10 +4655,26 @@ pub fn preview_reconcile_experiment_run(
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("claimed");
-    let protocol_version = existing
-        .get("protocol_version")
-        .and_then(Value::as_u64)
-        .unwrap_or(1);
+    let binding_opt = snap.get_record("execution_binding", &admission_id);
+    let admission_opt = snap.get_record("execution_admission", &admission_id);
+    let protocol_version = resolve_managed_prelaunch_protocol_version(existing, binding_opt)?;
+    let _ = validate_managed_recovery_claim_identity(
+        &admission_id,
+        binding_opt,
+        admission_opt,
+        existing,
+        protocol_version,
+        None,
+    )?;
+    let owner_request_id = existing
+        .get("request_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !owner_request_id.is_empty()
+        && let Some(req_claim) = snap.get_record("execution_request_claim", owner_request_id)
+    {
+        validate_request_claim_ownership(&admission_id, existing, req_claim)?;
+    }
     let has_pinned_receipt = existing
         .get("terminal_receipt")
         .is_some_and(|v| !v.is_null());
@@ -4743,16 +4714,18 @@ pub fn preview_reconcile_experiment_run(
                     .into(),
             )
         })?;
-        let _ = validate_managed_recovery_claim_identity(
-            &admission_id,
-            snap.get_record("execution_binding", &admission_id),
-            snap.get_record("execution_admission", &admission_id),
-            existing,
-            protocol_version,
-            None,
-        )?;
         let artifacts = store.build_artifact_store();
-        let verified = verify_and_build_execution_finalization(rdir, existing, &artifacts, false)?;
+        let plans = snap.list_kind("cycle_plan");
+        let admissions = snap.list_kind("execution_admission");
+        let verified = verify_and_build_execution_finalization(
+            rdir,
+            existing,
+            &artifacts,
+            false,
+            &plans,
+            &admissions,
+            &snap.events,
+        )?;
         let mut preview_map = Map::new();
         preview_map.insert("admission_id".into(), Value::String(admission_id));
         preview_map.insert("status".into(), Value::String("recovered_terminal".into()));
@@ -4839,6 +4812,336 @@ pub(crate) struct ValidatedAdmissionBindingIdentity {
     pub(crate) admission_id: String,
     pub(crate) cycle_id: String,
     pub(crate) binding_digest: String,
+}
+
+/// Resolves one authoritative protocol version for an `execution_prelaunch` record (P1-2),
+/// rejecting malformed/non-integer/unsupported values and preventing v2 records from silently
+/// falling back to v1 classification.
+pub(crate) fn resolve_managed_prelaunch_protocol_version(
+    prelaunch: &Value,
+    binding_opt: Option<&Value>,
+) -> CoreResult<u64> {
+    let has_v2_markers = binding_opt.is_some_and(|b| b.get("layout_version").is_some())
+        || prelaunch.get("launch_supervision").is_some()
+        || prelaunch.get("prospective_plan_pinned").is_some();
+    match prelaunch.get("protocol_version") {
+        None => Ok(if has_v2_markers {
+            EXECUTION_PROTOCOL_VERSION_V2
+        } else {
+            1
+        }),
+        Some(Value::Null) => {
+            if has_v2_markers {
+                Err(CoreError::Validation(
+                    "prelaunch_protocol_invalid: v2 execution_prelaunch has null protocol_version"
+                        .into(),
+                ))
+            } else {
+                Ok(1)
+            }
+        }
+        Some(val) => {
+            let ver = val.as_u64().ok_or_else(|| {
+                CoreError::Validation(
+                    "prelaunch_protocol_invalid: execution_prelaunch protocol_version must be an integer"
+                        .into(),
+                )
+            })?;
+            if !(1..=EXECUTION_PROTOCOL_VERSION_V2).contains(&ver) {
+                return Err(CoreError::Validation(format!(
+                    "prelaunch_protocol_invalid: unsupported execution_prelaunch protocol_version {ver}"
+                )));
+            }
+            if ver < EXECUTION_PROTOCOL_VERSION_V2 && has_v2_markers {
+                return Err(CoreError::Validation(format!(
+                    "prelaunch_protocol_mismatch: execution_prelaunch carries v2 markers but declares protocol_version {ver}"
+                )));
+            }
+            Ok(ver)
+        }
+    }
+}
+
+/// Verifies that an `execution_request_claim` record belongs to the exact admission, generation,
+/// and invocation of the prelaunch record before any reconciliation status transition (P1-2).
+fn validate_request_claim_ownership(
+    admission_id: &str,
+    prelaunch: &Value,
+    req_claim: &Value,
+) -> CoreResult<()> {
+    let claim_adm = req_claim
+        .get("admission_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if claim_adm != admission_id {
+        return Err(CoreError::Validation(format!(
+            "execution_request_claim_mismatch: execution_request_claim admission_id '{claim_adm}' disagrees with '{admission_id}'"
+        )));
+    }
+    if let Some(pre_gen) = prelaunch
+        .get("generation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let claim_gen = req_claim
+            .get("generation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if claim_gen != pre_gen {
+            return Err(CoreError::Validation(format!(
+                "execution_request_claim_mismatch: execution_request_claim generation_id '{claim_gen}' disagrees with prelaunch '{pre_gen}'"
+            )));
+        }
+    }
+    if let Some(pre_inv) = prelaunch
+        .get("invocation_digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let claim_inv = req_claim
+            .get("invocation_digest")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if claim_inv != pre_inv {
+            return Err(CoreError::Validation(format!(
+                "execution_request_claim_mismatch: execution_request_claim invocation_digest '{claim_inv}' disagrees with prelaunch '{pre_inv}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Finds the original committed `execution_prelaunch` record in the immutable event log for
+/// `(admission_id, generation_id)` (P1-1).
+pub(crate) fn find_committed_prelaunch_event_record<'a>(
+    events: &'a [crate::store::StoreEvent],
+    admission_id: &str,
+    generation_id: Option<&str>,
+) -> (Option<&'a Value>, bool) {
+    let mut saw_any_for_admission = false;
+    for ev in events.iter().rev() {
+        if ev.operation != "execution.prelaunch" {
+            continue;
+        }
+        for ch in &ev.changes {
+            if ch.kind == "execution_prelaunch" && ch.key == admission_id {
+                saw_any_for_admission = true;
+                match generation_id {
+                    Some(gen_id) => {
+                        if ch
+                            .value
+                            .get("generation_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            == Some(gen_id)
+                        {
+                            return (Some(&ch.value), true);
+                        }
+                    }
+                    None => return (Some(&ch.value), true),
+                }
+            }
+        }
+    }
+    (None, saw_any_for_admission)
+}
+
+/// Validates a v2 prelaunch record's prospective plan/cycle projection against:
+/// 1. explicit non-null `prospective_requirements_source` (`"plan"` or `"cycle"`),
+/// 2. original committed `execution.prelaunch` event for `(admission_id, generation_id)` when present,
+/// 3. admission-specific plan governance (`validate_plan_matches_admission` + `admission.plan_id`/`plan_digest`),
+/// 4. digest-verified plan or cycle projection and exact derived requirement lists (P1-1).
+pub(crate) fn validate_prospective_prelaunch_consistency(
+    admission_id: &str,
+    cycle_id: &str,
+    prelaunch: &Value,
+    plans: &BTreeMap<String, Value>,
+    admissions: &BTreeMap<String, Value>,
+    events: &[crate::store::StoreEvent],
+) -> CoreResult<()> {
+    if prelaunch
+        .get("prospective_plan_pinned")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
+        return Err(CoreError::Validation(format!(
+            "prospective_requirements_invalid: v2 prelaunch for '{admission_id}' is missing prospective_plan_pinned: true"
+        )));
+    }
+    let src = prelaunch
+        .get("prospective_requirements_source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| matches!(*s, "plan" | "cycle"))
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "prospective_requirements_invalid: v2 prelaunch for '{admission_id}' must carry non-null prospective_requirements_source ('plan' or 'cycle')"
+            ))
+        })?;
+    let gen_id = prelaunch
+        .get("generation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (committed_opt, saw_any_event) =
+        find_committed_prelaunch_event_record(events, admission_id, gen_id);
+    if let Some(committed) = committed_opt {
+        for field in [
+            "prospective_plan_pinned",
+            "prospective_plan_id",
+            "prospective_plan_digest",
+            "prospective_requirements_source",
+            "prospective_cycle_requirements_projection",
+            "prospective_cycle_requirements_digest",
+            "prospective_validation_requirement_ids",
+            "prospective_non_validation_requirement_ids",
+        ] {
+            if prelaunch.get(field) != committed.get(field) {
+                return Err(CoreError::Validation(format!(
+                    "prospective_requirements_mismatch: prelaunch field '{field}' for '{admission_id}' disagrees with original committed execution.prelaunch event"
+                )));
+            }
+        }
+    } else if saw_any_event {
+        return Err(CoreError::Validation(format!(
+            "prospective_requirements_mismatch: prelaunch generation for '{admission_id}' has no matching committed execution.prelaunch event"
+        )));
+    }
+
+    let parse_req_list = |field: &str| -> CoreResult<Vec<String>> {
+        let arr = prelaunch
+            .get(field)
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "prospective_requirements_invalid: prelaunch for '{admission_id}' missing array '{field}'"
+                ))
+            })?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let s = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "prospective_requirements_invalid: prelaunch '{field}' contains invalid entry"
+                    ))
+                })?;
+            out.push(s.to_string());
+        }
+        Ok(out)
+    };
+    let rec_val = parse_req_list("prospective_validation_requirement_ids")?;
+    let rec_non_val = parse_req_list("prospective_non_validation_requirement_ids")?;
+
+    let p_plan_id = prelaunch
+        .get("prospective_plan_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let p_plan_dig = prelaunch
+        .get("prospective_plan_digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(pid) = p_plan_id {
+        let expected_dig = p_plan_dig.ok_or_else(|| {
+            CoreError::Validation(format!(
+                "prospective_requirements_invalid: prelaunch for '{admission_id}' sets prospective_plan_id without prospective_plan_digest"
+            ))
+        })?;
+        let plan_val = plans.get(pid).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "cycle_plan_missing: prelaunch for '{admission_id}' references unknown cycle_plan '{pid}'"
+            ))
+        })?;
+        let actual_dig = compute_canonical_digest(plan_val)?;
+        if actual_dig != expected_dig {
+            return Err(CoreError::Validation(format!(
+                "prospective_requirements_mismatch: cycle_plan '{pid}' digest '{actual_dig}' disagrees with pinned '{expected_dig}'"
+            )));
+        }
+        validate_plan_matches_admission(pid, plan_val, cycle_id, admission_id)?;
+        if let Some(adm_val) = admissions.get(admission_id) {
+            if let Some(adm_pid) = adm_val
+                .get("plan_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && adm_pid != pid
+            {
+                return Err(CoreError::Validation(format!(
+                    "cycle_plan_mismatch: execution_admission '{admission_id}' binds plan_id '{adm_pid}', not '{pid}'"
+                )));
+            }
+            if let Some(adm_pdig) = adm_val
+                .get("plan_digest")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && adm_pdig != expected_dig
+            {
+                return Err(CoreError::Validation(format!(
+                    "plan_digest_mismatch: execution_admission '{admission_id}' binds plan_digest '{adm_pdig}', not '{expected_dig}'"
+                )));
+            }
+        }
+        if src == "plan" {
+            let (exp_val, exp_non_val) =
+                crate::research::extract_prospective_plan_requirements(Some(plan_val), None);
+            if rec_val != exp_val || rec_non_val != exp_non_val {
+                return Err(CoreError::Validation(format!(
+                    "prospective_requirements_mismatch: prelaunch requirement lists for '{admission_id}' disagree with authenticated cycle_plan '{pid}'"
+                )));
+            }
+            return Ok(());
+        }
+    } else if p_plan_dig.is_some() || src == "plan" {
+        return Err(CoreError::Validation(format!(
+            "prospective_requirements_invalid: prelaunch for '{admission_id}' has inconsistent prospective_plan_id / prospective_requirements_source '{src}'"
+        )));
+    }
+
+    // src == "cycle"
+    let proj = prelaunch
+        .get("prospective_cycle_requirements_projection")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "prospective_requirements_invalid: prelaunch for '{admission_id}' is missing prospective_cycle_requirements_projection"
+            ))
+        })?;
+    let dig = prelaunch
+        .get("prospective_cycle_requirements_digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "prospective_requirements_invalid: prelaunch for '{admission_id}' is missing prospective_cycle_requirements_digest"
+            ))
+        })?;
+    let actual_dig = compute_canonical_digest(proj)?;
+    if actual_dig != dig {
+        return Err(CoreError::Validation(format!(
+            "prospective_requirements_mismatch: prelaunch cycle projection digest '{actual_dig}' disagrees with '{dig}'"
+        )));
+    }
+    let (exp_val, exp_non_val) =
+        crate::research::extract_prospective_plan_requirements(None, Some(proj));
+    if rec_val != exp_val || rec_non_val != exp_non_val {
+        return Err(CoreError::Validation(format!(
+            "prospective_requirements_mismatch: prelaunch requirement lists for '{admission_id}' disagree with authenticated cycle projection"
+        )));
+    }
+    Ok(())
 }
 
 /// Shared snapshot/transaction-independent managed claim identity validator (P1-4)
@@ -5145,10 +5448,18 @@ pub fn reconcile_experiment_run_with_publish_hook(
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("claimed");
-            let protocol_version = existing
-                .get("protocol_version")
-                .and_then(Value::as_u64)
-                .unwrap_or(1);
+            let binding_opt = tx.get_record("execution_binding", &admission_id);
+            let admission_opt = tx.get_record("execution_admission", &admission_id);
+            let protocol_version =
+                resolve_managed_prelaunch_protocol_version(&existing, binding_opt)?;
+            let _ = validate_managed_recovery_claim_identity(
+                &admission_id,
+                binding_opt,
+                admission_opt,
+                &existing,
+                protocol_version,
+                None,
+            )?;
             let has_pinned_receipt = existing
                 .get("terminal_receipt")
                 .is_some_and(|v| !v.is_null());
@@ -5162,6 +5473,11 @@ pub fn reconcile_experiment_run_with_publish_hook(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            if !owner_request_id.is_empty()
+                && let Some(req_claim) = tx.get_record("execution_request_claim", &owner_request_id)
+            {
+                validate_request_claim_ownership(&admission_id, &existing, req_claim)?;
+            }
 
             let run_dir = if run_id.is_empty() {
                 None
@@ -5201,20 +5517,19 @@ pub fn reconcile_experiment_run_with_publish_hook(
                         "execution_terminal_evidence_invalid: missing run directory for terminal recovery".into(),
                     )
                 })?;
-                // P1-4: Verify committed admission, binding, and prelaunch identity via the
-                // shared typed validator before publishing terminal recovery records.
-                let _ = validate_managed_recovery_claim_identity(
-                    &admission_id,
-                    tx.get_record("execution_binding", &admission_id),
-                    tx.get_record("execution_admission", &admission_id),
-                    &existing,
-                    protocol_version,
-                    None,
-                )?;
                 // Validate full terminal evidence via the exact same validator used by normal finalization (P0-2, P1-A).
                 // On validation failure, refuse recovery and never mark the claim 'reconciled'.
-                let verified =
-                    verify_and_build_execution_finalization(rdir, &existing, &artifacts, true)?;
+                let plans = tx.list_kind("cycle_plan");
+                let admissions = tx.list_kind("execution_admission");
+                let verified = verify_and_build_execution_finalization(
+                    rdir,
+                    &existing,
+                    &artifacts,
+                    true,
+                    &plans,
+                    &admissions,
+                    tx.events(),
+                )?;
                 if verified.terminal_missing_on_disk {
                     write_confined_new_json_file_with_hook(
                         workspace,
@@ -6890,8 +7205,18 @@ pub async fn run_admitted_experiment(
     let _ = write_canonical_json_file(&run_dir.join("terminal.json"), &terminal_doc, false)?;
 
     // Build and verify finalization records through the exact same shared validator used by reconciliation (P0-2).
-    let verified =
-        verify_and_build_execution_finalization(&run_dir, &sealed_prelaunch, &artifacts, false)?;
+    let pre_obs_snap = store.load_snapshot()?;
+    let pre_obs_plans = pre_obs_snap.list_kind("cycle_plan");
+    let pre_obs_adms = pre_obs_snap.list_kind("execution_admission");
+    let verified = verify_and_build_execution_finalization(
+        &run_dir,
+        &sealed_prelaunch,
+        &artifacts,
+        false,
+        &pre_obs_plans,
+        &pre_obs_adms,
+        &pre_obs_snap.events,
+    )?;
     let _ = write_canonical_json_file(&run_dir.join("summary.json"), &verified.summary_doc, false)?;
 
     let mut completed_prelaunch = sealed_prelaunch.clone();
@@ -7333,7 +7658,10 @@ pub async fn run_exploratory_probe(workspace: &Path, options: &ProbeOptions) -> 
     run_exploratory_probe_with_launch_hook(workspace, options, None::<fn() -> CoreResult<()>>).await
 }
 
-fn acquire_probe_lock_blocking(workspace: &Path, probe_id: &str) -> CoreResult<File> {
+fn acquire_probe_lock_blocking(
+    workspace: &Path,
+    probe_id: &str,
+) -> CoreResult<crate::store::FileLockGuard> {
     let locks_dir = ensure_confined_dir_chain(workspace, &[".exactory", "probe-locks"])?;
     let lock_path = locks_dir.join(format!("{probe_id}.lock"));
     let mut opts = OpenOptions::new();
@@ -7346,7 +7674,7 @@ fn acquire_probe_lock_blocking(workspace: &Path, probe_id: &str) -> CoreResult<F
     #[cfg(unix)]
     rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
         .map_err(|e| CoreError::format_io(&lock_path, std::io::Error::from(e)))?;
-    Ok(file)
+    Ok(crate::store::FileLockGuard::from_locked_file(file))
 }
 
 #[cfg(unix)]
@@ -9775,6 +10103,44 @@ mod tests {
             pid: self_pid,
             start_time: Some("Mon Jan  1 00:00:00 1990".into()),
         })?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_lock_guard_explicitly_unlocks_even_with_live_duplicated_descriptor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rustix::fs::{FlockOperation, flock};
+
+        let dir = tempdir()?;
+        let guard = acquire_probe_lock_blocking(dir.path(), "probe-dup-fd")?;
+        let duplicated_fd = guard.try_clone_file()?;
+        let lock_path = dir.path().join(".exactory/probe-locks/probe-dup-fd.lock");
+
+        let probe_while_held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        assert!(
+            flock(&probe_while_held, FlockOperation::NonBlockingLockExclusive).is_err(),
+            "independent open must observe exclusive probe lock while guard is held"
+        );
+        drop(probe_while_held);
+
+        // Drop the guard while the duplicated descriptor stays open (simulating a forked child).
+        drop(guard);
+
+        let probe_after_drop = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        flock(&probe_after_drop, FlockOperation::NonBlockingLockExclusive).map_err(|err| {
+            format!(
+                "probe lock must unlock explicitly on Drop even while duplicated fd remains open: {err}"
+            )
+        })?;
+        let _ = flock(&probe_after_drop, FlockOperation::Unlock);
+        drop(duplicated_fd);
         Ok(())
     }
 }

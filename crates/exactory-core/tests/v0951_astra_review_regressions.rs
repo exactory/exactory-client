@@ -421,11 +421,13 @@ async fn criterion1_concurrent_execution_ownership_replay_and_reconcile() -> Tes
                 json!({
                     "id": "adm-recover-1",
                     "admission_id": "adm-recover-1",
+                    "cycle_id": "cycle-1",
                     "run_id": "dead-run-001",
                     "generation_id": "gen-dead-1",
                     "request_id": "req-crashed-caller",
                     "binding_digest": bind2_digest,
                     "config_sha256": "a".repeat(64),
+                    "protocol_version": 2,
                     "status": "claimed"
                 }),
             )?;

@@ -657,6 +657,7 @@ fn round4_reg01_p0_a_launcher_disappears_while_child_alive_blocks_relaunch() -> 
     fs::write(
         run_dir.join("spawn.json"),
         serde_json::to_vec(&json!({
+            "protocol_version": 2,
             "run_id": run_id,
             "generation_id": "gen-1",
             "status": "spawned",
@@ -677,8 +678,10 @@ fn round4_reg01_p0_a_launcher_disappears_while_child_alive_blocks_relaunch() -> 
                 json!({
                     "id": "adm-p0a",
                     "admission_id": "adm-p0a",
+                    "cycle_id": "cycle-1",
                     "run_id": run_id,
                     "generation_id": "gen-1",
+                    "protocol_version": 2,
                     "status": "spawned",
                     "binding_digest": binding_digest
                 }),
@@ -768,8 +771,10 @@ fn round4_reg01_p0_a_launcher_disappears_while_child_alive_blocks_relaunch() -> 
                 json!({
                     "id": "adm-p0a",
                     "admission_id": "adm-p0a",
+                    "cycle_id": "cycle-1",
                     "run_id": run_id,
                     "generation_id": "gen-1",
+                    "protocol_version": 2,
                     "status": "spawned",
                     "child_pid": live_pid,
                     "binding_digest": binding_digest
@@ -811,26 +816,43 @@ fn round4_reg01_p0_a_launcher_disappears_while_child_alive_blocks_relaunch() -> 
         rev2,
         "req-seed-enotdir",
         |tx| {
+            let enotdir_bind_base = json!({
+                "admission_id": "adm-enotdir",
+                "cycle_id": "c1",
+                "backend": "local",
+                "script": "code/run.py",
+                "timeout_seconds": 15.0,
+                "invocation_identity": "id-enotdir",
+                "layout_version": 2
+            });
+            let enotdir_dig = compute_canonical_digest(&enotdir_bind_base)?;
+            let mut enotdir_bind = enotdir_bind_base;
+            enotdir_bind["id"] = json!("adm-enotdir");
+            enotdir_bind["binding_digest"] = json!(enotdir_dig);
             tx.put_record(
-                "execution_binding",
+                "execution_admission",
                 "adm-enotdir",
                 json!({
+                    "id": "adm-enotdir",
                     "admission_id": "adm-enotdir",
                     "cycle_id": "c1",
-                    "backend": "local",
                     "script": "code/run.py",
-                    "timeout_seconds": 15.0,
-                    "invocation_identity": "id-enotdir"
+                    "backend": "local",
+                    "binding_digest": enotdir_dig
                 }),
             )?;
+            tx.put_record("execution_binding", "adm-enotdir", enotdir_bind)?;
             tx.put_record(
                 "execution_prelaunch",
                 "adm-enotdir",
                 json!({
                     "id": "adm-enotdir",
                     "admission_id": "adm-enotdir",
+                    "cycle_id": "c1",
+                    "binding_digest": enotdir_dig,
                     "run_id": "run-enotdir-1",
                     "generation_id": "gen-1",
+                    "protocol_version": 2,
                     "status": "claimed",
                     "invocation_identity": "id-enotdir"
                 }),

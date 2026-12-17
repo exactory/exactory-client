@@ -1080,6 +1080,142 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
     }
 
     let store = ResearchStore::open(root, false)?;
+    let artifacts_a3 = store.build_artifact_store();
+    let att_claim_obj_pre = json!({
+        "statement": "∀ n : Nat, n ≥ 2 → n * n ≥ n * n",
+        "quantifiers": [],
+        "assumption_ids": [],
+        "proof_policy": "lean-kernel",
+        "scope": {"kind": "named", "name": "alpha10_lean"}
+    });
+    let att_contract_pre = json!({
+        "root_obligation": "obligation-000001",
+        "proof_policy": "lean-kernel",
+        "original_claim": att_claim_obj_pre
+    });
+    let att_contract_dig = exactory_core::store::compute_canonical_digest(&att_contract_pre)?;
+    let att_claim_id_pre = exactory_core::math_search::compute_claim_identity(&att_claim_obj_pre)?;
+    let att_cand_pre = json!({
+        "outcome": "proof",
+        "claim_identity": att_claim_id_pre,
+        "classification": "analytical",
+        "standard": "lean-kernel",
+        "dependency_ids": [],
+        "formal_target": att_res_doc["formal_target"]
+    });
+    let att_cdig_pre = exactory_core::store::compute_canonical_digest(&att_cand_pre)?;
+    let att_pkt_obj = json!({
+        "id": "checkpoint-attested",
+        "obligation_id": "obligation-000001",
+        "kind": "proof",
+        "claim": att_claim_obj_pre,
+        "result_candidate": att_cand_pre
+    });
+    let att_ck_sha_pre = exactory_core::store::compute_canonical_digest(&att_pkt_obj)?;
+    let att_out_doc = json!({
+        "decision": "approve",
+        "objective_id": "obj-alpha10",
+        "contract_digest": att_contract_dig,
+        "target_id": "checkpoint-attested",
+        "packet_sha256": att_ck_sha_pre,
+        "checkpoint_sha256": att_ck_sha_pre,
+        "reviewer_id": "rev-alpha10",
+        "blocking_objections": [],
+        "findings": {"openness": {"outcome": "supported_open"}}
+    });
+    let att_out_ref = artifacts_a3.put_bytes(
+        exactory_core::store::encode_canonical_json(&att_out_doc)?.as_bytes(),
+        "application/json",
+    )?;
+    rev = extract_rev(&exactory_core::review::register_review_route(
+        root,
+        json!({
+            "id": "route-openai-a3",
+            "adapter": "openai_responses_v1",
+            "model": "gpt-6.3-astra",
+            "endpoint": "https://api.openai.com/v1/responses",
+            "configuration": {}
+        }),
+        rev,
+        "req-route-a3",
+    )?)?;
+    rev = extract_rev(&exactory_core::review::set_review_budget(
+        root,
+        Some(32),
+        "alpha10 budget",
+        rev,
+        "req-bud-a3",
+    )?)?;
+    rev = extract_rev(&exactory_core::review::record_route_probe(
+        root,
+        json!({
+            "id": "probe-openai-a3",
+            "route_id": "route-openai-a3",
+            "status": "completed",
+            "allowed_control": "allow-a3",
+            "evidence_control": "evid-a3",
+            "observed_text": "allow-a3 evid-a3",
+            "excluded_sources_checked": exactory_core::review::EXCLUDED_SOURCES,
+            "excluded_controls": [],
+            "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+            "context_evidence": {
+                "input_verified": true,
+                "context_provenance": "harness_constructed_http_wire",
+                "excluded_sources": exactory_core::review::EXCLUDED_SOURCES,
+                "tool_calls_count": 0,
+                "compaction_detected": false,
+                "canary_clean": true,
+                "email_leak_clean": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire"
+            }
+        }),
+        rev,
+        "req-probe-a3",
+    )?)?;
+    rev = extract_rev(&exactory_core::review::create_review_assignment(
+        root,
+        json!({
+            "id": "asg-alpha10",
+            "dossier_id": "checkpoint-attested",
+            "role": "result",
+            "route_id": "route-openai-a3",
+            "reviewer_id": "rev-alpha10",
+            "author_id": "author-1",
+            "context": {
+                "objective_id": "obj-alpha10",
+                "contract_digest": att_contract_dig,
+                "target_id": "checkpoint-attested",
+                "packet_sha256": att_ck_sha_pre,
+                "checkpoint_sha256": att_ck_sha_pre,
+                "native_packet": att_pkt_obj
+            }
+        }),
+        rev,
+        "req-asg-a3",
+    )?)?;
+    rev = extract_rev(&exactory_core::review::record_review_run(
+        root,
+        json!({
+            "id": "run-alpha10",
+            "assignment_id": "asg-alpha10",
+            "route_id": "route-openai-a3",
+            "status": "completed",
+            "output": att_out_ref,
+            "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+            "context_evidence": {
+                "input_verified": true,
+                "context_provenance": "harness_constructed_http_wire",
+                "excluded_sources": exactory_core::review::EXCLUDED_SOURCES,
+                "tool_calls_count": 0,
+                "compaction_detected": false,
+                "canary_clean": true,
+                "email_leak_clean": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire"
+            }
+        }),
+        rev,
+        "req-run-a3",
+    )?)?;
     rev = extract_rev(&store.mutate(
         "test.seed_native_attempts",
         json!({}),
@@ -1125,41 +1261,24 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
                 "receipt_sha256": att_rcpt
             }))?;
             tx.put_record("native_step_verification", &sv_key, att_step_rec.clone())?;
-            let att_claim_obj = json!({
-                "statement": "∀ n : Nat, n ≥ 2 → n * n ≥ n * n",
-                "quantifiers": [],
-                "assumption_ids": [],
-                "proof_policy": "lean-kernel",
-                "scope": {"kind": "named", "name": "alpha10_lean"}
-            });
-            let att_claim_id = exactory_core::math_search::compute_claim_identity(&att_claim_obj)?;
-            let att_cand = json!({
-                "outcome": "proof",
-                "claim_identity": att_claim_id,
-                "classification": "analytical",
-                "standard": "lean-kernel",
-                "dependency_ids": [],
-                "formal_target": att_res_doc["formal_target"]
-            });
-            let att_cdig = exactory_core::store::compute_canonical_digest(&att_cand)?;
-            let att_ck_sha = exactory_core::store::compute_canonical_digest(&json!({
-                "id": "ck-attested",
-                "cdig": att_cdig
-            }))?;
             let att_acc = json!({
                 "id": "acc-attested",
                 "obligation_id": "obligation-000001",
-                "checkpoint_id": "ck-attested",
+                "checkpoint_id": "checkpoint-attested",
                 "status": "accepted",
                 "standard": "lean-kernel",
                 "classification": "analytical",
                 "outcome": "proof",
                 "witness_eligible": true,
                 "dependency_ids": [],
-                "claim": att_claim_obj,
-                "claim_identity": att_claim_id,
-                "checkpoint_sha256": att_ck_sha,
-                "result_candidate_digest": att_cdig,
+                "claim": att_claim_obj_pre,
+                "claim_identity": att_claim_id_pre,
+                "checkpoint_sha256": att_ck_sha_pre,
+                "result_candidate_digest": att_cdig_pre,
+                "review_assignment_id": "asg-alpha10",
+                "acceptance_policy_version": 2,
+                "attestation_invocation_id": "run-alpha10",
+                "attestation_output_digest": att_out_ref.sha256,
                 "isolation_assurance_tier": "harness_constructed_http_wire",
                 "independence_standing": "cross_family_attested",
                 "axiom_check_status": att_ax,
@@ -1178,6 +1297,67 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
                     }]
                 }
             });
+            let mut deliv_proj = serde_json::Map::new();
+            for key in [
+                "id",
+                "checkpoint_id",
+                "obligation_id",
+                "outcome",
+                "classification",
+                "standard",
+                "status",
+                "claims_openness",
+                "evidence_digests",
+                "dependency_ids",
+                "route_id",
+                "claim_identity",
+                "checkpoint_sha256",
+                "result_candidate_digest",
+                "acceptance_policy_version",
+                "formal_target",
+                "formal_semantics",
+                "formal_correspondence_standing",
+                "formal_correspondence_attestation_digest",
+                "review_id",
+                "review_assignment_id",
+                "attestation_invocation_id",
+                "attestation_output_digest",
+            ] {
+                if let Some(val) = att_acc.get(key)
+                    && !val.is_null()
+                {
+                    deliv_proj.insert(key.to_string(), val.clone());
+                }
+            }
+            let att_deliv_dig =
+                exactory_core::store::compute_canonical_digest(&Value::Object(deliv_proj))?;
+            let att_link_key = exactory_core::store::compute_canonical_digest(&json!({
+                "attack_root": att_canon_root,
+                "objective_id": "obj-alpha10",
+                "acceptance_id": "acc-attested"
+            }))?;
+            tx.put_record(
+                "native_acceptance_review",
+                &att_link_key,
+                json!({
+                    "attack_root": att_canon_root,
+                    "objective_id": "obj-alpha10",
+                    "acceptance_id": "acc-attested",
+                    "checkpoint_id": "checkpoint-attested",
+                    "delivered_acceptance_digest": att_deliv_dig,
+                    "review": {
+                        "assignment_id": "asg-alpha10",
+                        "invocation_id": "run-alpha10",
+                        "output_digest": att_out_ref.sha256,
+                        "reviewer_id": "rev-alpha10",
+                        "checkpoint_sha256": att_ck_sha_pre,
+                        "contract_digest": att_contract_dig,
+                        "strict_envelope": true,
+                        "acceptance_policy_version": 2,
+                        "summary_policy_version": 2
+                    }
+                }),
+            )?;
             tx.put_record(
                 "native_attempt",
                 "na-attested",
@@ -1187,11 +1367,7 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
                     "summary_policy_version": 2,
                     "attack_root": att_canon_root,
                     "objective_id": "obj-alpha10",
-                    "contract": {
-                        "root_obligation": "obligation-000001",
-                        "proof_policy": "lean-kernel",
-                        "original_claim": att_claim_obj
-                    },
+                    "contract": att_contract_pre,
                     "state": {
                         "proof_status": "proved",
                         "execution_status": "resolved",
@@ -1206,18 +1382,18 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
                         "id": "obligation-000001",
                         "status": "accepted",
                         "proof_policy": "lean-kernel",
-                        "claim": att_claim_obj
+                        "claim": att_claim_obj_pre
                     }],
                     "routes": [],
                     "checkpoints": [{
-                        "id": "ck-attested",
+                        "id": "checkpoint-attested",
                         "obligation_id": "obligation-000001",
                         "kind": "proof",
-                        "claim": att_claim_obj,
-                        "claim_identity": att_claim_id,
-                        "checkpoint_sha256": att_ck_sha,
-                        "result_candidate": att_cand,
-                        "result_candidate_digest": att_cdig
+                        "claim": att_claim_obj_pre,
+                        "claim_identity": att_claim_id_pre,
+                        "checkpoint_sha256": att_ck_sha_pre,
+                        "result_candidate": att_cand_pre,
+                        "result_candidate_digest": att_cdig_pre
                     }],
                     "acceptances": [att_acc]
                 }),

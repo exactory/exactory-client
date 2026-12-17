@@ -21,8 +21,8 @@ use crate::problem_v7::{
 use crate::settings::ThinkingLevel;
 use crate::store::{
     ArtifactRef, ArtifactStore, OBJECTS_DIR_REL, ResearchStore, StoreEvent, StoreSnapshot, StoreTx,
-    compute_canonical_digest, encode_canonical_json, stream_regular_file_sha256_and_prefix,
-    validate_sha256_hex,
+    StoredRecord, compute_canonical_digest, encode_canonical_json,
+    stream_regular_file_sha256_and_prefix, validate_sha256_hex,
 };
 use crate::update::is_executable_file;
 use crate::validation::{DEFAULT_JSON_MAX_DEPTH, parse_strict_json};
@@ -1133,8 +1133,24 @@ fn resolve_route_adapter_spec(
     })
 }
 
+type BorrowedRecordTable<'a> = Option<&'a BTreeMap<String, StoredRecord>>;
+
+fn lookup_record_value<'a>(table: BorrowedRecordTable<'a>, key: &str) -> Option<&'a Value> {
+    table.and_then(|map| map.get(key)).map(|rec| &rec.value)
+}
+
+fn contains_record_key(table: BorrowedRecordTable<'_>, key: &str) -> bool {
+    table.is_some_and(|map| map.contains_key(key))
+}
+
+fn iter_record_values<'a>(table: BorrowedRecordTable<'a>) -> impl Iterator<Item = &'a Value> {
+    table
+        .into_iter()
+        .flat_map(|map| map.values().map(|rec| &rec.value))
+}
+
 fn resolve_record_route_adapter<'a>(
-    routes: &'a BTreeMap<String, Value>,
+    routes: BorrowedRecordTable<'a>,
     record: &Value,
     fallback_route_id: Option<&str>,
 ) -> Option<&'a str> {
@@ -1143,7 +1159,9 @@ fn resolve_record_route_adapter<'a>(
         .and_then(Value::as_str)
         .filter(|id| !id.trim().is_empty())
         .or(fallback_route_id)?;
-    routes.get(route_id)?.get("adapter")?.as_str()
+    lookup_record_value(routes, route_id)?
+        .get("adapter")?
+        .as_str()
 }
 
 fn validate_optional_array_field(obj: &Map<String, Value>, field: &str) -> CoreResult<()> {
@@ -2193,13 +2211,12 @@ fn summarize_capacity_state(
 }
 
 fn evaluate_route_state_from_maps(
-    routes: &BTreeMap<String, Value>,
-    probes: &BTreeMap<String, Value>,
-    context_events: &BTreeMap<String, Value>,
+    routes: BorrowedRecordTable<'_>,
+    probes: BorrowedRecordTable<'_>,
+    context_events: BorrowedRecordTable<'_>,
     route_id: &str,
 ) -> CoreResult<Value> {
-    let route = routes
-        .get(route_id)
+    let route = lookup_record_value(routes, route_id)
         .ok_or_else(|| CoreError::Validation(format!("unknown review_route '{route_id}'")))?;
     let route_digest = route
         .get("route_digest")
@@ -2209,7 +2226,7 @@ fn evaluate_route_state_from_maps(
 
     let mut retired_at_rev: Option<u64> = None;
     let mut has_contamination_event = false;
-    for ev in context_events.values() {
+    for ev in iter_record_values(context_events) {
         if ev.get("route_id").and_then(Value::as_str) != Some(route_id) {
             continue;
         }
@@ -2229,8 +2246,7 @@ fn evaluate_route_state_from_maps(
     }
     let retired = retired_at_rev.is_some();
 
-    let mut route_probes: Vec<&Value> = probes
-        .values()
+    let mut route_probes: Vec<&Value> = iter_record_values(probes)
         .filter(|p| p.get("route_id").and_then(Value::as_str) == Some(route_id))
         .collect();
     route_probes.sort_by_key(|p| {
@@ -2306,12 +2322,12 @@ pub(crate) fn collect_panel_independence_for_reviews(
     is_actor_isolated: bool,
     is_bypassed: bool,
 ) -> PanelIndependence {
-    let routes = snap.list_kind("review_route");
-    let probes = snap.list_kind("review_route_probe");
-    let context_events = snap.list_kind("review_context_event");
-    let assignments = snap.list_kind("review_assignment");
-    let attempts = snap.list_kind("review_attempt");
-    let corrections = snap.list_kind("review_output_correction");
+    let routes = snap.records_of_kind("review_route");
+    let probes = snap.records_of_kind("review_route_probe");
+    let context_events = snap.records_of_kind("review_context_event");
+    let assignments = snap.records_of_kind("review_assignment");
+    let attempts = snap.records_of_kind("review_attempt");
+    let corrections = snap.records_of_kind("review_output_correction");
     let build_unknown_lineage = |reviewer_id: String| PanelReviewerLineage {
         reviewer_id,
         lineage: ModelLineage {
@@ -2320,7 +2336,7 @@ pub(crate) fn collect_panel_independence_for_reviews(
         },
     };
     let has_route_contamination = |rid: &str| {
-        let route_meta = routes.get(rid);
+        let route_meta = lookup_record_value(routes, rid);
         let route_digest = route_meta
             .and_then(|route| route.get("route_digest"))
             .and_then(Value::as_str)
@@ -2328,10 +2344,10 @@ pub(crate) fn collect_panel_independence_for_reviews(
         let route_adapter = route_meta
             .and_then(|route| route.get("adapter"))
             .and_then(Value::as_str);
-        context_events.values().any(|ev| {
+        iter_record_values(context_events).any(|ev| {
             ev.get("kind").and_then(Value::as_str) == Some("contamination")
                 && ev.get("route_id").and_then(Value::as_str) == Some(rid)
-        }) || probes.values().any(|probe| {
+        }) || iter_record_values(probes).any(|probe| {
             probe.get("route_id").and_then(Value::as_str) == Some(rid)
                 && (has_contamination_signal(probe)
                     || classify_probe_status(probe, route_digest, route_adapter, true)
@@ -2347,9 +2363,9 @@ pub(crate) fn collect_panel_independence_for_reviews(
         let (attempt_record, is_correction_record) =
             match rv.get("attempt_id").and_then(Value::as_str) {
                 Some(attempt_id) => {
-                    if let Some(att) = attempts.get(attempt_id) {
+                    if let Some(att) = lookup_record_value(attempts, attempt_id) {
                         (Some(att), false)
-                    } else if let Some(cor) = corrections.get(attempt_id) {
+                    } else if let Some(cor) = lookup_record_value(corrections, attempt_id) {
                         (Some(cor), true)
                     } else {
                         (None, false)
@@ -2362,13 +2378,13 @@ pub(crate) fn collect_panel_independence_for_reviews(
         }
         let assignment_id_opt = rv.get("assignment_id").and_then(Value::as_str);
         if let Some(assignment_id) = assignment_id_opt {
-            let has_assignment_contamination = context_events.values().any(|ev| {
+            let has_assignment_contamination = iter_record_values(context_events).any(|ev| {
                 ev.get("kind").and_then(Value::as_str) == Some("contamination")
                     && ev.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
-            }) || attempts.values().any(|att| {
+            }) || iter_record_values(attempts).any(|att| {
                 att.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
                     && has_contamination_signal(att)
-            }) || corrections.values().any(|cor| {
+            }) || iter_record_values(corrections).any(|cor| {
                 cor.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
                     && has_contamination_signal(cor)
             });
@@ -2376,7 +2392,8 @@ pub(crate) fn collect_panel_independence_for_reviews(
                 is_contaminated = true;
             }
         }
-        let Some(asg) = assignment_id_opt.and_then(|assignment_id| assignments.get(assignment_id))
+        let Some(asg) = assignment_id_opt
+            .and_then(|assignment_id| lookup_record_value(assignments, assignment_id))
         else {
             all_routes_verified = false;
             lineages.push(build_unknown_lineage(String::new()));
@@ -2400,7 +2417,7 @@ pub(crate) fn collect_panel_independence_for_reviews(
             is_contaminated = true;
         }
         let asg_route_state =
-            evaluate_route_state_from_maps(&routes, &probes, &context_events, route_id).ok();
+            evaluate_route_state_from_maps(routes, probes, context_events, route_id).ok();
         let asg_route_status = asg_route_state.as_ref().and_then(|state| {
             state
                 .get("context_status")
@@ -2415,7 +2432,7 @@ pub(crate) fn collect_panel_independence_for_reviews(
         if asg_route_status.as_deref() == Some("contaminated") {
             is_contaminated = true;
         }
-        let Some(route) = routes.get(route_id) else {
+        let Some(route) = lookup_record_value(routes, route_id) else {
             all_routes_verified = false;
             lineages.push(build_unknown_lineage(reviewer_id));
             continue;
@@ -2453,7 +2470,7 @@ pub(crate) fn collect_panel_independence_for_reviews(
                 (route_id, false)
             }
         };
-        let Some(effective_route) = routes.get(effective_route_id) else {
+        let Some(effective_route) = lookup_record_value(routes, effective_route_id) else {
             all_routes_verified = false;
             lineages.push(build_unknown_lineage(reviewer_id));
             continue;
@@ -2476,8 +2493,7 @@ pub(crate) fn collect_panel_independence_for_reviews(
         let effective_route_state = if effective_route_id == route_id {
             asg_route_state
         } else {
-            evaluate_route_state_from_maps(&routes, &probes, &context_events, effective_route_id)
-                .ok()
+            evaluate_route_state_from_maps(routes, probes, context_events, effective_route_id).ok()
         };
         let effective_route_status = effective_route_state.as_ref().and_then(|state| {
             state
@@ -2530,9 +2546,9 @@ pub(crate) fn collect_panel_independence_for_reviews(
 
 pub fn assess_route_state(snapshot: &StoreSnapshot, route_id: &str) -> CoreResult<Value> {
     evaluate_route_state_from_maps(
-        &snapshot.list_kind("review_route"),
-        &snapshot.list_kind("review_route_probe"),
-        &snapshot.list_kind("review_context_event"),
+        snapshot.records_of_kind("review_route"),
+        snapshot.records_of_kind("review_route_probe"),
+        snapshot.records_of_kind("review_context_event"),
         route_id,
     )
 }
@@ -3742,24 +3758,24 @@ fn validate_output_refusal_replacement(
         }
     }
 
-    let routes = tx.list_kind("review_route");
+    let routes = tx.records_of_kind("review_route");
+    let attempts_tbl = tx.records_of_kind("review_attempt");
+    let refusals = tx.records_of_kind("review_output_refusal");
     let attempts = tx.list_kind("review_attempt");
-    let refusals = tx.list_kind("review_output_refusal");
     let invocations = tx.list_kind("review_invocation");
-    let corrections = tx.list_kind("review_output_correction");
+    let corrections = tx.records_of_kind("review_output_correction");
     let parent_route_id = parent
         .get("route_id")
         .and_then(Value::as_str)
         .filter(|id| !id.trim().is_empty());
     let (accepted, _refused) =
-        compute_assignment_attempts(&routes, &attempts, &refusals, parent_id, parent_route_id);
+        compute_assignment_attempts(routes, attempts_tbl, refusals, parent_id, parent_route_id);
     if !accepted.is_empty() {
         return Err(CoreError::Validation(format!(
             "review_resampling_forbidden: predecessor assignment '{parent_id}' already has an accepted attempt"
         )));
     }
-    if corrections
-        .values()
+    if iter_record_values(corrections)
         .any(|c| c.get("assignment_id").and_then(Value::as_str) == Some(parent_id))
     {
         return Err(CoreError::Validation(format!(
@@ -3963,11 +3979,10 @@ pub fn create_review_assignment(
                 context: &context,
             })?;
 
-            let routes = tx.list_kind("review_route");
             let route_state = evaluate_route_state_from_maps(
-                &routes,
-                &tx.list_kind("review_route_probe"),
-                &context_events,
+                tx.records_of_kind("review_route"),
+                tx.records_of_kind("review_route_probe"),
+                tx.records_of_kind("review_context_event"),
                 &route_id,
             )?;
             if route_state.get("retired").and_then(Value::as_bool) == Some(true) {
@@ -3986,7 +4001,7 @@ pub fn create_review_assignment(
                 )));
             }
 
-            let display_delivery = match (&required_displays, routes.get(&route_id)) {
+            let display_delivery = match (&required_displays, tx.get_record("review_route", &route_id)) {
                 (Some(displays), Some(route)) => {
                     let delivery = preflight_required_displays(route, displays, &artifacts);
                     if let Some(map) = packet.as_object_mut() {
@@ -4099,20 +4114,22 @@ fn find_active_stop<'a>(
 }
 
 fn compute_assignment_attempts(
-    routes: &BTreeMap<String, Value>,
-    attempts: &BTreeMap<String, Value>,
-    refusals: &BTreeMap<String, Value>,
+    routes: BorrowedRecordTable<'_>,
+    attempts: BorrowedRecordTable<'_>,
+    refusals: BorrowedRecordTable<'_>,
     assignment_id: &str,
     fallback_route_id: Option<&str>,
 ) -> (Vec<Value>, Vec<Value>) {
-    let mut completed: Vec<Value> = attempts
-        .values()
+    let mut completed: Vec<Value> = iter_record_values(attempts)
         .filter(|a| {
+            if a.get("assignment_id").and_then(Value::as_str) != Some(assignment_id)
+                || a.get("origin").and_then(Value::as_str) != Some("instrumented")
+                || a.get("status").and_then(Value::as_str) != Some("completed")
+            {
+                return false;
+            }
             let route_adapter = resolve_record_route_adapter(routes, a, fallback_route_id);
-            a.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
-                && a.get("origin").and_then(Value::as_str) == Some("instrumented")
-                && a.get("status").and_then(Value::as_str) == Some("completed")
-                && is_context_evidence_verified(a, route_adapter, true)
+            is_context_evidence_verified(a, route_adapter, true)
         })
         .cloned()
         .collect();
@@ -4131,7 +4148,7 @@ fn compute_assignment_attempts(
     let mut refused = Vec::new();
     for att in completed {
         let aid = att.get("id").and_then(Value::as_str).unwrap_or("");
-        if refusals.contains_key(aid) {
+        if contains_record_key(refusals, aid) {
             refused.push(att);
         } else {
             accepted.push(att);
@@ -4245,11 +4262,10 @@ fn record_review_run_with_origin(
                 )));
             }
             let route_id = asg.get("route_id").and_then(Value::as_str).unwrap_or("");
-            let routes = tx.list_kind("review_route");
             let route_state = evaluate_route_state_from_maps(
-                &routes,
-                &tx.list_kind("review_route_probe"),
-                &tx.list_kind("review_context_event"),
+                tx.records_of_kind("review_route"),
+                tx.records_of_kind("review_route_probe"),
+                tx.records_of_kind("review_context_event"),
                 route_id,
             )?;
             if route_state.get("retired").and_then(Value::as_bool) == Some(true) {
@@ -4264,7 +4280,7 @@ fn record_review_run_with_origin(
                     "review_route_unverified: route '{route_id}' is not verified"
                 )));
             }
-            let route = routes.get(route_id).ok_or_else(|| {
+            let route = tx.get_record("review_route", route_id).ok_or_else(|| {
                 CoreError::Validation(format!("unknown review_route '{route_id}'"))
             })?;
             let route_spec = resolve_route_adapter_spec(route, route_id)?;
@@ -4299,7 +4315,6 @@ fn record_review_run_with_origin(
 
             let invocations = tx.list_kind("review_invocation");
             let attempts = tx.list_kind("review_attempt");
-            let refusals = tx.list_kind("review_output_refusal");
             if has_pending_invocation(&invocations, &attempts, &assignment_id) {
                 return Err(CoreError::Validation(format!(
                     "review_invocation_pending: assignment '{assignment_id}' has an unfinished invocation"
@@ -4307,9 +4322,9 @@ fn record_review_run_with_origin(
             }
             let fallback_route_id = (!route_id.trim().is_empty()).then_some(route_id);
             let (accepted, refused) = compute_assignment_attempts(
-                &routes,
-                &attempts,
-                &refusals,
+                tx.records_of_kind("review_route"),
+                tx.records_of_kind("review_attempt"),
+                tx.records_of_kind("review_output_refusal"),
                 &assignment_id,
                 fallback_route_id,
             );
@@ -4593,21 +4608,26 @@ fn record_output_correction_with_origin(
                     CoreError::Validation(format!("unknown review_assignment '{assignment_id}'"))
                 })?
                 .clone();
-            let routes = tx.list_kind("review_route");
-            let probes = tx.list_kind("review_route_probe");
-            let context_events = tx.list_kind("review_context_event");
             let asg_route_id = asg.get("route_id").and_then(Value::as_str).unwrap_or("");
             if route_id != asg_route_id {
-                let asg_route_state =
-                    evaluate_route_state_from_maps(&routes, &probes, &context_events, asg_route_id)?;
+                let asg_route_state = evaluate_route_state_from_maps(
+                    tx.records_of_kind("review_route"),
+                    tx.records_of_kind("review_route_probe"),
+                    tx.records_of_kind("review_context_event"),
+                    asg_route_id,
+                )?;
                 if asg_route_state.get("retired").and_then(Value::as_bool) != Some(true) {
                     return Err(CoreError::Validation(format!(
                         "review_route_mismatch: correction route '{route_id}' must match assignment route '{asg_route_id}' unless that route is retired"
                     )));
                 }
             }
-            let route_state =
-                evaluate_route_state_from_maps(&routes, &probes, &context_events, &route_id)?;
+            let route_state = evaluate_route_state_from_maps(
+                tx.records_of_kind("review_route"),
+                tx.records_of_kind("review_route_probe"),
+                tx.records_of_kind("review_context_event"),
+                &route_id,
+            )?;
             if route_state.get("retired").and_then(Value::as_bool) == Some(true)
                 || route_state.get("context_status").and_then(Value::as_str)
                     != Some("verified_for_route")
@@ -4616,20 +4636,20 @@ fn record_output_correction_with_origin(
                     "review_route_unverified: correction route '{route_id}' must be verified and active"
                 )));
             }
-            let route = routes.get(&route_id).ok_or_else(|| {
+            let route = tx.get_record("review_route", &route_id).ok_or_else(|| {
                 CoreError::Validation(format!("unknown review_route '{route_id}'"))
             })?;
             let route_spec = resolve_route_adapter_spec(route, &route_id)?;
             validate_written_context_evidence(&raw_obj, "completed", "output correction", route_spec)?;
-            let refusals = tx.list_kind("review_output_refusal");
             let fallback_route_id = (!asg_route_id.trim().is_empty()).then_some(asg_route_id);
             let (accepted, refused) = compute_assignment_attempts(
-                &routes,
-                &tx.list_kind("review_attempt"),
-                &refusals,
+                tx.records_of_kind("review_route"),
+                tx.records_of_kind("review_attempt"),
+                tx.records_of_kind("review_output_refusal"),
                 &assignment_id,
                 fallback_route_id,
             );
+            let refusals = tx.records_of_kind("review_output_refusal");
             if !accepted.is_empty() || refused.is_empty() {
                 return Err(CoreError::Validation(format!(
                     "output correction requires assignment '{assignment_id}' to have only refused completed attempts"
@@ -4643,8 +4663,7 @@ fn record_output_correction_with_origin(
                         .and_then(Value::as_str)
                         .or_else(|| {
                             let aid = att.get("id").and_then(Value::as_str)?;
-                            refusals
-                                .get(aid)
+                            lookup_record_value(refusals, aid)
                                 .and_then(|r| r.get("output_digest"))
                                 .and_then(Value::as_str)
                         })
@@ -4750,59 +4769,59 @@ pub fn record_review_context_event(
     )
 }
 
-struct AssignmentStateMaps {
-    assignments: BTreeMap<String, Value>,
-    routes: BTreeMap<String, Value>,
-    probes: BTreeMap<String, Value>,
-    context_events: BTreeMap<String, Value>,
-    attempts: BTreeMap<String, Value>,
-    refusals: BTreeMap<String, Value>,
-    corrections: BTreeMap<String, Value>,
+struct AssignmentStateMaps<'a> {
+    assignments: BorrowedRecordTable<'a>,
+    routes: BorrowedRecordTable<'a>,
+    probes: BorrowedRecordTable<'a>,
+    context_events: BorrowedRecordTable<'a>,
+    attempts: BorrowedRecordTable<'a>,
+    refusals: BorrowedRecordTable<'a>,
+    corrections: BorrowedRecordTable<'a>,
 }
 
-impl AssignmentStateMaps {
-    fn from_snapshot(snapshot: &StoreSnapshot) -> Self {
+impl<'a> AssignmentStateMaps<'a> {
+    fn from_snapshot(snapshot: &'a StoreSnapshot) -> Self {
         Self {
-            assignments: snapshot.list_kind("review_assignment"),
-            routes: snapshot.list_kind("review_route"),
-            probes: snapshot.list_kind("review_route_probe"),
-            context_events: snapshot.list_kind("review_context_event"),
-            attempts: snapshot.list_kind("review_attempt"),
-            refusals: snapshot.list_kind("review_output_refusal"),
-            corrections: snapshot.list_kind("review_output_correction"),
+            assignments: snapshot.records_of_kind("review_assignment"),
+            routes: snapshot.records_of_kind("review_route"),
+            probes: snapshot.records_of_kind("review_route_probe"),
+            context_events: snapshot.records_of_kind("review_context_event"),
+            attempts: snapshot.records_of_kind("review_attempt"),
+            refusals: snapshot.records_of_kind("review_output_refusal"),
+            corrections: snapshot.records_of_kind("review_output_correction"),
         }
     }
 
-    fn from_tx(tx: &StoreTx) -> Self {
+    fn from_tx(tx: &'a StoreTx) -> Self {
         Self {
-            assignments: tx.list_kind("review_assignment"),
-            routes: tx.list_kind("review_route"),
-            probes: tx.list_kind("review_route_probe"),
-            context_events: tx.list_kind("review_context_event"),
-            attempts: tx.list_kind("review_attempt"),
-            refusals: tx.list_kind("review_output_refusal"),
-            corrections: tx.list_kind("review_output_correction"),
+            assignments: tx.records_of_kind("review_assignment"),
+            routes: tx.records_of_kind("review_route"),
+            probes: tx.records_of_kind("review_route_probe"),
+            context_events: tx.records_of_kind("review_context_event"),
+            attempts: tx.records_of_kind("review_attempt"),
+            refusals: tx.records_of_kind("review_output_refusal"),
+            corrections: tx.records_of_kind("review_output_correction"),
         }
     }
 }
 
 fn assess_assignment_state_from_maps(
-    maps: &AssignmentStateMaps,
+    maps: &AssignmentStateMaps<'_>,
     assignment_id: &str,
 ) -> CoreResult<Value> {
-    let asg = maps.assignments.get(assignment_id).ok_or_else(|| {
+    let asg = lookup_record_value(maps.assignments, assignment_id).ok_or_else(|| {
         CoreError::Validation(format!("unknown review_assignment '{assignment_id}'"))
     })?;
     let route_id = asg.get("route_id").and_then(Value::as_str).unwrap_or("");
     let route_state =
-        evaluate_route_state_from_maps(&maps.routes, &maps.probes, &maps.context_events, route_id)?;
+        evaluate_route_state_from_maps(maps.routes, maps.probes, maps.context_events, route_id)?;
     let mut obligations: Vec<String> = Vec::new();
 
     let fallback_route_id = (!route_id.trim().is_empty()).then_some(route_id);
     let (accepted, refused) = compute_assignment_attempts(
-        &maps.routes,
-        &maps.attempts,
-        &maps.refusals,
+        maps.routes,
+        maps.attempts,
+        maps.refusals,
         assignment_id,
         fallback_route_id,
     );
@@ -4814,13 +4833,13 @@ fn assess_assignment_state_from_maps(
     let (selected_attempt, selected_is_correction) = if let Some(first) = accepted.first() {
         (Some(first.clone()), false)
     } else if !refused.is_empty() {
-        let cor = maps
-            .corrections
-            .values()
+        let cor = iter_record_values(maps.corrections)
             .filter(|c| {
-                let cor_adapter = resolve_record_route_adapter(&maps.routes, c, fallback_route_id);
-                c.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
-                    && is_context_evidence_verified(c, cor_adapter, true)
+                if c.get("assignment_id").and_then(Value::as_str) != Some(assignment_id) {
+                    return false;
+                }
+                let cor_adapter = resolve_record_route_adapter(maps.routes, c, fallback_route_id);
+                is_context_evidence_verified(c, cor_adapter, true)
             })
             .min_by_key(|c| {
                 (
@@ -4849,9 +4868,9 @@ fn assess_assignment_state_from_maps(
             .unwrap_or(route_id);
         if sel_route_id != route_id {
             evaluate_route_state_from_maps(
-                &maps.routes,
-                &maps.probes,
-                &maps.context_events,
+                maps.routes,
+                maps.probes,
+                maps.context_events,
                 sel_route_id,
             )
             .ok()
@@ -4873,7 +4892,7 @@ fn assess_assignment_state_from_maps(
     if asg.get("route_digest") != route_state.get("route_digest") {
         obligations.push("route_digest_mismatch".into());
     }
-    for ev in maps.context_events.values() {
+    for ev in iter_record_values(maps.context_events) {
         if ev.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
             && ev.get("kind").and_then(Value::as_str) == Some("contamination")
         {

@@ -1489,7 +1489,7 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
         }],
         "routes": [],
         "checkpoints": [{
-            "id": "ck-aux-lean",
+            "id": "checkpoint-aux-lean",
             "obligation_id": "obligation-000001",
             "kind": "proof",
             "claim": aux_claim_obj,
@@ -1503,9 +1503,140 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
         "axiom_check_status": aux_ax,
         "acceptances": [aux_acceptance]
     });
-    let aux_dig_1 = "a".repeat(64);
+    let mut aux_native = aux_native;
+    aux_native["acceptances"][0]["checkpoint_id"] = json!("checkpoint-aux-lean");
+    let aux_arts = store.build_artifact_store();
+    let aux_contract_dig = compute_canonical_digest(&aux_native["contract"])?;
+    let aux_pkt_obj = json!({
+        "id": "checkpoint-aux-lean",
+        "obligation_id": "obligation-000001",
+        "kind": "proof",
+        "claim": aux_native["checkpoints"][0]["claim"],
+        "result_candidate": aux_native["checkpoints"][0]["result_candidate"]
+    });
+    let aux_ck_sha_real = compute_canonical_digest(&aux_pkt_obj)?;
+    let aux_out_doc = json!({
+        "decision": "approve",
+        "objective_id": "obj-aux",
+        "contract_digest": aux_contract_dig,
+        "target_id": "checkpoint-aux-lean",
+        "packet_sha256": aux_ck_sha_real,
+        "checkpoint_sha256": aux_ck_sha_real,
+        "reviewer_id": "rev-r8-aux",
+        "blocking_objections": [],
+        "findings": {"openness": {"outcome": "supported_open"}}
+    });
+    let aux_out_ref = aux_arts.put_bytes(
+        encode_canonical_json(&aux_out_doc)?.as_bytes(),
+        "application/json",
+    )?;
+    let mut aux_rev = store.load_snapshot()?.revision;
+    aux_rev = create_review_assignment(
+        &ws,
+        json!({
+            "id": "asg-r8-aux",
+            "dossier_id": "checkpoint-aux-lean",
+            "role": "result",
+            "route_id": "route-openai",
+            "reviewer_id": "rev-r8-aux",
+            "author_id": "author-1",
+            "context": {
+                "objective_id": "obj-aux",
+                "contract_digest": aux_contract_dig,
+                "target_id": "checkpoint-aux-lean",
+                "packet_sha256": aux_ck_sha_real,
+                "checkpoint_sha256": aux_ck_sha_real,
+                "native_packet": aux_pkt_obj
+            }
+        }),
+        aux_rev,
+        "ca-r8-aux",
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    let _ = record_review_run(
+        &ws,
+        json!({
+            "id": "run-r8-aux",
+            "assignment_id": "asg-r8-aux",
+            "route_id": "route-openai",
+            "status": "completed",
+            "output": aux_out_ref,
+            "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+            "context_evidence": build_verified_context_evidence()
+        }),
+        aux_rev,
+        "rr-r8-aux",
+    )?;
+    aux_native["checkpoints"][0]["checkpoint_sha256"] = json!(aux_ck_sha_real);
+    aux_native["acceptances"][0]["checkpoint_sha256"] = json!(aux_ck_sha_real);
+    aux_native["acceptances"][0]["review_assignment_id"] = json!("asg-r8-aux");
+    aux_native["acceptances"][0]["acceptance_policy_version"] = json!(2);
+    aux_native["acceptances"][0]["attestation_invocation_id"] = json!("run-r8-aux");
+    aux_native["acceptances"][0]["attestation_output_digest"] = json!(aux_out_ref.sha256);
+    let mut aux_deliv_proj = serde_json::Map::new();
+    for key in [
+        "id",
+        "checkpoint_id",
+        "obligation_id",
+        "outcome",
+        "classification",
+        "standard",
+        "status",
+        "claims_openness",
+        "evidence_digests",
+        "dependency_ids",
+        "route_id",
+        "claim_identity",
+        "checkpoint_sha256",
+        "result_candidate_digest",
+        "acceptance_policy_version",
+        "formal_target",
+        "formal_semantics",
+        "formal_correspondence_standing",
+        "formal_correspondence_attestation_digest",
+        "review_id",
+        "review_assignment_id",
+        "attestation_invocation_id",
+        "attestation_output_digest",
+    ] {
+        if let Some(val) = aux_native["acceptances"][0].get(key)
+            && !val.is_null()
+        {
+            aux_deliv_proj.insert(key.to_string(), val.clone());
+        }
+    }
+    let aux_deliv_dig = compute_canonical_digest(&Value::Object(aux_deliv_proj))?;
+    let aux_link_key = compute_canonical_digest(&json!({
+        "attack_root": aux_attack_root,
+        "objective_id": "obj-aux",
+        "acceptance_id": "acc-aux-lean"
+    }))?;
+    let aux_dig_1 = compute_canonical_digest(&aux_native)?;
     let aux_dig_2 = "b".repeat(64);
     let _ = store.mutate_serialized("test.seed_aux", json!({}), "seed-aux", |tx, _| {
+        tx.put_record(
+            "native_acceptance_review",
+            &aux_link_key,
+            json!({
+                "attack_root": aux_attack_root,
+                "objective_id": "obj-aux",
+                "acceptance_id": "acc-aux-lean",
+                "checkpoint_id": "checkpoint-aux-lean",
+                "delivered_acceptance_digest": aux_deliv_dig,
+                "review": {
+                    "assignment_id": "asg-r8-aux",
+                    "invocation_id": "run-r8-aux",
+                    "output_digest": aux_out_ref.sha256,
+                    "reviewer_id": "rev-r8-aux",
+                    "checkpoint_sha256": aux_ck_sha_real,
+                    "contract_digest": aux_contract_dig,
+                    "strict_envelope": true,
+                    "acceptance_policy_version": 2,
+                    "summary_policy_version": 2
+                }
+            }),
+        )?;
         tx.put_record(
             "native_step_verification",
             &aux_sv_key,
@@ -1951,6 +2082,184 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
         "acceptances": [xf_acc_leaf, xf_acc_top]
     });
 
+    let mut att_diamond = att_diamond;
+    let mut p0c_rev = store.load_snapshot()?.revision;
+    let mut p0c_link_recs: Vec<(String, Value)> = Vec::new();
+    {
+        let ar = att_diamond["attack_root"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let oid = att_diamond["objective_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let cdig = compute_canonical_digest(&att_diamond["contract"])?;
+        let n_acc = att_diamond["acceptances"].as_array().map_or(0, Vec::len);
+        for i in 0..n_acc {
+            let aid = att_diamond["acceptances"][i]["id"]
+                .as_str()
+                .unwrap_or("acc")
+                .to_string();
+            let cid = att_diamond["acceptances"][i]["checkpoint_id"]
+                .as_str()
+                .unwrap_or("ck")
+                .to_string();
+            let Some(ck_idx) = att_diamond["checkpoints"].as_array().and_then(|arr| {
+                arr.iter()
+                    .position(|c| c["id"].as_str() == Some(cid.as_str()))
+            }) else {
+                continue;
+            };
+            let new_cid = if cid.starts_with("checkpoint-") {
+                cid.clone()
+            } else {
+                format!("checkpoint-{aid}")
+            };
+            att_diamond["checkpoints"][ck_idx]["id"] = json!(new_cid);
+            att_diamond["acceptances"][i]["checkpoint_id"] = json!(new_cid);
+            let cand = att_diamond["checkpoints"][ck_idx]["result_candidate"].clone();
+            let ck_claim = att_diamond["checkpoints"][ck_idx]["claim"].clone();
+            let ck_kind = att_diamond["checkpoints"][ck_idx]["kind"]
+                .as_str()
+                .unwrap_or("proof")
+                .to_string();
+            let ck_ob_id = att_diamond["checkpoints"][ck_idx]["obligation_id"]
+                .as_str()
+                .unwrap_or("obligation-000001")
+                .to_string();
+            let pkt_obj = json!({
+                "id": new_cid,
+                "obligation_id": ck_ob_id,
+                "kind": ck_kind,
+                "claim": ck_claim,
+                "result_candidate": cand
+            });
+            let ck_sha = compute_canonical_digest(&pkt_obj)?;
+            let asg_id = format!("asg-p0c-dia-{aid}");
+            let run_id = format!("run-p0c-dia-{aid}");
+            let rev_id = format!("rev-p0c-dia-{aid}");
+            let out_doc = json!({
+                "decision": "approve",
+                "objective_id": oid,
+                "contract_digest": cdig,
+                "target_id": new_cid,
+                "packet_sha256": ck_sha,
+                "checkpoint_sha256": ck_sha,
+                "reviewer_id": rev_id,
+                "blocking_objections": [],
+                "findings": {"openness": {"outcome": "supported_open"}}
+            });
+            let out_ref = artifacts.put_bytes(
+                encode_canonical_json(&out_doc)?.as_bytes(),
+                "application/json",
+            )?;
+            p0c_rev = create_review_assignment(
+                &ws,
+                json!({
+                    "id": asg_id,
+                    "dossier_id": new_cid,
+                    "role": "result",
+                    "route_id": "route-openai",
+                    "reviewer_id": rev_id,
+                    "author_id": "author-1",
+                    "context": {
+                        "objective_id": oid,
+                        "contract_digest": cdig,
+                        "target_id": new_cid,
+                        "packet_sha256": ck_sha,
+                        "checkpoint_sha256": ck_sha,
+                        "native_packet": pkt_obj
+                    }
+                }),
+                p0c_rev,
+                &format!("ca-p0c-{aid}"),
+            )?["revision"]
+                .as_u64()
+                .ok_or("rev")?;
+            p0c_rev = record_review_run(
+                &ws,
+                json!({
+                    "id": run_id,
+                    "assignment_id": asg_id,
+                    "route_id": "route-openai",
+                    "status": "completed",
+                    "output": out_ref,
+                    "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                    "context_evidence": build_verified_context_evidence()
+                }),
+                p0c_rev,
+                &format!("rr-p0c-{aid}"),
+            )?["revision"]
+                .as_u64()
+                .ok_or("rev")?;
+            att_diamond["checkpoints"][ck_idx]["checkpoint_sha256"] = json!(ck_sha);
+            att_diamond["acceptances"][i]["checkpoint_sha256"] = json!(ck_sha);
+            att_diamond["acceptances"][i]["review_assignment_id"] = json!(asg_id);
+            att_diamond["acceptances"][i]["acceptance_policy_version"] = json!(2);
+            att_diamond["acceptances"][i]["attestation_invocation_id"] = json!(run_id);
+            att_diamond["acceptances"][i]["attestation_output_digest"] = json!(out_ref.sha256);
+            let mut deliv_proj = serde_json::Map::new();
+            for key in [
+                "id",
+                "checkpoint_id",
+                "obligation_id",
+                "outcome",
+                "classification",
+                "standard",
+                "status",
+                "claims_openness",
+                "evidence_digests",
+                "dependency_ids",
+                "route_id",
+                "claim_identity",
+                "checkpoint_sha256",
+                "result_candidate_digest",
+                "acceptance_policy_version",
+                "formal_target",
+                "formal_semantics",
+                "formal_correspondence_standing",
+                "formal_correspondence_attestation_digest",
+                "review_id",
+                "review_assignment_id",
+                "attestation_invocation_id",
+                "attestation_output_digest",
+            ] {
+                if let Some(val) = att_diamond["acceptances"][i].get(key)
+                    && !val.is_null()
+                {
+                    deliv_proj.insert(key.to_string(), val.clone());
+                }
+            }
+            let deliv_dig = compute_canonical_digest(&Value::Object(deliv_proj))?;
+            let link_key = compute_canonical_digest(&json!({
+                "attack_root": ar,
+                "objective_id": oid,
+                "acceptance_id": aid
+            }))?;
+            p0c_link_recs.push((
+                link_key,
+                json!({
+                    "attack_root": ar,
+                    "objective_id": oid,
+                    "acceptance_id": aid,
+                    "checkpoint_id": new_cid,
+                    "delivered_acceptance_digest": deliv_dig,
+                    "review": {
+                        "assignment_id": asg_id,
+                        "invocation_id": run_id,
+                        "output_digest": out_ref.sha256,
+                        "reviewer_id": rev_id,
+                        "checkpoint_sha256": ck_sha,
+                        "contract_digest": cdig,
+                        "strict_envelope": true,
+                        "acceptance_policy_version": 2,
+                        "summary_policy_version": 2
+                    }
+                }),
+            ));
+        }
+    }
     let _ = store.mutate_serialized("test.seed_p0c", json!({}), "seed-p0c", |tx, _| {
         for (ar, oid, step) in [
             (&mixed_root, "obj-mixed", &mixed_step),
@@ -1969,6 +2278,9 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
                 &sv_key,
                 step.step_record.clone(),
             )?;
+        }
+        for (k, v) in &p0c_link_recs {
+            tx.put_record("native_acceptance_review", k, v.clone())?;
         }
         tx.put_record("native_attempt", "att-mixed", att_mixed)?;
         tx.put_record(
@@ -3709,6 +4021,13 @@ async fn round8_p1_k_p2_a_p2_b_effective_exec_perms_supervision_and_colab_parity
             false,
         )?;
 
+        let p2a_bind_dig = store
+            .load_snapshot()?
+            .get_record("execution_binding", "adm-p2a")
+            .and_then(|r| r.get("binding_digest"))
+            .and_then(Value::as_str)
+            .ok_or("p2a_bind_dig")?
+            .to_string();
         let run_id = "run-p2a-direct";
         let run_dir = ws.join("research/runs").join(run_id);
         fs::create_dir_all(run_dir.join("work"))?;
@@ -3725,7 +4044,10 @@ async fn round8_p1_k_p2_a_p2_b_effective_exec_perms_supervision_and_colab_parity
                     "launch_supervision": "direct_spawn",
                     "id": "adm-p2a",
                     "admission_id": "adm-p2a",
+                    "cycle_id": "cyc-a",
+                    "binding_digest": p2a_bind_dig,
                     "run_id": run_id,
+                    "generation_id": "gen-p2a",
                     "status": "claimed"
                 }),
             )?;
@@ -3755,7 +4077,10 @@ async fn round8_p1_k_p2_a_p2_b_effective_exec_perms_supervision_and_colab_parity
                     "launch_supervision": "posix_stdin_gate",
                     "id": "adm-p2a",
                     "admission_id": "adm-p2a",
+                    "cycle_id": "cyc-a",
+                    "binding_digest": p2a_bind_dig,
                     "run_id": run_id,
+                    "generation_id": "gen-p2a",
                     "status": "claimed"
                 }),
             )?;

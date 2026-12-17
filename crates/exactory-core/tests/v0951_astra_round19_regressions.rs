@@ -1739,8 +1739,8 @@ fn round19_p1_2_unresolved_attempt_foothold_requires_valid_checkpoint_and_live_r
         .err()
         .ok_or("foothold with missing checkpoint must fail")?;
         assert!(
-            err.to_string().contains("problem_attempt_evidence_missing"),
-            "expected problem_attempt_evidence_missing, got: {err}"
+            err.to_string().contains("native_attempt_witness_invalid"),
+            "expected native_attempt_witness_invalid on missing checkpoint, got: {err}"
         );
         let m_store = ResearchStore::open(&m_ws, false)?;
         let _ = m_store.mutate_serialized("test.seed_fh_a", json!({}), "s-fh-a", |tx, _| {

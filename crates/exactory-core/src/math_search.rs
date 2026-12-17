@@ -1,6 +1,6 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::hash::BuildHasher;
 use std::io;
 #[cfg(unix)]
@@ -1627,11 +1627,14 @@ pub(crate) fn resolve_review_attestation_in_snapshot(
         })?;
     let endpoint = route.get("endpoint").and_then(Value::as_str);
 
-    let probes = snap.list_kind("review_route_probe");
-    let is_probe_contaminated = probes.values().any(|probe| {
-        probe.get("route_id").and_then(Value::as_str) == Some(route_id)
-            && has_contamination_signal(probe)
-    });
+    let is_probe_contaminated = snap
+        .records_of_kind("review_route_probe")
+        .into_iter()
+        .flat_map(|m| m.values())
+        .any(|probe| {
+            probe.value.get("route_id").and_then(Value::as_str) == Some(route_id)
+                && has_contamination_signal(&probe.value)
+        });
     if is_probe_contaminated {
         return Err(CoreError::Validation(format!(
             "attestation_contaminated: review_route '{route_id}' has a contaminated probe"
@@ -1642,11 +1645,14 @@ pub(crate) fn resolve_review_attestation_in_snapshot(
         ("review_attempt", "attempt"),
         ("review_output_correction", "output correction"),
     ] {
-        let records = snap.list_kind(record_kind);
-        let is_contaminated = records.values().any(|record| {
-            record.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
-                && has_contamination_signal(record)
-        });
+        let is_contaminated = snap
+            .records_of_kind(record_kind)
+            .into_iter()
+            .flat_map(|m| m.values())
+            .any(|record| {
+                record.value.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
+                    && has_contamination_signal(&record.value)
+            });
         if is_contaminated {
             return Err(CoreError::Validation(format!(
                 "attestation_contaminated: review_assignment '{assignment_id}' has a contaminated {label}"
@@ -3190,36 +3196,32 @@ fn collect_confined_lean_source_entries(
                     continue;
                 }
                 if name == ".lake" {
-                    if rel_prefix.is_empty() {
-                        for lake_entry in
-                            fs::read_dir(&path).map_err(|e| CoreError::format_io(&path, e))?
-                        {
-                            let lake_entry =
-                                lake_entry.map_err(|e| CoreError::format_io(&path, e))?;
-                            let lpath = lake_entry.path();
-                            let lmeta = fs::symlink_metadata(&lpath)
-                                .map_err(|e| CoreError::format_io(&lpath, e))?;
-                            if lmeta.file_type().is_symlink() {
-                                return Err(CoreError::Validation(format!(
-                                    "evidence_path_escape: lean step contains symlinked '.lake/{}'",
-                                    lake_entry.file_name().to_string_lossy()
-                                )));
-                            }
+                    for lake_entry in
+                        fs::read_dir(&path).map_err(|e| CoreError::format_io(&path, e))?
+                    {
+                        let lake_entry = lake_entry.map_err(|e| CoreError::format_io(&path, e))?;
+                        let lpath = lake_entry.path();
+                        let lmeta = fs::symlink_metadata(&lpath)
+                            .map_err(|e| CoreError::format_io(&lpath, e))?;
+                        if lmeta.file_type().is_symlink() {
+                            return Err(CoreError::Validation(format!(
+                                "evidence_path_escape: lean step contains symlinked '{rel_path}/{}'",
+                                lake_entry.file_name().to_string_lossy()
+                            )));
                         }
-                        let pkgs_dir = path.join("packages");
-                        if let Ok(pmeta) = fs::symlink_metadata(&pkgs_dir)
-                            && pmeta.is_dir()
-                        {
-                            let canon_pkgs = fs::canonicalize(&pkgs_dir)
-                                .map_err(|e| CoreError::format_io(&pkgs_dir, e))?;
-                            if !canon_pkgs.starts_with(canon_step) {
-                                return Err(CoreError::Validation(
-                                    "evidence_path_escape: '.lake/packages' escapes step directory"
-                                        .into(),
-                                ));
-                            }
-                            walk_dir(canon_step, &pkgs_dir, ".lake/packages", out)?;
+                    }
+                    let pkgs_dir = path.join("packages");
+                    if let Ok(pmeta) = fs::symlink_metadata(&pkgs_dir)
+                        && pmeta.is_dir()
+                    {
+                        let canon_pkgs = fs::canonicalize(&pkgs_dir)
+                            .map_err(|e| CoreError::format_io(&pkgs_dir, e))?;
+                        if !canon_pkgs.starts_with(canon_step) {
+                            return Err(CoreError::Validation(format!(
+                                "evidence_path_escape: '{rel_path}/packages' escapes step directory"
+                            )));
                         }
+                        walk_dir(canon_step, &pkgs_dir, &format!("{rel_path}/packages"), out)?;
                     }
                     continue;
                 }
@@ -3247,18 +3249,9 @@ fn collect_confined_lean_source_entries(
             {
                 continue;
             }
-            let is_tracked = name.ends_with(".lean")
-                || matches!(
-                    name,
-                    "lakefile.lean"
-                        | "lakefile.toml"
-                        | "lake-manifest.json"
-                        | "lean-toolchain"
-                        | LEAN_FORMAL_TARGET_FILE_NAME
-                );
-            if !is_tracked {
-                continue;
-            }
+            // P2-1: Stage and hash every confined regular non-compiled project file
+            // (Lean sources, Lake configs, nested dependency packages, and ancillary
+            // data files read via include_str or build helpers) in one shared inventory.
             out.insert(rel_path, path);
         }
         Ok(())
@@ -3840,7 +3833,7 @@ fn load_or_init_verifier_key(
     Ok(Some(hmac::Key::new(hmac::HMAC_SHA256, &raw_key)))
 }
 
-fn open_verifier_lock_file(lock_path: &Path) -> CoreResult<File> {
+fn open_verifier_lock_file(lock_path: &Path) -> CoreResult<crate::store::FileLockGuard> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -3851,7 +3844,7 @@ fn open_verifier_lock_file(lock_path: &Path) -> CoreResult<File> {
     #[cfg(unix)]
     rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
         .map_err(|e| CoreError::format_io(lock_path, io::Error::from(e)))?;
-    Ok(file)
+    Ok(crate::store::FileLockGuard::from_locked_file(file))
 }
 
 fn build_expected_step_verification_core(
@@ -6659,6 +6652,21 @@ pub(crate) fn validate_delivered_native_acceptance_credit_closure_in_snapshot(
     acceptance_id: &str,
     snap_opt: Option<&crate::store::StoreSnapshot>,
 ) -> CoreResult<BTreeMap<String, String>> {
+    let mut budget = WitnessWorkBudget::new(MAX_WITNESS_WORK_UNITS);
+    validate_delivered_native_acceptance_credit_closure_with_budget(
+        native,
+        acceptance_id,
+        snap_opt,
+        &mut budget,
+    )
+}
+
+pub(crate) fn validate_delivered_native_acceptance_credit_closure_with_budget(
+    native: &Value,
+    acceptance_id: &str,
+    snap_opt: Option<&crate::store::StoreSnapshot>,
+    budget: &mut WitnessWorkBudget,
+) -> CoreResult<BTreeMap<String, String>> {
     let acc_id = acceptance_id.trim();
     if acc_id.is_empty() {
         return Err(CoreError::Validation(
@@ -6711,8 +6719,7 @@ pub(crate) fn validate_delivered_native_acceptance_credit_closure_in_snapshot(
                 "native_acceptance_ineligible: acceptance '{acc_id}' has witness_eligible=false"
             )));
         }
-        let mut budget = WitnessWorkBudget::new(MAX_WITNESS_WORK_UNITS);
-        let wf = solve_delivered_well_founded_sets(&graph, &mut budget)?;
+        let wf = solve_delivered_well_founded_sets(&graph, budget)?;
         let Some(ob_id) = acc.get("obligation_id").and_then(Value::as_str) else {
             return Err(CoreError::Validation(format!(
                 "native_acceptance_ineligible: acceptance '{acc_id}' missing obligation_id"
@@ -6751,19 +6758,18 @@ pub(crate) fn validate_delivered_native_acceptance_credit_closure_in_snapshot(
         let ctx = DeliveredSearchCtx {
             graph: &graph,
             excluded_obs: &wf.excluded_positive_obs,
+            exempt_ob: None,
             allowed_acc_ids: None,
             allowed_route_ids: None,
         };
         let mut seed = BTreeMap::new();
         seed.insert(acc_id.to_string(), eff_seed_pol);
         let closure =
-            collect_delivered_acceptance_dep_closure(&ctx, &seed, &mut budget)?.ok_or_else(
-                || {
-                    CoreError::Validation(format!(
-                        "native_acceptance_ineligible: acceptance '{acc_id}' or one of its dependencies failed strict checkpoint/policy/assumption/correspondence validation"
-                    ))
-                },
-            )?;
+            collect_delivered_acceptance_dep_closure(&ctx, &seed, budget)?.ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_acceptance_ineligible: acceptance '{acc_id}' or one of its dependencies failed strict checkpoint/policy/assumption/correspondence validation"
+                ))
+            })?;
         return Ok(closure);
     }
 
@@ -6837,7 +6843,6 @@ pub(crate) fn validate_delivered_native_acceptance_credit_closure_in_snapshot(
     } else {
         None
     };
-    let mut budget = WitnessWorkBudget::new(MAX_WITNESS_WORK_UNITS);
     let mut color: BTreeMap<String, u8> = BTreeMap::new();
     let mut stack: Vec<(String, bool)> = vec![(acc_id.to_string(), false)];
     let mut closure: BTreeMap<String, String> = BTreeMap::new();
@@ -6948,20 +6953,21 @@ pub fn is_native_acceptance_eligible_for_credit(native: &Value, acceptance: &Val
 }
 
 const SUMMARY_POLICY_VERSION_V2: u64 = 2;
-const MAX_WITNESS_WORK_UNITS: usize = 100_000;
+pub(crate) const MAX_WITNESS_WORK_UNITS: usize = 100_000;
 const MAX_WITNESS_ROUTE_DEPTH: usize = 256;
 
-struct WitnessWorkBudget {
+#[derive(Clone)]
+pub(crate) struct WitnessWorkBudget {
     used: usize,
     limit: usize,
 }
 
 impl WitnessWorkBudget {
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self { used: 0, limit }
     }
 
-    fn charge(&mut self, units: usize, err_prefix: &str) -> CoreResult<()> {
+    pub(crate) fn charge(&mut self, units: usize, err_prefix: &str) -> CoreResult<()> {
         self.used = self.used.saturating_add(units);
         if self.used > self.limit {
             return Err(CoreError::Validation(format!(
@@ -7645,8 +7651,15 @@ fn delivered_acceptance_matches_lean_semantics(
 struct DeliveredSearchCtx<'a> {
     graph: &'a DeliveredGraph<'a>,
     excluded_obs: &'a BTreeSet<String>,
+    exempt_ob: Option<&'a str>,
     allowed_acc_ids: Option<&'a BTreeSet<String>>,
     allowed_route_ids: Option<&'a BTreeSet<String>>,
+}
+
+impl DeliveredSearchCtx<'_> {
+    fn is_ob_excluded(&self, oid: &str) -> bool {
+        self.exempt_ob != Some(oid) && self.excluded_obs.contains(oid)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -7767,7 +7780,7 @@ fn collect_delivered_acceptance_dep_closure(
         let Some(ob_entry) = ctx.graph.obligations.get(ob_id) else {
             return Ok(None);
         };
-        if (!is_seed || outcome != "counterexample") && ctx.excluded_obs.contains(ob_id) {
+        if (!is_seed || outcome != "counterexample") && ctx.is_ob_excluded(ob_id) {
             return Ok(None);
         }
         if !is_seed && seed_ce_obs.contains(ob_id) {
@@ -7923,7 +7936,7 @@ fn solve_delivered_positive_witness(
             "native_attempt_witness_resource_limit: delivered witness route depth exceeded {MAX_WITNESS_ROUTE_DEPTH}"
         )));
     }
-    if ctx.excluded_obs.contains(ob_id) {
+    if ctx.is_ob_excluded(ob_id) {
         return Ok((None, false));
     }
     let Some(ob_entry) = ctx.graph.obligations.get(ob_id) else {
@@ -8204,6 +8217,7 @@ fn solve_delivered_well_founded_sets(
         let dis_ctx = DeliveredSearchCtx {
             graph,
             excluded_obs: excluded,
+            exempt_ob: None,
             allowed_acc_ids: None,
             allowed_route_ids: None,
         };
@@ -8229,19 +8243,18 @@ fn solve_delivered_well_founded_sets(
         .difference(&bounds.definitely_disproved)
         .cloned()
         .collect();
-    // P1-1: Use `U* \ {oid}` when testing whether a definite counterexample on `oid` is opposed
-    // by a valid positive witness, so proofs depending on undefined (`U* \ L*`) obligations never
-    // manufacture a spurious conflict that suppresses an independent definite counterexample.
+    // P1-1 / P1-5: Use shared `U*` with `exempt_ob: Some(oid)` instead of cloning `possibly_disproved`
+    // per counterexample, ensuring proofs depending on undefined (`U* \ L*`) obligations never suppress
+    // an independent definite counterexample.
     for oid in &bounds.definitely_disproved {
         budget.charge(1, "native_attempt_witness_resource_limit")?;
         let Some(ob_entry) = graph.obligations.get(oid) else {
             continue;
         };
-        let mut pos_excluded = bounds.possibly_disproved.clone();
-        pos_excluded.remove(oid);
         let conf_ctx = DeliveredSearchCtx {
             graph,
-            excluded_obs: &pos_excluded,
+            excluded_obs: &bounds.possibly_disproved,
+            exempt_ob: Some(oid.as_str()),
             allowed_acc_ids: None,
             allowed_route_ids: None,
         };
@@ -8511,6 +8524,232 @@ fn parse_delivered_v2_graph<'a>(
             .and_then(Value::as_str)
             == Some("historical_v1_closure");
 
+    // P0-2: Distinguish malformed accepted records from mathematically ineligible ones.
+    // Any structural/cryptographic defect on ANY accepted record (including competing
+    // counterexamples) MUST fail immediately with `native_attempt_witness_invalid` rather
+    // than silently disappearing during well-founded conflict resolution.
+    if require_strict_v2 {
+        for (aid, acc) in &acceptances_map {
+            if acc.get("status").and_then(Value::as_str) != Some("accepted") {
+                continue;
+            }
+            let ob_id = acc
+                .get("obligation_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_attempt_witness_invalid: accepted record '{aid}' missing obligation_id"
+                    ))
+                })?;
+            let ob_entry = obligations_map.get(ob_id).ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_attempt_witness_invalid: accepted record '{aid}' references unknown obligation '{ob_id}'"
+                ))
+            })?;
+            let outcome = acc
+                .get("outcome")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| matches!(*s, "proof" | "counterexample" | "reduction" | "obstruction"))
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_attempt_witness_invalid: accepted record '{aid}' has invalid or missing outcome"
+                    ))
+                })?;
+            let _ = acc
+                .get("standard")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_attempt_witness_invalid: accepted record '{aid}' missing standard"
+                    ))
+                })
+                .and_then(|s| parse_strict_proof_policy(s, "acceptance.standard"))?;
+            let _ = acc
+                .get("classification")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_attempt_witness_invalid: accepted record '{aid}' missing classification"
+                    ))
+                })?;
+            let cid = acc
+                .get("checkpoint_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_attempt_witness_invalid: accepted record '{aid}' missing checkpoint_id"
+                    ))
+                })?;
+            let ckpt = checkpoints_map.get(cid).copied().ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_attempt_witness_invalid: accepted record '{aid}' references missing checkpoint '{cid}'"
+                ))
+            })?;
+            let expected_ckpt_kind = match outcome {
+                "reduction" => "reduction",
+                "proof" | "counterexample" => "proof",
+                "obstruction" => "obstruction",
+                _ => unreachable!(),
+            };
+            if ckpt.get("kind").and_then(Value::as_str) != Some(expected_ckpt_kind) {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_witness_invalid: accepted record '{aid}' outcome '{outcome}' disagrees with checkpoint '{cid}' kind"
+                )));
+            }
+            if ckpt
+                .get("obligation_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                != Some(ob_id)
+            {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_witness_invalid: accepted record '{aid}' obligation_id '{ob_id}' disagrees with checkpoint '{cid}'"
+                )));
+            }
+            let ob_claim_id = ob_entry.claim_identity.as_deref().ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_attempt_witness_invalid: obligation '{ob_id}' missing canonical claim"
+                ))
+            })?;
+            let ckpt_claim = ckpt.get("claim").filter(|v| v.is_object()).ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_attempt_witness_invalid: checkpoint '{cid}' for '{aid}' missing claim object"
+                ))
+            })?;
+            let ckpt_claim_id = compute_claim_identity(ckpt_claim)?;
+            if matches!(expected_ckpt_kind, "proof" | "reduction") && ckpt_claim_id != ob_claim_id {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_witness_invalid: checkpoint '{cid}' claim disagrees with obligation '{ob_id}'"
+                )));
+            }
+            if let Some(exp_ckpt_cid) = ckpt
+                .get("claim_identity")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && exp_ckpt_cid != ckpt_claim_id
+            {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_witness_invalid: checkpoint '{cid}' claim_identity disagrees with checkpoint claim"
+                )));
+            }
+            let acc_cid = acc
+                .get("claim_identity")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_attempt_witness_invalid: accepted record '{aid}' missing claim_identity"
+                    ))
+                })?;
+            if acc_cid != ob_claim_id {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_witness_invalid: accepted record '{aid}' claim_identity disagrees with obligation '{ob_id}'"
+                )));
+            }
+            let ckpt_sha = ckpt
+                .get("checkpoint_sha256")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| validate_sha256_hex(s).is_ok())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_attempt_witness_invalid: checkpoint '{cid}' for '{aid}' missing valid checkpoint_sha256"
+                    ))
+                })?;
+            let acc_ckpt_sha = acc
+                .get("checkpoint_sha256")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| validate_sha256_hex(s).is_ok())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_attempt_witness_invalid: accepted record '{aid}' missing valid checkpoint_sha256"
+                    ))
+                })?;
+            if ckpt_sha != acc_ckpt_sha {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_witness_invalid: accepted record '{aid}' checkpoint_sha256 disagrees with checkpoint '{cid}'"
+                )));
+            }
+            let acc_policy_ver = acc.get("acceptance_policy_version").and_then(Value::as_u64);
+            if !allow_historical_v1_acceptances && acc_policy_ver == Some(1) {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_witness_invalid: strict v2 summary acceptance '{aid}' cannot declare acceptance_policy_version 1"
+                )));
+            }
+            let acc_is_hist_v1 = allow_historical_v1_acceptances && acc_policy_ver == Some(1);
+            if !acc_is_hist_v1 || ckpt.get("result_candidate").is_some() {
+                let cand = ckpt
+                    .get("result_candidate")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "native_attempt_witness_invalid: checkpoint '{cid}' for '{aid}' missing result_candidate"
+                        ))
+                    })?;
+                let cand_dig = compute_canonical_digest(&Value::Object(cand.clone()))?;
+                if ckpt
+                    .get("result_candidate_digest")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    != Some(cand_dig.as_str())
+                    || acc
+                        .get("result_candidate_digest")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        != Some(cand_dig.as_str())
+                {
+                    return Err(CoreError::Validation(format!(
+                        "native_attempt_witness_invalid: accepted record '{aid}' result_candidate_digest mismatch"
+                    )));
+                }
+                if cand.get("outcome").and_then(Value::as_str).map(str::trim) != Some(outcome)
+                    || cand
+                        .get("claim_identity")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        != Some(ckpt_claim_id.as_str())
+                {
+                    return Err(CoreError::Validation(format!(
+                        "native_attempt_witness_invalid: checkpoint '{cid}' result_candidate disagrees with accepted record '{aid}'"
+                    )));
+                }
+            }
+            if let Some(raw_deps) = acc.get("dependency_ids").filter(|v| !v.is_null()) {
+                let dep_arr = raw_deps.as_array().ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_attempt_witness_invalid: accepted record '{aid}' dependency_ids must be an array"
+                    ))
+                })?;
+                for d in dep_arr {
+                    let did = d
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "native_attempt_witness_invalid: accepted record '{aid}' contains invalid dependency_ids entry"
+                            ))
+                        })?;
+                    if !acceptances_map.contains_key(did) {
+                        return Err(CoreError::Validation(format!(
+                            "native_attempt_witness_invalid: accepted record '{aid}' references unknown dependency acceptance '{did}'"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
     Ok(DeliveredGraph {
         default_policy,
         require_strict_v2,
@@ -8673,6 +8912,7 @@ pub(crate) fn validate_delivered_native_root_witness_in_snapshot(
         let full_ctx = DeliveredSearchCtx {
             graph: &graph,
             excluded_obs: &wf.excluded_positive_obs,
+            exempt_ob: None,
             allowed_acc_ids: None,
             allowed_route_ids: None,
         };
@@ -8906,6 +9146,7 @@ pub(crate) fn validate_delivered_native_root_witness_in_snapshot(
     let full_ctx = DeliveredSearchCtx {
         graph: &graph,
         excluded_obs: &wf.excluded_positive_obs,
+        exempt_ob: None,
         allowed_acc_ids: None,
         allowed_route_ids: None,
     };
@@ -9005,6 +9246,7 @@ pub(crate) fn validate_delivered_native_root_witness_in_snapshot(
     let restricted_ctx = DeliveredSearchCtx {
         graph: &graph,
         excluded_obs: &wf.excluded_positive_obs,
+        exempt_ob: None,
         allowed_acc_ids: Some(&exported_acc_set),
         allowed_route_ids: Some(&exported_route_ids),
     };
@@ -11082,13 +11324,17 @@ fn is_precompiled_lean_artifact_file(file_name: &str) -> bool {
         || file_name.ends_with(".o")
 }
 
-/// Copies the exact confined Lean source/config inventory from `collect_confined_lean_source_entries`
-/// into an exclusive verifier-owned clean build directory (excluding all precompiled build outputs
-/// and refusing symlinks anywhere in `step_dir`), keeping staging and live source-drift hashing
-/// strictly aligned (P1-1, P1-8).
-fn stage_clean_lean_build_dir(step_dir: &Path, clean_build_dir: &Path) -> CoreResult<()> {
+/// Copies the exact confined Lean source/config/ancillary inventory from
+/// `collect_confined_lean_source_entries` into an exclusive verifier-owned clean build directory
+/// (excluding all precompiled build outputs and refusing symlinks anywhere in `step_dir`) and
+/// returns the SHA-256 digest of the exact staged bytes written for every entry (P1-6, P2-1).
+fn stage_clean_lean_build_dir(
+    step_dir: &Path,
+    clean_build_dir: &Path,
+) -> CoreResult<BTreeMap<String, String>> {
     fs::create_dir_all(clean_build_dir).map_err(|e| CoreError::format_io(clean_build_dir, e))?;
     let entries = collect_confined_lean_source_entries(step_dir)?;
+    let mut staged_digests = BTreeMap::new();
     for (rel_path, src_path) in entries {
         let bytes = read_confined_regular_file(step_dir, &src_path, &rel_path)?;
         let dst_file = clean_build_dir.join(&rel_path);
@@ -11096,8 +11342,14 @@ fn stage_clean_lean_build_dir(step_dir: &Path, clean_build_dir: &Path) -> CoreRe
             fs::create_dir_all(parent).map_err(|e| CoreError::format_io(parent, e))?;
         }
         fs::write(&dst_file, &bytes).map_err(|e| CoreError::format_io(&dst_file, e))?;
+        staged_digests.insert(rel_path, compute_sha256_hex(&bytes));
     }
-    Ok(())
+    if staged_digests.is_empty() {
+        return Err(CoreError::Validation(
+            "evidence_lean_sources_missing: lean step contains no tracked Lean source files".into(),
+        ));
+    }
+    Ok(staged_digests)
 }
 
 fn make_tree_writable_recursive(dir: &Path) {
@@ -11231,47 +11483,70 @@ fn collect_confined_lean_lib_dirs(step_dir: &Path) -> CoreResult<Vec<PathBuf>> {
 
     try_push_pkg_root(step_dir)?;
 
-    // Scan `.lake/packages/*` (Lake-managed dependencies inside step_dir).
-    let lake_pkgs = step_dir.join(".lake").join("packages");
-    if let Ok(meta) = fs::symlink_metadata(&lake_pkgs) {
-        if meta.file_type().is_symlink() {
-            return Err(CoreError::Validation(
-                "evidence_path_escape: symlinked .lake/packages directory".into(),
-            ));
-        }
-        if meta.is_dir() {
-            let mut entries: Vec<PathBuf> = fs::read_dir(&lake_pkgs)
-                .map_err(|e| CoreError::format_io(&lake_pkgs, e))?
-                .flatten()
-                .map(|e| e.path())
-                .collect();
-            entries.sort();
-            for pkg in entries {
-                let pmeta =
-                    fs::symlink_metadata(&pkg).map_err(|e| CoreError::format_io(&pkg, e))?;
-                let canon_pkg =
-                    fs::canonicalize(&pkg).map_err(|e| CoreError::format_io(&pkg, e))?;
-                if !canon_pkg.starts_with(step_dir) {
-                    return Err(CoreError::Validation(format!(
-                        "evidence_path_escape: Lean package '{}' escapes step directory",
-                        pkg.display()
-                    )));
-                }
-                if pmeta.is_dir() || canon_pkg.is_dir() {
-                    try_push_pkg_root(&canon_pkg)?;
-                }
-            }
-        }
-    }
-
-    // Also scan confined local sub-packages inside step_dir up to depth 3 (e.g. packages/SharedPkg).
-    fn scan_local_packages(
+    // Recursively scan confined local sub-packages and nested `.lake/packages/*` directories
+    // inside `step_dir` so compiled `.olean` outputs from nested Lake packages are discovered
+    // consistently with `collect_confined_lean_source_entries` (P1-6).
+    fn scan_confined_packages(
+        step_dir: &Path,
         cur: &Path,
         depth: usize,
         out_roots: &mut Vec<PathBuf>,
     ) -> CoreResult<()> {
         if depth == 0 {
             return Ok(());
+        }
+        let lake_dir = cur.join(".lake");
+        if let Ok(lmeta) = fs::symlink_metadata(&lake_dir) {
+            if lmeta.file_type().is_symlink() {
+                return Err(CoreError::Validation(format!(
+                    "evidence_path_escape: symlinked .lake directory '{}'",
+                    lake_dir.display()
+                )));
+            }
+            if lmeta.is_dir() {
+                let lake_pkgs = lake_dir.join("packages");
+                if let Ok(meta) = fs::symlink_metadata(&lake_pkgs) {
+                    if meta.file_type().is_symlink() {
+                        return Err(CoreError::Validation(format!(
+                            "evidence_path_escape: symlinked .lake/packages directory '{}'",
+                            lake_pkgs.display()
+                        )));
+                    }
+                    if meta.is_dir() {
+                        let mut pkg_entries: Vec<PathBuf> = fs::read_dir(&lake_pkgs)
+                            .map_err(|e| CoreError::format_io(&lake_pkgs, e))?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| CoreError::format_io(&lake_pkgs, e))?
+                            .into_iter()
+                            .map(|e| e.path())
+                            .collect();
+                        pkg_entries.sort();
+                        for pkg in pkg_entries {
+                            let pmeta = fs::symlink_metadata(&pkg)
+                                .map_err(|e| CoreError::format_io(&pkg, e))?;
+                            if pmeta.file_type().is_symlink() {
+                                return Err(CoreError::Validation(format!(
+                                    "evidence_path_escape: Lean package '{}' is a symlink",
+                                    pkg.display()
+                                )));
+                            }
+                            if !pmeta.is_dir() {
+                                continue;
+                            }
+                            let canon_pkg = fs::canonicalize(&pkg)
+                                .map_err(|e| CoreError::format_io(&pkg, e))?;
+                            if !canon_pkg.starts_with(step_dir) {
+                                return Err(CoreError::Validation(format!(
+                                    "evidence_path_escape: Lean package '{}' escapes step directory",
+                                    pkg.display()
+                                )));
+                            }
+                            out_roots.push(canon_pkg.clone());
+                            scan_confined_packages(step_dir, &canon_pkg, depth - 1, out_roots)?;
+                        }
+                    }
+                }
+            }
         }
         let mut entries: Vec<_> = fs::read_dir(cur)
             .map_err(|e| CoreError::format_io(cur, e))?
@@ -11294,13 +11569,13 @@ fn collect_confined_lean_lib_dirs(step_dir: &Path) -> CoreResult<Vec<PathBuf>> {
             if p.join(".lake").is_dir() || p.join("build").is_dir() {
                 out_roots.push(p.clone());
             }
-            scan_local_packages(&p, depth - 1, out_roots)?;
+            scan_confined_packages(step_dir, &p, depth - 1, out_roots)?;
         }
         Ok(())
     }
 
     let mut local_pkg_roots = Vec::new();
-    scan_local_packages(step_dir, 3, &mut local_pkg_roots)?;
+    scan_confined_packages(step_dir, step_dir, 8, &mut local_pkg_roots)?;
     for lroot in local_pkg_roots {
         try_push_pkg_root(&lroot)?;
     }
@@ -13498,16 +13773,23 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
             };
             let lean_cmd_arg = lean_prog_opt.as_deref().unwrap_or("lean");
 
-            // P1-1: In production Lean runs, stage ONLY confined sources (excluding ALL
-            // precompiled `.lake/build/`, `build/`, `*.olean*`, `*.ir*`, `*.ilean`, `*.trace`)
-            // into a clean verifier-owned build directory inside `sb.private_tmp_dir` and
-            // explicitly run `lake build <target_module>` so stale precompiled artifacts can
-            // never satisfy verification when `defaultTargets` builds an unrelated module.
-            let (build_dir_path, build_out) = if let Some(sb) = sandbox.as_ref() {
+            // P1-1 / P1-6: In production Lean runs, stage confined sources/ancillary inputs into a
+            // clean verifier-owned build directory inside `sb.private_tmp_dir`, hash the EXACT
+            // staged bytes written there, verify they match `pre_source_digests` BEFORE building,
+            // and sign that exact staged inventory so a transient staging-window swap cannot slip
+            // different bytes into `lake build`.
+            let (build_dir_path, staged_source_digests, build_out) = if let Some(sb) =
+                sandbox.as_ref()
+            {
                 let clean_build_dir = sb
                     .private_tmp_dir
                     .join(format!("lean-build-{check_salt:016x}"));
-                stage_clean_lean_build_dir(&dir, &clean_build_dir)?;
+                let staged = stage_clean_lean_build_dir(&dir, &clean_build_dir)?;
+                if staged != pre_source_digests {
+                    return Err(CoreError::Validation(
+                            "evidence_toctou_mismatch: Lean staged source bytes disagreed with initial source snapshot".into(),
+                        ));
+                }
                 let canon_clean_build = fs::canonicalize(&clean_build_dir)
                     .map_err(|e| CoreError::format_io(&clean_build_dir, e))?;
                 let out = run_sanitized_step_with_path_and_sandbox(
@@ -13518,7 +13800,7 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                     sandbox.as_ref(),
                 )
                 .await?;
-                (canon_clean_build, out)
+                (canon_clean_build, staged, out)
             } else {
                 let out = run_sanitized_step_with_path_and_sandbox(
                     &exec_prog,
@@ -13528,10 +13810,10 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                     sandbox.as_ref(),
                 )
                 .await?;
-                (dir.clone(), out)
+                (dir.clone(), pre_source_digests.clone(), out)
             };
             let mut log = build_out.combined_log;
-            let mut final_source_digests = pre_source_digests.clone();
+            let mut final_source_digests = staged_source_digests.clone();
             let mut formal_semantics_val = Value::Null;
             let (step_status, axiom_status, final_code, parsed, ax_stdout_bytes) = if build_out
                 .timed_out
@@ -13822,18 +14104,23 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                     )));
                 }
                 let post_source_digests = collect_confined_lean_source_digests(&dir)?;
-                // Every pre-existing tracked file must be unchanged; only a freshly generated
-                // top-level `lake-manifest.json` created by `lake build` is permitted to appear.
+                // Every pre-existing tracked file must match the exact staged inventory; only a
+                // freshly generated top-level `lake-manifest.json` created by `lake build` in
+                // non-sandboxed simulated mode is permitted to appear.
                 let mut post_without_new_manifest = post_source_digests.clone();
-                if !pre_source_digests.contains_key("lake-manifest.json") {
+                if !staged_source_digests.contains_key("lake-manifest.json") {
                     post_without_new_manifest.remove("lake-manifest.json");
                 }
-                if post_without_new_manifest != pre_source_digests {
+                if post_without_new_manifest != staged_source_digests {
                     return Err(CoreError::Validation(
                         "evidence_toctou_mismatch: Lean project source files or formal-target.json changed during verification".into(),
                     ));
                 }
-                final_source_digests = post_source_digests;
+                final_source_digests = if sandbox.is_some() {
+                    staged_source_digests
+                } else {
+                    post_source_digests
+                };
                 log.extend_from_slice(&ax_out.combined_log);
                 if !target_check_ok {
                     formal_semantics_val = Value::Null;
@@ -14293,6 +14580,7 @@ struct ObligationWitnessTable {
     disproved_obs: BTreeSet<String>,
     conflicted_obs: BTreeSet<String>,
     excluded_positive_obs: BTreeSet<String>,
+    remaining_budget: WitnessWorkBudget,
 }
 
 fn is_route_established(route: &Value) -> bool {
@@ -14996,11 +15284,23 @@ fn check_controller_dep_subgraph_acyclic(
     Ok(true)
 }
 
+#[derive(Clone, Copy)]
+struct ExcludedObsView<'a> {
+    set: &'a BTreeSet<String>,
+    exempt_ob: Option<&'a str>,
+}
+
+impl ExcludedObsView<'_> {
+    fn contains(&self, ob_id: &str) -> bool {
+        self.exempt_ob != Some(ob_id) && self.set.contains(ob_id)
+    }
+}
+
 fn collect_valid_acceptance_dependencies(
     state: &ControllerState,
     seed_policies: &BTreeMap<String, String>,
     consumer_assumptions_opt: Option<&BTreeSet<String>>,
-    disproved_obs: &BTreeSet<String>,
+    disproved_obs: ExcludedObsView<'_>,
     mode: WitnessEligibilityMode,
     budget: &mut WitnessWorkBudget,
 ) -> CoreResult<Option<BTreeMap<String, String>>> {
@@ -15115,7 +15415,7 @@ struct RequiredLeanSemantics {
 
 struct WitnessSolverContext<'a> {
     direct_proofs: &'a BTreeMap<String, Vec<String>>,
-    disproved_obs: &'a BTreeSet<String>,
+    disproved_obs: ExcludedObsView<'a>,
     valid_routes_by_concl: &'a BTreeMap<String, Vec<(Vec<String>, RouteAuthorization)>>,
     mode: WitnessEligibilityMode,
     visiting: BTreeSet<(String, String, Option<RequiredLeanSemantics>)>,
@@ -15514,7 +15814,10 @@ fn compute_obligation_witnesses_with_mode(
                     state,
                     &seed,
                     None,
-                    excluded,
+                    ExcludedObsView {
+                        set: excluded,
+                        exempt_ob: None,
+                    },
                     mode,
                     &mut budget,
                 )?
@@ -15536,16 +15839,17 @@ fn compute_obligation_witnesses_with_mode(
         .difference(&bounds.definitely_disproved)
         .cloned()
         .collect();
-    // P1-1: Use `U* \ {oid}` when testing whether a definite counterexample on `oid` is opposed
-    // by a valid positive proof so undefined-dependent proofs never suppress definite counterexamples.
+    // P1-1 / P1-5: Share `bounds.possibly_disproved` with `exempt_ob: Some(oid)` instead of
+    // cloning per definite counterexample, keeping conflict resolution within the shared budget.
     for oid in &bounds.definitely_disproved {
         budget.charge(1, "witness_solver_resource_limit")?;
         let local_policy = resolve_obligation_policy(state, oid);
-        let mut dep_excluded = bounds.possibly_disproved.clone();
-        dep_excluded.remove(oid);
         let mut check_ctx = WitnessSolverContext {
             direct_proofs: &direct_proofs,
-            disproved_obs: &dep_excluded,
+            disproved_obs: ExcludedObsView {
+                set: &bounds.possibly_disproved,
+                exempt_ob: Some(oid.as_str()),
+            },
             valid_routes_by_concl: &valid_routes_by_concl,
             mode,
             visiting: BTreeSet::new(),
@@ -15567,7 +15871,10 @@ fn compute_obligation_witnesses_with_mode(
 
     let mut solver_ctx = WitnessSolverContext {
         direct_proofs: &direct_proofs,
-        disproved_obs: &excluded_positive_obs,
+        disproved_obs: ExcludedObsView {
+            set: &excluded_positive_obs,
+            exempt_ob: None,
+        },
         valid_routes_by_concl: &valid_routes_by_concl,
         mode,
         visiting: BTreeSet::new(),
@@ -15593,6 +15900,7 @@ fn compute_obligation_witnesses_with_mode(
         disproved_obs,
         conflicted_obs,
         excluded_positive_obs,
+        remaining_budget: budget,
     })
 }
 
@@ -15604,7 +15912,15 @@ fn compute_root_proof_witness_with_mode(
     state: &ControllerState,
     mode: WitnessEligibilityMode,
 ) -> CoreResult<Option<RootProofWitness>> {
-    let table = compute_obligation_witnesses_with_mode(state, mode)?;
+    let mut table = compute_obligation_witnesses_with_mode(state, mode)?;
+    compute_root_proof_witness_from_table(state, &mut table, mode)
+}
+
+fn compute_root_proof_witness_from_table(
+    state: &ControllerState,
+    table: &mut ObligationWitnessTable,
+    mode: WitnessEligibilityMode,
+) -> CoreResult<Option<RootProofWitness>> {
     let root_id = "obligation-000001";
     if table.conflicted_obs.contains(root_id) {
         return Err(CoreError::Validation(
@@ -15654,7 +15970,6 @@ fn compute_root_proof_witness_with_mode(
             }
         }
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let mut ce_budget = WitnessWorkBudget::new(MAX_WITNESS_WORK_UNITS);
         for (_, aid, acc) in candidates {
             let eff_pol = resolve_effective_acceptance_policy(state, acc, root_policy);
             let mut seed_policies = BTreeMap::new();
@@ -15663,9 +15978,12 @@ fn compute_root_proof_witness_with_mode(
                 state,
                 &seed_policies,
                 None,
-                dep_excluded,
+                ExcludedObsView {
+                    set: dep_excluded,
+                    exempt_ob: None,
+                },
                 mode,
-                &mut ce_budget,
+                &mut table.remaining_budget,
             )? {
                 return Ok(Some(RootProofWitness {
                     outcome: "counterexample",
@@ -15691,6 +16009,7 @@ fn compute_acceptance_witness_eligibility(
     acc: &Value,
     table: &ObligationWitnessTable,
     mode: WitnessEligibilityMode,
+    budget: &mut WitnessWorkBudget,
 ) -> CoreResult<bool> {
     if acc.get("status").and_then(Value::as_str) != Some("accepted") {
         return Ok(false);
@@ -15719,14 +16038,16 @@ fn compute_acceptance_witness_eligibility(
             select_stricter_proof_policy(resolve_obligation_policy(state, ob_id), standard);
         let mut seed = BTreeMap::new();
         seed.insert(acc_id.to_string(), effective_seed.to_string());
-        let mut elig_budget = WitnessWorkBudget::new(MAX_WITNESS_WORK_UNITS);
         return Ok(collect_valid_acceptance_dependencies(
             state,
             &seed,
             None,
-            &table.excluded_positive_obs,
+            ExcludedObsView {
+                set: &table.excluded_positive_obs,
+                exempt_ob: None,
+            },
             mode,
-            &mut elig_budget,
+            budget,
         )?
         .is_some());
     }
@@ -15779,8 +16100,8 @@ fn validate_active_closure_witness(
         ));
     }
     let mode = resolve_closure_witness_mode(state);
-    let table = compute_obligation_witnesses_with_mode(state, mode)?;
-    let witness = compute_root_proof_witness_with_mode(state, mode)?.ok_or_else(|| {
+    let mut table = compute_obligation_witnesses_with_mode(state, mode)?;
+    let witness = compute_root_proof_witness_from_table(state, &mut table, mode)?.ok_or_else(|| {
         CoreError::Validation(
             "closure_reclosure_required: active closure lacks a reconstructible policy-valid proof witness; re-close under v2".into(),
         )
@@ -17515,7 +17836,7 @@ fn apply_operation(
                     )));
                 }
             }
-            let pre_accept_table = if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
+            let mut pre_accept_table = if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
                 Some(compute_obligation_witnesses_v2(state)?)
             } else {
                 None
@@ -17568,7 +17889,7 @@ fn apply_operation(
                     }
                 }
             }
-            if let Some(ref table) = pre_accept_table
+            if let Some(ref mut table) = pre_accept_table
                 && !dep_ids.is_empty()
             {
                 // Enforce transitive policy propagation (including lean-kernel standard), assumption
@@ -17577,14 +17898,16 @@ fn apply_operation(
                     .iter()
                     .map(|did| (did.clone(), effective_dep_policy.to_string()))
                     .collect();
-                let mut accept_budget = WitnessWorkBudget::new(MAX_WITNESS_WORK_UNITS);
                 if collect_valid_acceptance_dependencies(
                     state,
                     &dep_seeds,
                     Some(&consumer_assumptions),
-                    &table.excluded_positive_obs,
+                    ExcludedObsView {
+                        set: &table.excluded_positive_obs,
+                        exempt_ob: None,
+                    },
                     WitnessEligibilityMode::StrictV2,
-                    &mut accept_budget,
+                    &mut table.remaining_budget,
                 )?
                 .is_none()
                 {
@@ -18657,14 +18980,14 @@ fn build_attempt_summary_with_root_str(
             Value::Object(cm)
         })
         .collect();
-    let v2_eligibility = if effective_policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
+    let mut v2_eligibility = if effective_policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
         let witness_mode = if resolve_active_closure(state).is_some() {
             resolve_closure_witness_mode(state)
         } else {
             WitnessEligibilityMode::StrictV2
         };
-        let table = compute_obligation_witnesses_with_mode(state, witness_mode)?;
-        let root_witness = compute_root_proof_witness_with_mode(state, witness_mode)
+        let mut table = compute_obligation_witnesses_with_mode(state, witness_mode)?;
+        let root_witness = compute_root_proof_witness_from_table(state, &mut table, witness_mode)
             .ok()
             .flatten();
         let active_closure_witness = resolve_active_closure(state)
@@ -18744,7 +19067,7 @@ fn build_attempt_summary_with_root_str(
                 entry.insert(opt_key.to_string(), val.clone());
             }
         }
-        if let Some((witness_mode, ref table, _, _, _, _, _)) = v2_eligibility {
+        if let Some((witness_mode, ref mut table, _, _, _, _, _)) = v2_eligibility {
             if let Some(out_dig) = a.get("attestation_output_digest").filter(|v| !v.is_null()) {
                 entry.insert("attestation_output_digest".into(), out_dig.clone());
             }
@@ -18804,8 +19127,16 @@ fn build_attempt_summary_with_root_str(
                 .unwrap_or_default();
             dep_ids.sort();
             entry.insert("dependency_ids".into(), json!(dep_ids));
-            let eligible =
-                compute_acceptance_witness_eligibility(state, aid, a, table, witness_mode)?;
+            let mut summary_elig_budget = table.remaining_budget.clone();
+            let eligible = compute_acceptance_witness_eligibility(
+                state,
+                aid,
+                a,
+                table,
+                witness_mode,
+                &mut summary_elig_budget,
+            )?;
+            table.remaining_budget = summary_elig_budget;
             entry.insert("witness_eligible".into(), Value::Bool(eligible));
         }
         acceptances.push(Value::Object(entry));
@@ -24666,6 +24997,83 @@ mod tests {
                 "include_extra={include_extra}"
             );
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verifier_lock_guard_explicitly_unlocks_even_with_live_duplicated_descriptor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rustix::fs::{FlockOperation, flock};
+
+        let dir = tempdir()?;
+        let lock_path = dir.path().join("verifier-dup-fd.lock");
+        let guard = open_verifier_lock_file(&lock_path)?;
+        let duplicated_fd = guard.try_clone_file()?;
+
+        let probe_while_held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        assert!(
+            flock(&probe_while_held, FlockOperation::NonBlockingLockExclusive).is_err(),
+            "independent open must observe exclusive verifier lock while guard is held"
+        );
+        drop(probe_while_held);
+
+        drop(guard);
+
+        let probe_after_drop = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        flock(&probe_after_drop, FlockOperation::NonBlockingLockExclusive).map_err(|err| {
+            format!(
+                "verifier lock must unlock explicitly on Drop even while duplicated fd remains open: {err}"
+            )
+        })?;
+        let _ = flock(&probe_after_drop, FlockOperation::Unlock);
+        drop(duplicated_fd);
+        Ok(())
+    }
+
+    #[test]
+    fn lean_staging_hashes_exact_staged_bytes_catching_staging_boundary_mutation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let td = tempdir()?;
+        let step_dir = td.path().join("step");
+        let clean_dir = td.path().join("clean");
+        fs::create_dir_all(step_dir.join("data"))?;
+        let main_path = step_dir.join("Main.lean");
+        let data_path = step_dir.join("data/tag.txt");
+        fs::write(&main_path, b"theorem ok_prop : True := trivial\n")?;
+        fs::write(&data_path, b"original-tag")?;
+        let canon_step = fs::canonicalize(&step_dir)?;
+
+        // Initial pre-staging snapshot.
+        let pre_digests = collect_confined_lean_source_digests(&canon_step)?;
+
+        // Coordinated transient mutation right before staging, followed by restoration afterward:
+        // live post-digests match pre-digests, yet staged_digests captures the exact staged bytes!
+        fs::write(&data_path, b"transient-staged-tag")?;
+        let staged_digests = stage_clean_lean_build_dir(&canon_step, &clean_dir)?;
+        fs::write(&data_path, b"original-tag")?;
+        let post_digests = collect_confined_lean_source_digests(&canon_step)?;
+
+        assert_eq!(
+            pre_digests, post_digests,
+            "restored live tree matches pre-staging snapshot"
+        );
+        assert_ne!(
+            staged_digests, pre_digests,
+            "staged byte digests MUST detect transient staging-boundary mutation even when live tree is restored"
+        );
+        let staged_bytes = fs::read(clean_dir.join("data/tag.txt"))?;
+        assert_eq!(
+            staged_digests.get("data/tag.txt").map(String::as_str),
+            Some(compute_sha256_hex(&staged_bytes).as_str()),
+            "staged digest must equal SHA-256 of exact bytes written to clean build dir"
+        );
         Ok(())
     }
 }
