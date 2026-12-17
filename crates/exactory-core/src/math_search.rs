@@ -139,6 +139,39 @@ const CHECKPOINT_DIGEST_EXCLUDED_KEYS: &[&str] = &[
 ];
 const ALLOWED_STEP_KINDS: &[&str] = &["lean", "certificate"];
 const REVIEW_KINDS: &[&str] = &["proposal", "result", "recovery"];
+pub(crate) const REVIEW_DECISIONS: &[&str] = &["approve", "revise", "reject"];
+
+/// Canonical typed review decision vocabulary shared by controller admission, referee envelope
+/// parsing, delivery lineage checks, and parent lifecycle validation (Round 24 P0-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MathReviewDecision {
+    Approve,
+    Revise,
+    Reject,
+}
+
+impl MathReviewDecision {
+    pub(crate) fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "approve" => Some(Self::Approve),
+            "revise" => Some(Self::Revise),
+            "reject" => Some(Self::Reject),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Revise => "revise",
+            Self::Reject => "reject",
+        }
+    }
+
+    pub(crate) fn is_adverse(self, has_blocking_objections: bool) -> bool {
+        !matches!(self, Self::Approve) || has_blocking_objections
+    }
+}
 const LEGACY_ADMISSION_SPEC_PAIRS: &[(&str, &str)] = &[
     ("_verified_step_evidence", "verified_step_evidence"),
     ("_isolation_assurance_tier", "isolation_assurance_tier"),
@@ -1993,7 +2026,17 @@ fn parse_referee_envelope_object(
             (None, None) => Ok(None),
         }
     };
-    let decision = opt_str("decision")?;
+    let decision = match opt_str("decision")? {
+        None => None,
+        Some(raw) => {
+            let parsed_dec = MathReviewDecision::parse_strict(&raw).ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "{err_prefix}_invalid: {label} JSON field 'decision' ('{raw}') must be one of {REVIEW_DECISIONS:?}"
+                ))
+            })?;
+            Some(parsed_dec.as_str().to_string())
+        }
+    };
     let blocking_objections = extract_normalized_blocking_objections(parsed_obj, label)?;
     let openness_outcome = parsed
         .pointer("/findings/openness/outcome")
@@ -2182,6 +2225,20 @@ fn verify_review_semantic_claims(
         .get("decision")
         .and_then(Value::as_str)
         .map(str::trim);
+    if let Some(actual_dec) = submitted_decision
+        && MathReviewDecision::parse_strict(actual_dec).is_none()
+    {
+        return Err(CoreError::Validation(format!(
+            "{err_prefix}_decision_invalid: {label} submitted decision '{actual_dec}' must be one of {REVIEW_DECISIONS:?}"
+        )));
+    }
+    if let Some(expected_dec) = output.decision
+        && MathReviewDecision::parse_strict(expected_dec).is_none()
+    {
+        return Err(CoreError::Validation(format!(
+            "{err_prefix}_decision_invalid: {label} verified referee output decision '{expected_dec}' must be one of {REVIEW_DECISIONS:?}"
+        )));
+    }
     if let (Some(expected_dec), Some(actual_dec)) = (output.decision, submitted_decision)
         && expected_dec != actual_dec
     {
@@ -8611,6 +8668,250 @@ fn is_delivered_acceptance_dep_closure_valid_with_memo(
     Ok(root_result.unwrap_or(false))
 }
 
+struct DeliveredOppMemo<'a> {
+    visiting: BTreeSet<(String, String, Option<RequiredLeanSemantics>)>,
+    ob_memo: &'a mut BTreeMap<(String, String, Option<RequiredLeanSemantics>), bool>,
+    dep_memo: &'a mut BTreeMap<(String, &'static str), bool>,
+    budget: &'a mut WitnessWorkBudget,
+}
+
+/// Decides whether `ob_id` has ANY valid positive proof witness under `ctx` without cloning
+/// full dependency closures, sharing `dep_memo` and `ob_memo` across independent opposition
+/// checks in O(V + E) aggregate work (Round 24 P1-3).
+fn has_delivered_positive_witness_memoized(
+    ctx: &DeliveredSearchCtx<'_>,
+    reaches_cycle: &BTreeSet<String>,
+    ob_id: &str,
+    min_policy: &'static str,
+    required_lean_sem: Option<&RequiredLeanSemantics>,
+    depth: usize,
+    memo: &mut DeliveredOppMemo<'_>,
+) -> CoreResult<(bool, bool)> {
+    memo.budget
+        .charge(1, "native_attempt_witness_resource_limit")?;
+    if depth > MAX_WITNESS_ROUTE_DEPTH {
+        return Err(CoreError::Validation(format!(
+            "native_attempt_witness_resource_limit: delivered witness route depth exceeded {MAX_WITNESS_ROUTE_DEPTH}"
+        )));
+    }
+    if ctx.is_ob_excluded(ob_id) {
+        return Ok((false, false));
+    }
+    let Some(ob_entry) = ctx.graph.obligations.get(ob_id) else {
+        return Ok((false, false));
+    };
+    let effective_policy = select_stricter_proof_policy(ob_entry.policy, min_policy);
+    let memo_key = (
+        ob_id.to_string(),
+        effective_policy.to_string(),
+        required_lean_sem.cloned(),
+    );
+    if let Some(&cached) = memo.ob_memo.get(&memo_key) {
+        return Ok((cached, false));
+    }
+    if !memo.visiting.insert(memo_key.clone()) {
+        return Ok((false, true));
+    }
+
+    let mut found = false;
+    let mut hit_cycle = false;
+
+    if let Some(direct_ids) = ctx.graph.proof_acceptances_by_ob.get(ob_id) {
+        for aid in direct_ids {
+            memo.budget
+                .charge(1, "native_attempt_witness_resource_limit")?;
+            if let Some(allowed) = ctx.allowed_acc_ids
+                && !allowed.contains(aid)
+            {
+                continue;
+            }
+            let Some(acc) = ctx.graph.acceptances.get(aid).copied() else {
+                continue;
+            };
+            if !delivered_acceptance_matches_lean_semantics(acc, required_lean_sem) {
+                continue;
+            }
+            if is_delivered_acceptance_dep_closure_valid_with_memo(
+                ctx,
+                aid,
+                effective_policy,
+                reaches_cycle,
+                None,
+                memo.dep_memo,
+                memo.budget,
+            )? {
+                found = true;
+                break;
+            }
+        }
+    }
+
+    if !found && let Some(route_ids) = ctx.graph.routes_by_conclusion.get(ob_id) {
+        for rid in route_ids {
+            memo.budget
+                .charge(1, "native_attempt_witness_resource_limit")?;
+            if let Some(allowed_r) = ctx.allowed_route_ids
+                && !allowed_r.contains(rid)
+            {
+                continue;
+            }
+            let Some(route) = ctx.graph.routes.get(rid).copied() else {
+                continue;
+            };
+            if route.get("conclusion").and_then(Value::as_str) != Some(ob_id)
+                || !is_route_established(route)
+            {
+                continue;
+            }
+            let Some(prem_arr) = route.get("premises").and_then(Value::as_array) else {
+                continue;
+            };
+            if prem_arr.is_empty() {
+                continue;
+            }
+            let mut prem_ids = Vec::with_capacity(prem_arr.len());
+            let mut prems_ok = true;
+            for pv in prem_arr {
+                memo.budget
+                    .charge(1, "native_attempt_witness_resource_limit")?;
+                let Some(pid) = pv.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    prems_ok = false;
+                    break;
+                };
+                let Some(prem_ob) = ctx.graph.obligations.get(pid) else {
+                    prems_ok = false;
+                    break;
+                };
+                if !prem_ob.assumptions.is_subset(&ob_entry.assumptions) {
+                    prems_ok = false;
+                    break;
+                }
+                prem_ids.push(pid.to_string());
+            }
+            if !prems_ok {
+                continue;
+            }
+            let Some(est) = route.get("establishment").and_then(Value::as_object) else {
+                continue;
+            };
+            let est_kind = est.get("kind").and_then(Value::as_str).unwrap_or("");
+            let (route_eff_policy, lean_prem_map) = match est_kind {
+                "reduction_acceptance" => {
+                    let Some(red_aid) = est
+                        .get("acceptance_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if let Some(allowed_a) = ctx.allowed_acc_ids
+                        && !allowed_a.contains(red_aid)
+                    {
+                        continue;
+                    }
+                    let Some(red_acc) = ctx.graph.acceptances.get(red_aid).copied() else {
+                        continue;
+                    };
+                    if red_acc.get("obligation_id").and_then(Value::as_str) != Some(ob_id)
+                        || red_acc.get("outcome").and_then(Value::as_str) != Some("reduction")
+                        || red_acc.get("route_id").and_then(Value::as_str) != Some(rid.as_str())
+                    {
+                        continue;
+                    }
+                    if !delivered_acceptance_matches_lean_semantics(red_acc, required_lean_sem) {
+                        continue;
+                    }
+                    let Some(red_std) = red_acc
+                        .get("standard")
+                        .and_then(Value::as_str)
+                        .and_then(|s| parse_strict_proof_policy(s, "acceptance.standard").ok())
+                    else {
+                        continue;
+                    };
+                    let r_eff = select_stricter_proof_policy(effective_policy, red_std);
+                    if !is_delivered_acceptance_dep_closure_valid_with_memo(
+                        ctx,
+                        red_aid,
+                        r_eff,
+                        reaches_cycle,
+                        None,
+                        memo.dep_memo,
+                        memo.budget,
+                    )? {
+                        continue;
+                    }
+                    let lmap = if r_eff == "lean-kernel" || required_lean_sem.is_some() {
+                        let Some(m) = extract_delivered_lean_reduction_bindings(
+                            ctx.graph, red_acc, &prem_ids,
+                        ) else {
+                            continue;
+                        };
+                        Some(m)
+                    } else {
+                        None
+                    };
+                    (r_eff, lmap)
+                }
+                "route_review" => {
+                    if effective_policy == "lean-kernel" || required_lean_sem.is_some() {
+                        continue;
+                    }
+                    if est
+                        .get("review_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                    {
+                        continue;
+                    }
+                    if effective_policy == "certificate"
+                        && est.get("classification").and_then(Value::as_str) != Some("analytical")
+                    {
+                        continue;
+                    }
+                    (effective_policy, None)
+                }
+                _ => continue,
+            };
+            let mut all_ok = true;
+            for pid in &prem_ids {
+                let prem_req = lean_prem_map.as_ref().and_then(|m| m.get(pid));
+                if lean_prem_map.is_some() && prem_req.is_none() {
+                    all_ok = false;
+                    break;
+                }
+                let (sub_ok, sub_cycle) = has_delivered_positive_witness_memoized(
+                    ctx,
+                    reaches_cycle,
+                    pid,
+                    route_eff_policy,
+                    prem_req,
+                    depth.saturating_add(1),
+                    memo,
+                )?;
+                if sub_cycle {
+                    hit_cycle = true;
+                }
+                if !sub_ok {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                found = true;
+                break;
+            }
+        }
+    }
+
+    memo.visiting.remove(&memo_key);
+    if found || !hit_cycle {
+        memo.ob_memo.insert(memo_key, found);
+    }
+    Ok((found, hit_cycle))
+}
+
 fn solve_delivered_well_founded_sets(
     graph: &DeliveredGraph<'_>,
     budget: &mut WitnessWorkBudget,
@@ -8626,6 +8927,16 @@ fn solve_delivered_well_founded_sets(
                     && let Some(dep_ob) = dep_acc.get("obligation_id").and_then(Value::as_str)
                 {
                     depended_on_proof_obs.insert(dep_ob);
+                }
+            }
+        }
+    }
+    let mut route_premise_obs: BTreeSet<&str> = BTreeSet::new();
+    for route in graph.routes.values() {
+        if let Some(prem_arr) = route.get("premises").and_then(Value::as_array) {
+            for pv in prem_arr {
+                if let Some(pid) = pv.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    route_premise_obs.insert(pid);
                 }
             }
         }
@@ -8687,9 +8998,13 @@ fn solve_delivered_well_founded_sets(
         .difference(&bounds.definitely_disproved)
         .cloned()
         .collect();
-    // P1-1 / P1-5: Use shared `U*` with `exempt_ob: Some(oid)` instead of cloning `possibly_disproved`
-    // per counterexample, ensuring proofs depending on undefined (`U* \ L*`) obligations never suppress
-    // an independent definite counterexample.
+    // P1-1 / P1-3 / P1-5: Share positive opposition memoization across every definitely disproved
+    // obligation `oid` that cannot affect any other obligation's shared proof or route subgraph
+    // (`!depended_on_proof_obs.contains(oid) && !route_premise_obs.contains(oid)`). Preserve exact
+    // isolated per-obligation memoization whenever `oid` appears as a proof dependency or premise.
+    let mut shared_opp_ob_memo: BTreeMap<(String, String, Option<RequiredLeanSemantics>), bool> =
+        BTreeMap::new();
+    let mut shared_opp_dep_memo: BTreeMap<(String, &'static str), bool> = BTreeMap::new();
     for oid in &bounds.definitely_disproved {
         budget.charge(1, "native_attempt_witness_resource_limit")?;
         let Some(ob_entry) = graph.obligations.get(oid) else {
@@ -8702,17 +9017,46 @@ fn solve_delivered_well_founded_sets(
             allowed_acc_ids: None,
             allowed_route_ids: None,
         };
-        let mut memo = DeliveredSolverMemo::new(budget);
-        let (pos_opt, _) = solve_delivered_positive_witness(
-            &conf_ctx,
-            oid,
-            ob_entry.policy,
-            None,
-            PositiveWitnessSources::Any,
-            0,
-            &mut memo,
-        )?;
-        if pos_opt.is_some() {
+        let needs_isolated_opp_memo = depended_on_proof_obs.contains(oid.as_str())
+            || route_premise_obs.contains(oid.as_str());
+        let has_opposing_proof = if needs_isolated_opp_memo {
+            let mut local_ob_memo = BTreeMap::new();
+            let mut local_dep_memo = BTreeMap::new();
+            let mut opp_memo = DeliveredOppMemo {
+                visiting: BTreeSet::new(),
+                ob_memo: &mut local_ob_memo,
+                dep_memo: &mut local_dep_memo,
+                budget,
+            };
+            has_delivered_positive_witness_memoized(
+                &conf_ctx,
+                &reaches_cycle,
+                oid,
+                ob_entry.policy,
+                None,
+                0,
+                &mut opp_memo,
+            )?
+            .0
+        } else {
+            let mut opp_memo = DeliveredOppMemo {
+                visiting: BTreeSet::new(),
+                ob_memo: &mut shared_opp_ob_memo,
+                dep_memo: &mut shared_opp_dep_memo,
+                budget,
+            };
+            has_delivered_positive_witness_memoized(
+                &conf_ctx,
+                &reaches_cycle,
+                oid,
+                ob_entry.policy,
+                None,
+                0,
+                &mut opp_memo,
+            )?
+            .0
+        };
+        if has_opposing_proof {
             conflicted_obs.insert(oid.clone());
         }
     }
@@ -11853,6 +12197,144 @@ fn compute_confined_rel_dir_components(
 }
 
 #[cfg(unix)]
+fn open_confined_rel_dir_from_root_fd(
+    root_fd: &rustix::fd::OwnedFd,
+    rel_components: &[std::ffi::OsString],
+) -> io::Result<(rustix::fd::OwnedFd, (i128, i128))> {
+    use rustix::fs::{Mode, OFlags, fstat, openat};
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut cur_fd = openat(root_fd, ".", dir_flags, Mode::empty()).map_err(io::Error::from)?;
+    let root_st = fstat(&cur_fd).map_err(io::Error::from)?;
+    let mut cur_id = (i128::from(root_st.st_dev), i128::from(root_st.st_ino));
+    for comp in rel_components {
+        cur_fd = openat(&cur_fd, comp, dir_flags, Mode::empty()).map_err(io::Error::from)?;
+        let st = fstat(&cur_fd).map_err(io::Error::from)?;
+        cur_id = (i128::from(st.st_dev), i128::from(st.st_ino));
+    }
+    Ok((cur_fd, cur_id))
+}
+
+#[cfg(unix)]
+fn restore_frozen_verifier_dirs_from_root_fd(
+    root_fd: &rustix::fd::OwnedFd,
+    frozen_dirs: &[FrozenVerifierDir],
+) {
+    use rustix::fs::{Mode, fchmod};
+    if frozen_dirs.is_empty() {
+        return;
+    }
+    let mut order: Vec<usize> = (0..frozen_dirs.len()).collect();
+    order.sort_by_key(|&idx| frozen_dirs[idx].rel_components.len());
+    for idx in order {
+        let entry = &frozen_dirs[idx];
+        if let Ok((dir_fd, (dev, ino))) =
+            open_confined_rel_dir_from_root_fd(root_fd, &entry.rel_components)
+            && (dev, ino) == (entry.dev, entry.ino)
+        {
+            let _ = fchmod(&dir_fd, Mode::from_raw_mode(0o700));
+        }
+    }
+}
+
+/// Empties a verified verifier-owned directory descriptor strictly via descriptor-relative
+/// non-following traversal (`openat(O_DIRECTORY | O_NOFOLLOW)`, `Dir::new`, `unlinkat`). Never
+/// follows symlinks, never calls `chmod` on leaf files, and never traverses outside `root_fd`
+/// (Round 24 P1-2).
+#[cfg(unix)]
+fn empty_confined_dir_fd(root_fd: &rustix::fd::OwnedFd) {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
+    enum RemoveStep {
+        Scan(rustix::fd::OwnedFd),
+        Rmdir {
+            parent_fd: rustix::fd::OwnedFd,
+            name: std::ffi::CString,
+        },
+    }
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(root_dup) = openat(root_fd, ".", dir_flags, Mode::empty()) else {
+        return;
+    };
+    let mut stack: Vec<RemoveStep> = vec![RemoveStep::Scan(root_dup)];
+    while let Some(step) = stack.pop() {
+        match step {
+            RemoveStep::Rmdir { parent_fd, name } => {
+                let _ = unlinkat(&parent_fd, name.as_c_str(), AtFlags::REMOVEDIR);
+            }
+            RemoveStep::Scan(cur_fd) => {
+                let Ok(iter_fd) = openat(&cur_fd, ".", dir_flags, Mode::empty()) else {
+                    continue;
+                };
+                let Ok(mut dir) = Dir::new(iter_fd) else {
+                    continue;
+                };
+                let mut child_dirs: Vec<(rustix::fd::OwnedFd, std::ffi::CString)> = Vec::new();
+                while let Some(Ok(entry)) = dir.read() {
+                    let cname = entry.file_name();
+                    let bytes = cname.to_bytes();
+                    if bytes == b"." || bytes == b".." {
+                        continue;
+                    }
+                    let Ok(st) = statat(&cur_fd, cname, AtFlags::SYMLINK_NOFOLLOW) else {
+                        let _ = unlinkat(&cur_fd, cname, AtFlags::empty());
+                        continue;
+                    };
+                    if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
+                        if let Ok(child_fd) = openat(&cur_fd, cname, dir_flags, Mode::empty()) {
+                            child_dirs.push((child_fd, cname.to_owned()));
+                        }
+                    } else {
+                        let _ = unlinkat(&cur_fd, cname, AtFlags::empty());
+                    }
+                }
+                for (child_fd, child_name) in child_dirs {
+                    if let Ok(parent_dup) = openat(&cur_fd, ".", dir_flags, Mode::empty()) {
+                        stack.push(RemoveStep::Rmdir {
+                            parent_fd: parent_dup,
+                            name: child_name,
+                        });
+                    }
+                    stack.push(RemoveStep::Scan(child_fd));
+                }
+            }
+        }
+    }
+}
+
+/// Verifies that `parent_fd / root_name` still resolves (without following symlinks) to the exact
+/// recorded `(dev, ino)` of our verifier-owned temporary directory before restoring frozen
+/// directory bits, emptying contents strictly through `root_fd`, and unlinking the root via
+/// `unlinkat(..., REMOVEDIR)`. If the root was renamed or replaced, refuses to touch the
+/// replacement directory (Round 24 P1-2).
+#[cfg(unix)]
+fn remove_owned_temp_dir_confined(
+    parent_fd: Option<&rustix::fd::OwnedFd>,
+    root_name: &std::ffi::OsStr,
+    root_fd: Option<&rustix::fd::OwnedFd>,
+    expected_root_id: Option<(i128, i128)>,
+    frozen_dirs: &[FrozenVerifierDir],
+) {
+    use rustix::fs::{AtFlags, FileType, statat, unlinkat};
+    let (Some(pfd), Some(rfd), Some(exp_id)) = (parent_fd, root_fd, expected_root_id) else {
+        return;
+    };
+    let is_still_ours = || -> bool {
+        let Ok(st) = statat(pfd, root_name, AtFlags::SYMLINK_NOFOLLOW) else {
+            return false;
+        };
+        FileType::from_raw_mode(st.st_mode) == FileType::Directory
+            && (i128::from(st.st_dev), i128::from(st.st_ino)) == exp_id
+    };
+    if !is_still_ours() {
+        return;
+    }
+    restore_frozen_verifier_dirs_from_root_fd(rfd, frozen_dirs);
+    empty_confined_dir_fd(rfd);
+    if is_still_ours() {
+        let _ = unlinkat(pfd, root_name, AtFlags::REMOVEDIR);
+    }
+}
+
+#[cfg(unix)]
 fn open_confined_dir_fd_nofollow(
     guard_root: &Path,
     expected_root_id: Option<(i128, i128)>,
@@ -11860,23 +12342,21 @@ fn open_confined_dir_fd_nofollow(
 ) -> io::Result<(rustix::fd::OwnedFd, (i128, i128))> {
     use rustix::fs::{CWD, Mode, OFlags, fstat, openat};
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut cur_fd = openat(CWD, guard_root, dir_flags, Mode::empty()).map_err(io::Error::from)?;
+    let cur_fd = openat(CWD, guard_root, dir_flags, Mode::empty()).map_err(io::Error::from)?;
     let root_st = fstat(&cur_fd).map_err(io::Error::from)?;
-    let mut cur_id = (i128::from(root_st.st_dev), i128::from(root_st.st_ino));
+    let root_id = (i128::from(root_st.st_dev), i128::from(root_st.st_ino));
     if let Some(exp_id) = expected_root_id
-        && cur_id != exp_id
+        && root_id != exp_id
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "verifier temp directory root identity changed",
         ));
     }
-    for comp in rel_components {
-        cur_fd = openat(&cur_fd, comp, dir_flags, Mode::empty()).map_err(io::Error::from)?;
-        let st = fstat(&cur_fd).map_err(io::Error::from)?;
-        cur_id = (i128::from(st.st_dev), i128::from(st.st_ino));
+    if rel_components.is_empty() {
+        return Ok((cur_fd, root_id));
     }
-    Ok((cur_fd, cur_id))
+    open_confined_rel_dir_from_root_fd(&cur_fd, rel_components)
 }
 
 /// Freezes a single verifier-owned directory to `0o500` through a verified, non-following
@@ -11914,6 +12394,7 @@ fn freeze_dir_confined_and_record(
 /// opening each via non-following `O_DIRECTORY | O_NOFOLLOW` descriptors anchored at `guard_root`
 /// and verifying exact `(dev, ino)` identity before `fchmod`. Never touches leaf files, symlinks,
 /// or workload-created directories (P0-1).
+#[cfg(any(test, not(unix)))]
 fn restore_frozen_verifier_dirs_writable(
     guard_root: &Path,
     expected_root_id: Option<(i128, i128)>,
@@ -13067,6 +13548,12 @@ async fn read_capped_and_drain<R: tokio::io::AsyncRead + Unpin>(
 struct OwnedTempDirGuard {
     path: PathBuf,
     #[cfg(unix)]
+    parent_fd: Option<rustix::fd::OwnedFd>,
+    #[cfg(unix)]
+    root_name: std::ffi::OsString,
+    #[cfg(unix)]
+    root_fd: Option<rustix::fd::OwnedFd>,
+    #[cfg(unix)]
     root_identity: Option<(i128, i128)>,
     frozen_dirs: Vec<FrozenVerifierDir>,
 }
@@ -13102,12 +13589,21 @@ impl OwnedTempDirGuard {
 
 impl Drop for OwnedTempDirGuard {
     fn drop(&mut self) {
-        restore_frozen_verifier_dirs_writable(
-            &self.path,
-            self.root_identity_opt(),
-            &self.frozen_dirs,
-        );
-        let _ = fs::remove_dir_all(&self.path);
+        #[cfg(unix)]
+        {
+            remove_owned_temp_dir_confined(
+                self.parent_fd.as_ref(),
+                &self.root_name,
+                self.root_fd.as_ref(),
+                self.root_identity,
+                &self.frozen_dirs,
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            restore_frozen_verifier_dirs_writable(&self.path, None, &self.frozen_dirs);
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -13131,11 +13627,39 @@ fn create_exclusive_private_temp_dir(prefix: &str) -> CoreResult<OwnedTempDirGua
                 let canon = fs::canonicalize(&candidate)
                     .map_err(|e| CoreError::format_io(&candidate, e))?;
                 #[cfg(unix)]
-                let root_identity = open_confined_dir_fd_nofollow(&canon, None, &[])
-                    .map(|(_, id)| Some(id))
-                    .map_err(|e| CoreError::format_io(&canon, e))?;
+                let (parent_fd, root_name, root_fd, root_identity) = {
+                    use rustix::fs::{CWD, Mode, OFlags, fstat, openat};
+                    let dir_flags =
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+                    let parent_path = canon.parent().ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "verifier temporary directory '{}' lacks a parent directory",
+                            canon.display()
+                        ))
+                    })?;
+                    let fname = canon.file_name().ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "verifier temporary directory '{}' lacks a directory name",
+                            canon.display()
+                        ))
+                    })?;
+                    let pfd = openat(CWD, parent_path, dir_flags, Mode::empty())
+                        .map_err(|e| CoreError::format_io(parent_path, io::Error::from(e)))?;
+                    let rfd = openat(&pfd, fname, dir_flags, Mode::empty())
+                        .map_err(|e| CoreError::format_io(&canon, io::Error::from(e)))?;
+                    let st = fstat(&rfd)
+                        .map_err(|e| CoreError::format_io(&canon, io::Error::from(e)))?;
+                    let rid = (i128::from(st.st_dev), i128::from(st.st_ino));
+                    (Some(pfd), fname.to_os_string(), Some(rfd), Some(rid))
+                };
                 return Ok(OwnedTempDirGuard {
                     path: canon,
+                    #[cfg(unix)]
+                    parent_fd,
+                    #[cfg(unix)]
+                    root_name,
+                    #[cfg(unix)]
+                    root_fd,
                     #[cfg(unix)]
                     root_identity,
                     frozen_dirs: Vec::new(),
@@ -17118,6 +17642,14 @@ fn compute_obligation_witnesses_with_mode(
             }
         }
     }
+    let mut route_premise_obs: BTreeSet<&str> = BTreeSet::new();
+    for routes in valid_routes_by_concl.values() {
+        for (premises, _) in routes {
+            for pid in premises {
+                route_premise_obs.insert(pid.as_str());
+            }
+        }
+    }
     let all_obs: BTreeSet<String> = state.obligations.keys().cloned().collect();
     let bounds = compute_well_founded_disproof_bounds(&all_obs, |excluded| {
         budget.charge(1, "witness_solver_resource_limit")?;
@@ -17195,11 +17727,26 @@ fn compute_obligation_witnesses_with_mode(
         .difference(&bounds.definitely_disproved)
         .cloned()
         .collect();
-    // P1-1 / P1-5: Share `bounds.possibly_disproved` with `exempt_ob: Some(oid)` instead of
-    // cloning per definite counterexample, keeping conflict resolution within the shared budget.
+    // P1-1 / P1-3 / P1-5: Share positive opposition memoization across every definitely disproved
+    // obligation `oid` that cannot affect any other obligation's shared proof or route subgraph
+    // (`!depended_on_proof_obs.contains(oid) && !route_premise_obs.contains(oid)`). Preserve exact
+    // isolated per-obligation memoization whenever `oid` appears as a proof dependency or premise.
+    let mut shared_opp_memo: BTreeMap<ObligationWitnessMemoKey, Option<SharedCompactWitness>> =
+        BTreeMap::new();
+    let mut shared_opp_dep_valid_memo: BTreeMap<(String, &'static str), bool> = BTreeMap::new();
     for oid in &bounds.definitely_disproved {
         budget.charge(1, "witness_solver_resource_limit")?;
         let local_policy = resolve_obligation_policy(state, oid);
+        let needs_isolated_opp_memo = depended_on_proof_obs.contains(oid.as_str())
+            || route_premise_obs.contains(oid.as_str());
+        let (opp_memo, opp_dep_memo) = if needs_isolated_opp_memo {
+            (BTreeMap::new(), BTreeMap::new())
+        } else {
+            (
+                std::mem::take(&mut shared_opp_memo),
+                std::mem::take(&mut shared_opp_dep_valid_memo),
+            )
+        };
         let mut check_ctx = WitnessSolverContext {
             direct_proofs: &direct_proofs,
             reaches_cycle: &reaches_cycle,
@@ -17210,12 +17757,16 @@ fn compute_obligation_witnesses_with_mode(
             valid_routes_by_concl: &valid_routes_by_concl,
             mode,
             visiting: BTreeSet::new(),
-            memo: BTreeMap::new(),
-            dep_valid_memo: BTreeMap::new(),
+            memo: opp_memo,
+            dep_valid_memo: opp_dep_memo,
             budget: &mut budget,
         };
         let (pos_opt, _) =
             solve_positive_obligation_witness(state, oid, local_policy, None, 0, &mut check_ctx)?;
+        if !needs_isolated_opp_memo {
+            shared_opp_memo = check_ctx.memo;
+            shared_opp_dep_valid_memo = check_ctx.dep_valid_memo;
+        }
         if pos_opt.is_some() {
             conflicted_obs.insert(oid.clone());
         }
@@ -17641,24 +18192,36 @@ fn validate_active_closure_witness(
     Ok(witness)
 }
 
-fn check_active_closure_authorization_unchanged(state: &ControllerState, cls: &Value) -> bool {
-    validate_active_closure_witness(state, cls).is_ok()
+fn check_active_closure_authorization_unchanged(
+    state: &ControllerState,
+    cls: &Value,
+) -> CoreResult<bool> {
+    match validate_active_closure_witness(state, cls) {
+        Ok(_) => Ok(true),
+        Err(err)
+            if is_active_closure_validation_error(&err) || is_evidence_conflict_error(&err) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn invalidate_active_closure_if_authorization_changed(
     state: &mut ControllerState,
     policy_version: u64,
-) {
+) -> CoreResult<()> {
     if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2
         && matches!(state.proof_status.as_str(), "proved" | "disproved")
         && let Some(ref cls) = state.closure
-        && !check_active_closure_authorization_unchanged(state, cls)
+        && !check_active_closure_authorization_unchanged(state, cls)?
     {
         state.proof_status = "invalidated".into();
         if !matches!(state.execution_status.as_str(), "paused" | "ended") {
             state.execution_status = "needs_replan".into();
         }
     }
+    Ok(())
 }
 
 fn compute_proved_obligations_legacy_v1(state: &ControllerState) -> BTreeSet<String> {
@@ -17702,7 +18265,10 @@ fn compute_proved_obligations_legacy_v1(state: &ControllerState) -> BTreeSet<Str
     proved_obs
 }
 
-fn refresh_obligation_statuses_with_policy(state: &mut ControllerState, policy_version: u64) {
+fn refresh_obligation_statuses_with_policy(
+    state: &mut ControllerState,
+    policy_version: u64,
+) -> CoreResult<()> {
     if policy_version < SEARCH_EVENT_POLICY_VERSION_V2 {
         let proved_obs = compute_proved_obligations_legacy_v1(state);
         for (oid, ob) in &mut state.obligations {
@@ -17721,30 +18287,29 @@ fn refresh_obligation_statuses_with_policy(state: &mut ControllerState, policy_v
                 m.remove("outcome");
             }
         }
-        return;
+        return Ok(());
     }
-    if let Ok(table) = compute_obligation_witnesses_v2(state) {
-        for (oid, ob) in &mut state.obligations {
-            let (status, outcome_opt) = if table.conflicted_obs.contains(oid) {
-                ("conflicted", Some("conflict"))
-            } else if table.proved_witnesses.contains_key(oid) || table.raw_proved_obs.contains(oid)
-            {
-                ("accepted", Some("proof"))
-            } else if table.disproved_obs.contains(oid) {
-                ("disproved", Some("counterexample"))
+    let table = compute_obligation_witnesses_v2(state)?;
+    for (oid, ob) in &mut state.obligations {
+        let (status, outcome_opt) = if table.conflicted_obs.contains(oid) {
+            ("conflicted", Some("conflict"))
+        } else if table.proved_witnesses.contains_key(oid) || table.raw_proved_obs.contains(oid) {
+            ("accepted", Some("proof"))
+        } else if table.disproved_obs.contains(oid) {
+            ("disproved", Some("counterexample"))
+        } else {
+            ("open", None)
+        };
+        if let Some(m) = ob.as_object_mut() {
+            m.insert("status".into(), Value::String(status.into()));
+            if let Some(out) = outcome_opt {
+                m.insert("outcome".into(), Value::String(out.into()));
             } else {
-                ("open", None)
-            };
-            if let Some(m) = ob.as_object_mut() {
-                m.insert("status".into(), Value::String(status.into()));
-                if let Some(out) = outcome_opt {
-                    m.insert("outcome".into(), Value::String(out.into()));
-                } else {
-                    m.remove("outcome");
-                }
+                m.remove("outcome");
             }
         }
     }
+    Ok(())
 }
 
 fn compute_root_support_with_policy(
@@ -17794,7 +18359,7 @@ fn invalidate_acceptances_and_closure(
     seed_acceptance_ids: Vec<String>,
     invalidated_status: &str,
     policy_version: u64,
-) -> Vec<String> {
+) -> CoreResult<Vec<String>> {
     let mut to_invalidate = BTreeSet::new();
     let mut queue: VecDeque<String> = seed_acceptance_ids.into_iter().collect();
     while let Some(cur) = queue.pop_front() {
@@ -17845,7 +18410,7 @@ fn invalidate_acceptances_and_closure(
             }
         }
     }
-    refresh_obligation_statuses_with_policy(state, policy_version);
+    refresh_obligation_statuses_with_policy(state, policy_version)?;
     if matches!(state.proof_status.as_str(), "proved" | "disproved")
         && let Some(ref cls) = state.closure
     {
@@ -17881,7 +18446,7 @@ fn invalidate_acceptances_and_closure(
             }
         }
     }
-    to_invalidate.into_iter().collect()
+    Ok(to_invalidate.into_iter().collect())
 }
 
 fn check_route_dag_acyclic(
@@ -18010,7 +18575,7 @@ fn apply_operation(
                     }));
                 }
             }
-            let next = compute_next_action(state);
+            let next = compute_next_action_with_policy(state, policy_version)?;
             let next_action = next
                 .get("action")
                 .and_then(Value::as_str)
@@ -18309,7 +18874,12 @@ fn apply_operation(
             let obj = require_obj(spec, "review spec")?;
             let target_id = require_str(obj, "target_id")?;
             let kind = require_enum(obj, "kind", REVIEW_KINDS)?;
-            let decision = require_enum(obj, "decision", &["approve", "revise", "reject"])?;
+            let decision_str = require_enum(obj, "decision", REVIEW_DECISIONS)?;
+            let decision_enum = MathReviewDecision::parse_strict(decision_str).ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "invalid review decision '{decision_str}' (expected one of {REVIEW_DECISIONS:?})"
+                ))
+            })?;
             let reviewer = require_obj(
                 obj.get("reviewer")
                     .ok_or_else(|| CoreError::Validation("review missing 'reviewer'".into()))?,
@@ -18342,7 +18912,10 @@ fn apply_operation(
             rec.insert("id".into(), Value::String(rev_id.clone()));
             rec.insert("target_id".into(), Value::String(target_id.into()));
             rec.insert("kind".into(), Value::String(kind.into()));
-            rec.insert("decision".into(), Value::String(decision.into()));
+            rec.insert(
+                "decision".into(),
+                Value::String(decision_enum.as_str().into()),
+            );
             copy_admission_fields(&mut rec, admission, REVIEW_ADMISSION_FIELD_KEYS);
             let mut resp = json!({"review_id": rev_id});
             if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2
@@ -18359,11 +18932,11 @@ fn apply_operation(
                     }
                 }
             }
-            let is_approving_unblocked = decision == "approve"
-                && obj
-                    .get("blocking_objections")
-                    .and_then(Value::as_array)
-                    .is_none_or(Vec::is_empty);
+            let has_blocking = obj
+                .get("blocking_objections")
+                .and_then(Value::as_array)
+                .is_some_and(|v| !v.is_empty());
+            let is_approving_unblocked = !decision_enum.is_adverse(has_blocking);
             state.reviews.insert(rev_id.clone(), Value::Object(rec));
             state
                 .review_policy_versions
@@ -18419,10 +18992,10 @@ fn apply_operation(
                             route_obj.remove("establishment");
                         }
                     }
-                    refresh_obligation_statuses_with_policy(state, policy_version);
+                    refresh_obligation_statuses_with_policy(state, policy_version)?;
                     // Any route establishment change (including an approving route_review replacing a
                     // reduction_acceptance) must invalidate an active closure whose authorization changed (P1-2).
-                    invalidate_active_closure_if_authorization_changed(state, policy_version);
+                    invalidate_active_closure_if_authorization_changed(state, policy_version)?;
                 } else if state.checkpoints.contains_key(target_id) {
                     if !is_approving_unblocked {
                         // Adverse result review supersedes any active acceptances of this checkpoint (P1-7).
@@ -18442,7 +19015,7 @@ fn apply_operation(
                                 affected,
                                 "superseded",
                                 policy_version,
-                            );
+                            )?;
                             for aid in &superseded {
                                 if let Some(am) = state
                                     .acceptances
@@ -18465,7 +19038,7 @@ fn apply_operation(
                         }
                     }
                     // Recheck closure authorization after any checkpoint result review (P1-F).
-                    invalidate_active_closure_if_authorization_changed(state, policy_version);
+                    invalidate_active_closure_if_authorization_changed(state, policy_version)?;
                 } else if !is_approving_unblocked
                     && target_id == state.objective_id
                     && matches!(state.proof_status.as_str(), "proved" | "disproved")
@@ -19556,10 +20129,10 @@ fn apply_operation(
                     }),
                 );
             }
-            refresh_obligation_statuses_with_policy(state, policy_version);
+            refresh_obligation_statuses_with_policy(state, policy_version)?;
             // Recompute active closure validity when new evidence introduces a contradiction or alters
             // the contributing route/acceptance authorization (P0-C, P1-2).
-            invalidate_active_closure_if_authorization_changed(state, policy_version);
+            invalidate_active_closure_if_authorization_changed(state, policy_version)?;
             Ok(json!({"acceptance_id": acc_id, "claims_openness": claims_openness}))
         }
         "invalidate" | "refresh" => {
@@ -19577,7 +20150,7 @@ fn apply_operation(
                 vec![root_acc_id.to_string()],
                 "invalidated",
                 policy_version,
-            );
+            )?;
             Ok(json!({
                 "invalidated": invalidated,
                 "proof_status": state.proof_status,
@@ -20887,7 +21460,14 @@ fn build_attempt_summary_with_root_str(
     Ok(summary)
 }
 
-fn compute_next_action(state: &ControllerState) -> Value {
+fn compute_next_action(state: &ControllerState) -> CoreResult<Value> {
+    compute_next_action_with_policy(state, SEARCH_EVENT_POLICY_VERSION_V2)
+}
+
+fn compute_next_action_with_policy(
+    state: &ControllerState,
+    policy_version: u64,
+) -> CoreResult<Value> {
     let action = if state.execution_status == "ended" {
         "ended"
     } else if state.execution_status == "paused" || state.stop_count >= MAX_STOP_COUNT {
@@ -20899,39 +21479,43 @@ fn compute_next_action(state: &ControllerState) -> Value {
             && c.get("verification_status").and_then(Value::as_str) == Some("pending")
     }) {
         "prepare_result"
-    } else if compute_root_support_with_policy(state, SEARCH_EVENT_POLICY_VERSION_V2)
-        .ok()
-        .flatten()
-        .is_some()
-    {
-        let standalone_open = state.nodes.values().any(|n| {
-            n.get("category").and_then(Value::as_str) == Some("standalone")
-                && !matches!(
-                    n.get("status").and_then(Value::as_str),
-                    Some("finished" | "retreated")
-                )
-        });
-        if standalone_open {
+    } else {
+        let has_root_support = match compute_root_support_with_policy(state, policy_version) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(err) if is_evidence_conflict_error(&err) => false,
+            Err(err) => return Err(err),
+        };
+        if has_root_support {
+            let standalone_open = state.nodes.values().any(|n| {
+                n.get("category").and_then(Value::as_str) == Some("standalone")
+                    && !matches!(
+                        n.get("status").and_then(Value::as_str),
+                        Some("finished" | "retreated")
+                    )
+            });
+            if standalone_open {
+                "execute_node"
+            } else {
+                "finalize_root"
+            }
+        } else if state
+            .nodes
+            .values()
+            .any(|n| n.get("status").and_then(Value::as_str) == Some("active"))
+        {
             "execute_node"
         } else {
-            "finalize_root"
+            "replan"
         }
-    } else if state
-        .nodes
-        .values()
-        .any(|n| n.get("status").and_then(Value::as_str) == Some("active"))
-    {
-        "execute_node"
-    } else {
-        "replan"
     };
-    json!({
+    Ok(json!({
         "objective_id": state.objective_id,
         "revision": state.revision,
         "action": action,
         "proof_status": state.proof_status,
         "execution_status": state.execution_status,
-    })
+    }))
 }
 
 fn update_discovery_registry(
@@ -22245,13 +22829,18 @@ fn verify_accepted_attestations(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
+            let Some(decision_enum) = MathReviewDecision::parse_strict(decision) else {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: adverse review '{sup_rev_id}' superseding acceptance '{acc_id}' carries unsupported decision '{decision}'"
+                )));
+            };
             let blocking_objections = adverse_rv
                 .get("blocking_objections")
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
             let has_blocking = !blocking_objections.is_empty();
-            if decision == "approve" && !has_blocking {
+            if !decision_enum.is_adverse(has_blocking) {
                 return Err(CoreError::Validation(format!(
                     "native_attempt_acceptance_status_unauthenticated: review '{sup_rev_id}' superseding acceptance '{acc_id}' is an unblocked approval"
                 )));
@@ -22392,6 +22981,165 @@ fn deliver_attempt_records(
             &state.objective_id,
             &verified_step_records,
         )?;
+        let mut proposed_acc_links: Vec<(String, Value)> = Vec::new();
+        for (acc_id, acc) in &state.acceptances {
+            let Some(verified) = verified_assignments.get(acc_id) else {
+                continue;
+            };
+            let acc_dig = compute_canonical_digest(acc)?;
+            let link_key = compute_canonical_digest(&json!({
+                "attack_root": canon_root,
+                "objective_id": state.objective_id,
+                "acceptance_digest": acc_dig,
+            }))?;
+            let checkpoint_sha256 = resolve_acceptance_checkpoint_digest(state, acc_id, acc)?;
+            let acc_policy_ver = state
+                .acceptance_policy_versions
+                .get(acc_id)
+                .copied()
+                .unwrap_or(1);
+            let is_v2_acc = acc_policy_ver >= SEARCH_EVENT_POLICY_VERSION_V2;
+            let review_obj = acc.get("review").unwrap_or(&Value::Null);
+            let (reviewer_id, _) =
+                extract_reviewer_credentials(review_obj, &format!("acceptance '{acc_id}'"))?;
+            let mut review_meta = Map::new();
+            review_meta.insert(
+                "assignment_id".into(),
+                Value::String(verified.assignment_id.clone()),
+            );
+            review_meta.insert(
+                "invocation_id".into(),
+                Value::String(verified.invocation_id.clone()),
+            );
+            if let Some(ref out_dig) = verified.output_digest {
+                review_meta.insert("output_digest".into(), Value::String(out_dig.clone()));
+            }
+            review_meta.insert("reviewer_id".into(), Value::String(reviewer_id.to_string()));
+            review_meta.insert("checkpoint_sha256".into(), Value::String(checkpoint_sha256));
+            review_meta.insert(
+                "contract_digest".into(),
+                Value::String(state.contract_digest.clone()),
+            );
+            review_meta.insert("strict_envelope".into(), Value::Bool(is_v2_acc));
+            review_meta.insert("acceptance_policy_version".into(), json!(acc_policy_ver));
+            review_meta.insert(
+                "summary_policy_version".into(),
+                json!(SUMMARY_POLICY_VERSION_V2),
+            );
+            let mut acc_link_obj = Map::new();
+            acc_link_obj.insert("attack_root".into(), Value::String(canon_root.clone()));
+            acc_link_obj.insert(
+                "objective_id".into(),
+                Value::String(state.objective_id.clone()),
+            );
+            acc_link_obj.insert("acceptance_digest".into(), Value::String(acc_dig));
+            if let Some(deliv_dig) = delivered_acc_digests.get(acc_id) {
+                acc_link_obj.insert(
+                    "delivered_acceptance_digest".into(),
+                    Value::String(deliv_dig.clone()),
+                );
+            }
+            acc_link_obj.insert("acceptance_id".into(), acc["id"].clone());
+            acc_link_obj.insert("checkpoint_id".into(), acc["checkpoint_id"].clone());
+            acc_link_obj.insert("evidence_digests".into(), acc["evidence_digests"].clone());
+            acc_link_obj.insert("review".into(), Value::Object(review_meta));
+            acc_link_obj.insert("provenance".into(), provenance.clone());
+            proposed_acc_links.push((link_key, Value::Object(acc_link_obj)));
+        }
+        let mut proposed_lifecycles: Vec<(String, Value)> = Vec::new();
+        for (acc_id, acc) in &state.acceptances {
+            let status = acc.get("status").and_then(Value::as_str).unwrap_or("");
+            if !matches!(status, "superseded" | "invalidated") {
+                continue;
+            }
+            let Some(deliv_dig) = delivered_acc_digests.get(acc_id) else {
+                continue;
+            };
+            let lc_key = compute_canonical_digest(&json!({
+                "attack_root": canon_root,
+                "objective_id": state.objective_id,
+                "acceptance_id": acc_id,
+                "delivered_acceptance_digest": deliv_dig,
+            }))?;
+            let mut lc_obj = Map::new();
+            lc_obj.insert("attack_root".into(), Value::String(canon_root.clone()));
+            lc_obj.insert(
+                "objective_id".into(),
+                Value::String(state.objective_id.clone()),
+            );
+            lc_obj.insert("acceptance_id".into(), Value::String(acc_id.clone()));
+            lc_obj.insert("status".into(), Value::String(status.to_string()));
+            lc_obj.insert(
+                "delivered_acceptance_digest".into(),
+                Value::String(deliv_dig.clone()),
+            );
+            lc_obj.insert(
+                "native_attempt_digest".into(),
+                Value::String(summary_digest.clone()),
+            );
+            if let Some(tr) = verified_lifecycle_transitions.get(acc_id) {
+                let mut adv_meta = Map::new();
+                adv_meta.insert(
+                    "assignment_id".into(),
+                    Value::String(tr.attestation.assignment_id.clone()),
+                );
+                adv_meta.insert(
+                    "invocation_id".into(),
+                    Value::String(tr.attestation.invocation_id.clone()),
+                );
+                if let Some(ref out_dig) = tr.attestation.output_digest {
+                    adv_meta.insert("output_digest".into(), Value::String(out_dig.clone()));
+                }
+                adv_meta.insert("reviewer_id".into(), Value::String(tr.reviewer_id.clone()));
+                adv_meta.insert("decision".into(), Value::String(tr.decision.clone()));
+                adv_meta.insert(
+                    "blocking_objections".into(),
+                    Value::Array(tr.blocking_objections.clone()),
+                );
+                adv_meta.insert(
+                    "checkpoint_id".into(),
+                    Value::String(tr.superseded_checkpoint_id.clone()),
+                );
+                adv_meta.insert(
+                    "checkpoint_sha256".into(),
+                    Value::String(tr.checkpoint_sha256.clone()),
+                );
+                adv_meta.insert(
+                    "contract_digest".into(),
+                    Value::String(state.contract_digest.clone()),
+                );
+                adv_meta.insert("strict_envelope".into(), Value::Bool(tr.strict_envelope));
+                lc_obj.insert(
+                    "checkpoint_id".into(),
+                    Value::String(tr.checkpoint_id.clone()),
+                );
+                lc_obj.insert(
+                    "reason".into(),
+                    Value::String("adverse_review_supersession".into()),
+                );
+                lc_obj.insert("adverse_review".into(), Value::Object(adv_meta));
+            } else {
+                if let Some(cid) = acc.get("checkpoint_id") {
+                    lc_obj.insert("checkpoint_id".into(), cid.clone());
+                }
+                lc_obj.insert(
+                    "reason".into(),
+                    Value::String("controller_invalidated".into()),
+                );
+            }
+            lc_obj.insert("provenance".into(), provenance.clone());
+            proposed_lifecycles.push((lc_key, Value::Object(lc_obj)));
+        }
+        // Round 24 P1-1: Run the EXACT SAME causal original-subject, original-approval, decision,
+        // and temporal-ordering lifecycle validator against the pinned destination snapshot BEFORE
+        // publishing `native_attempt` or advancing `native_attempt_current`.
+        crate::problem_v7::validate_proposed_native_attempt_lifecycle_before_publish(
+            &snap,
+            &store.build_artifact_store(),
+            &summary,
+            &proposed_acc_links,
+            &proposed_lifecycles,
+        )?;
         if let Some(hook) = on_delivery_verified {
             hook(snap.revision, attempt_idx)?;
         }
@@ -22438,185 +23186,29 @@ fn deliver_attempt_records(
                         "recorded_revision": rev,
                     }),
                 )?;
-                for (acc_id, acc) in &state.acceptances {
-                    let Some(verified) = verified_assignments.get(acc_id) else {
-                        continue;
-                    };
-                    let acc_dig = compute_canonical_digest(acc)?;
-                    let link_key = compute_canonical_digest(&json!({
-                        "attack_root": canon_root,
-                        "objective_id": state.objective_id,
-                        "acceptance_digest": acc_dig,
-                    }))?;
+                for (link_key, acc_link_val) in &proposed_acc_links {
                     if tx
-                        .get_record("native_acceptance_review", &link_key)
+                        .get_record("native_acceptance_review", link_key)
                         .is_none()
                     {
-                        let checkpoint_sha256 =
-                            resolve_acceptance_checkpoint_digest(state, acc_id, acc)?;
-                        let acc_policy_ver = state
-                            .acceptance_policy_versions
-                            .get(acc_id)
-                            .copied()
-                            .unwrap_or(1);
-                        let is_v2_acc = acc_policy_ver >= SEARCH_EVENT_POLICY_VERSION_V2;
-                        let review_obj = acc.get("review").unwrap_or(&Value::Null);
-                        let (reviewer_id, _) = extract_reviewer_credentials(
-                            review_obj,
-                            &format!("acceptance '{acc_id}'"),
-                        )?;
-                        let mut review_meta = Map::new();
-                        review_meta.insert(
-                            "assignment_id".into(),
-                            Value::String(verified.assignment_id.clone()),
-                        );
-                        review_meta.insert(
-                            "invocation_id".into(),
-                            Value::String(verified.invocation_id.clone()),
-                        );
-                        if let Some(ref out_dig) = verified.output_digest {
-                            review_meta
-                                .insert("output_digest".into(), Value::String(out_dig.clone()));
-                        }
-                        review_meta
-                            .insert("reviewer_id".into(), Value::String(reviewer_id.to_string()));
-                        review_meta
-                            .insert("checkpoint_sha256".into(), Value::String(checkpoint_sha256));
-                        review_meta.insert(
-                            "contract_digest".into(),
-                            Value::String(state.contract_digest.clone()),
-                        );
-                        review_meta.insert("strict_envelope".into(), Value::Bool(is_v2_acc));
-                        review_meta
-                            .insert("acceptance_policy_version".into(), json!(acc_policy_ver));
-                        review_meta.insert(
-                            "summary_policy_version".into(),
-                            json!(SUMMARY_POLICY_VERSION_V2),
-                        );
-                        let mut acc_link_obj = Map::new();
-                        acc_link_obj
-                            .insert("attack_root".into(), Value::String(canon_root.clone()));
-                        acc_link_obj.insert(
-                            "objective_id".into(),
-                            Value::String(state.objective_id.clone()),
-                        );
-                        acc_link_obj.insert("acceptance_digest".into(), Value::String(acc_dig));
-                        if let Some(deliv_dig) = delivered_acc_digests.get(acc_id) {
-                            acc_link_obj.insert(
-                                "delivered_acceptance_digest".into(),
-                                Value::String(deliv_dig.clone()),
-                            );
-                        }
-                        acc_link_obj.insert("acceptance_id".into(), acc["id"].clone());
-                        acc_link_obj.insert("checkpoint_id".into(), acc["checkpoint_id"].clone());
-                        acc_link_obj
-                            .insert("evidence_digests".into(), acc["evidence_digests"].clone());
-                        acc_link_obj.insert("review".into(), Value::Object(review_meta));
-                        acc_link_obj.insert("provenance".into(), provenance.clone());
                         put_immutable_record(
                             tx,
                             "native_acceptance_review",
-                            &link_key,
-                            Value::Object(acc_link_obj),
+                            link_key,
+                            acc_link_val.clone(),
                         )?;
                     }
                 }
-                for (acc_id, acc) in &state.acceptances {
-                    let status = acc.get("status").and_then(Value::as_str).unwrap_or("");
-                    if !matches!(status, "superseded" | "invalidated") {
-                        continue;
-                    }
-                    let Some(deliv_dig) = delivered_acc_digests.get(acc_id) else {
-                        continue;
-                    };
-                    let lc_key = compute_canonical_digest(&json!({
-                        "attack_root": canon_root,
-                        "objective_id": state.objective_id,
-                        "acceptance_id": acc_id,
-                        "delivered_acceptance_digest": deliv_dig,
-                    }))?;
-                    if tx.get_record("native_acceptance_lifecycle", &lc_key).is_none() {
-                        let mut lc_obj = Map::new();
-                        lc_obj.insert("attack_root".into(), Value::String(canon_root.clone()));
-                        lc_obj.insert(
-                            "objective_id".into(),
-                            Value::String(state.objective_id.clone()),
-                        );
-                        lc_obj.insert("acceptance_id".into(), Value::String(acc_id.clone()));
-                        lc_obj.insert("status".into(), Value::String(status.to_string()));
-                        lc_obj.insert(
-                            "delivered_acceptance_digest".into(),
-                            Value::String(deliv_dig.clone()),
-                        );
-                        lc_obj.insert(
-                            "native_attempt_digest".into(),
-                            Value::String(summary_digest.clone()),
-                        );
-                        if let Some(tr) = verified_lifecycle_transitions.get(acc_id) {
-                            let mut adv_meta = Map::new();
-                            adv_meta.insert(
-                                "assignment_id".into(),
-                                Value::String(tr.attestation.assignment_id.clone()),
-                            );
-                            adv_meta.insert(
-                                "invocation_id".into(),
-                                Value::String(tr.attestation.invocation_id.clone()),
-                            );
-                            if let Some(ref out_dig) = tr.attestation.output_digest {
-                                adv_meta.insert(
-                                    "output_digest".into(),
-                                    Value::String(out_dig.clone()),
-                                );
-                            }
-                            adv_meta.insert(
-                                "reviewer_id".into(),
-                                Value::String(tr.reviewer_id.clone()),
-                            );
-                            adv_meta.insert(
-                                "decision".into(),
-                                Value::String(tr.decision.clone()),
-                            );
-                            adv_meta.insert(
-                                "blocking_objections".into(),
-                                Value::Array(tr.blocking_objections.clone()),
-                            );
-                            adv_meta.insert(
-                                "checkpoint_id".into(),
-                                Value::String(tr.superseded_checkpoint_id.clone()),
-                            );
-                            adv_meta.insert(
-                                "checkpoint_sha256".into(),
-                                Value::String(tr.checkpoint_sha256.clone()),
-                            );
-                            adv_meta.insert(
-                                "contract_digest".into(),
-                                Value::String(state.contract_digest.clone()),
-                            );
-                            adv_meta.insert(
-                                "strict_envelope".into(),
-                                Value::Bool(tr.strict_envelope),
-                            );
-                            lc_obj.insert("checkpoint_id".into(), Value::String(tr.checkpoint_id.clone()));
-                            lc_obj.insert(
-                                "reason".into(),
-                                Value::String("adverse_review_supersession".into()),
-                            );
-                            lc_obj.insert("adverse_review".into(), Value::Object(adv_meta));
-                        } else {
-                            if let Some(cid) = acc.get("checkpoint_id") {
-                                lc_obj.insert("checkpoint_id".into(), cid.clone());
-                            }
-                            lc_obj.insert(
-                                "reason".into(),
-                                Value::String("controller_invalidated".into()),
-                            );
-                        }
-                        lc_obj.insert("provenance".into(), provenance.clone());
+                for (lc_key, lc_val) in &proposed_lifecycles {
+                    if tx
+                        .get_record("native_acceptance_lifecycle", lc_key)
+                        .is_none()
+                    {
                         put_immutable_record(
                             tx,
                             "native_acceptance_lifecycle",
-                            &lc_key,
-                            Value::Object(lc_obj),
+                            lc_key,
+                            lc_val.clone(),
                         )?;
                     }
                 }
@@ -25126,7 +25718,7 @@ pub fn execute_search_command_with_delivery_hook_in_verifier_dir(
                 "acceptances": state.acceptances.len(),
                 "handoffs": state.handoffs.len(),
             })),
-            "next" => Ok(compute_next_action(&state)),
+            "next" => compute_next_action(&state),
             "review-packet" => {
                 let (packet_sha256, immutable_packet) =
                     compute_target_review_packet_and_digest(&state, request.target)?;
@@ -27118,11 +27710,11 @@ mod tests {
         fs::create_dir_all(&verifier_dir)?;
         #[cfg(unix)]
         fs::set_permissions(&verifier_dir, fs::Permissions::from_mode(0o700))?;
-        for (step_name, exit_code) in [("step-ok", 0), ("step-fail", 1)] {
+        for (step_name, exit_code) in [("step-ok", 0), ("step-fail", 7)] {
             let step_dir = attack_root.join(format!("main/deterministic/{step_name}"));
             fs::create_dir_all(&step_dir)?;
             let script = format!(
-                "#!/bin/sh\nln -s '{}' \"$TMPDIR/evil-link-{step_name}\"\nexit {exit_code}\n",
+                "#!/bin/sh\nln -s '{}' \"$TMPDIR/evil-link-{step_name}\" || exit 42\ntest -L \"$TMPDIR/evil-link-{step_name}\" || exit 43\nexit {exit_code}\n",
                 canon_sentinel.display()
             );
             fs::write(step_dir.join("check.sh"), script)?;
@@ -27134,6 +27726,11 @@ mod tests {
                 Some(&verifier_dir),
             )
             .await?;
+            assert_eq!(
+                res["exit_code"],
+                json!(exit_code),
+                "{step_name}: sandboxed symlink creation must succeed (not exit 42/43), got {res}"
+            );
             if exit_code == 0 {
                 assert_eq!(res["status"], json!("pass"));
             } else {
@@ -27191,6 +27788,77 @@ mod tests {
             "OwnedImmutableTempDirGuard must cleanly remove its own frozen tree on drop"
         );
         assert_sentinel_intact("after-guard-drops")?;
+
+        // 3. Round 24 P1-2: Retained original root + replacement real directory regression for
+        //    BOTH `OwnedTempDirGuard` (including empty `frozen_dirs`) and
+        //    `OwnedImmutableTempDirGuard`. Renaming our temp root away and placing an unrelated
+        //    real directory at the same pathname MUST NOT delete or mutate the replacement!
+        #[cfg(unix)]
+        {
+            for is_immutable in [false, true] {
+                let mut imm_guard_opt = None;
+                let mut tmp_guard_opt = None;
+                let replaced_path = if is_immutable {
+                    let mut guard =
+                        create_exclusive_immutable_temp_dir("exactory-p12-replace-imm")?;
+                    let p = guard.path().to_path_buf();
+                    fs::write(p.join("orig.lean"), b"def x := 1\n")?;
+                    guard.freeze_tree_readonly()?;
+                    imm_guard_opt = Some(guard);
+                    p
+                } else {
+                    let guard = create_exclusive_private_temp_dir("exactory-p12-replace-tmp")?;
+                    let p = guard.path().to_path_buf();
+                    fs::write(p.join("orig.txt"), b"orig-tmp\n")?;
+                    tmp_guard_opt = Some(guard);
+                    p
+                };
+                let parent_dir = replaced_path
+                    .parent()
+                    .ok_or("temp guard parent")?
+                    .to_path_buf();
+                let orig_fname = replaced_path
+                    .file_name()
+                    .ok_or("temp guard name")?
+                    .to_string_lossy()
+                    .to_string();
+                let moved_orig = parent_dir.join(format!("{orig_fname}-moved"));
+                fs::rename(&replaced_path, &moved_orig)?;
+                fs::create_dir_all(&replaced_path)?;
+                let replacement_sentinel = replaced_path.join("victim.txt");
+                fs::write(
+                    &replacement_sentinel,
+                    if is_immutable {
+                        b"DO-NOT-DELETE-IMM".as_slice()
+                    } else {
+                        b"DO-NOT-DELETE-TMP".as_slice()
+                    },
+                )?;
+                fs::set_permissions(&replacement_sentinel, fs::Permissions::from_mode(0o444))?;
+                drop(imm_guard_opt);
+                drop(tmp_guard_opt);
+                assert!(
+                    replacement_sentinel.is_file(),
+                    "is_immutable={is_immutable}: Drop must refuse to delete a replacement directory at the same pathname"
+                );
+                assert_eq!(
+                    fs::metadata(&replacement_sentinel)?.permissions().mode() & 0o777,
+                    0o444,
+                    "is_immutable={is_immutable}: replacement directory sentinel permissions must remain 0o444"
+                );
+                assert_eq!(
+                    fs::read(&replacement_sentinel)?,
+                    if is_immutable {
+                        b"DO-NOT-DELETE-IMM".as_slice()
+                    } else {
+                        b"DO-NOT-DELETE-TMP".as_slice()
+                    }
+                );
+                let _ = fs::set_permissions(&moved_orig, fs::Permissions::from_mode(0o700));
+                let _ = fs::remove_dir_all(&moved_orig);
+                let _ = fs::remove_dir_all(&replaced_path);
+            }
+        }
         Ok(())
     }
 
@@ -27244,19 +27912,8 @@ mod tests {
         let canon_imm = fs::canonicalize(&imm_dir)?;
         let canon_mask = fs::canonicalize(&empty_mask)?;
 
-        let Some(sb) = probe_and_build_verifier_sandbox(
-            &canon_ver,
-            &verifier_dir,
-            &canon_attack,
-            &canon_step,
-            &canon_priv,
-            &canon_imm,
-            &canon_mask,
-        )
-        .await?
-        else {
-            return Ok(());
-        };
+        // Stage 600+ files and assert bounded sandbox configuration size unconditionally (even if
+        // an OS sandbox runtime is unavailable on non-CI targets).
         let clean_dir = canon_priv.join("lean-build-large");
         let mut frozen_dirs = Vec::new();
         let staged = stage_clean_lean_build_dir(
@@ -27272,24 +27929,61 @@ mod tests {
             staged.staged_digests.len()
         );
         let canon_clean = fs::canonicalize(&clean_dir)?;
-        let build_sb =
-            configure_lean_build_sandbox(&sb, &canon_clean, &staged.build_output_writable_dirs);
+        let sb_opt = probe_and_build_verifier_sandbox(
+            &canon_ver,
+            &verifier_dir,
+            &canon_attack,
+            &canon_step,
+            &canon_priv,
+            &canon_imm,
+            &canon_mask,
+        )
+        .await?;
+        let base_sb_for_cfg = sb_opt.clone().unwrap_or_else(|| VerifierSandbox {
+            backend: "synthetic-config-check",
+            wrapper_program: PathBuf::from("/bin/sh"),
+            writable_paths: vec![canon_priv.clone()],
+            readonly_subpaths: Vec::new(),
+            writable_override_subpaths: Vec::new(),
+            private_tmp_dir: canon_priv.clone(),
+            deny_paths: Vec::new(),
+            empty_mask_dir: canon_mask.clone(),
+        });
+        let cfg_sb = configure_lean_build_sandbox(
+            &base_sb_for_cfg,
+            &canon_clean,
+            &staged.build_output_writable_dirs,
+        );
         // Sandbox rules stay O(1 + #packages), independent of the 600+ staged files.
-        assert_eq!(build_sb.readonly_subpaths.len(), 1);
+        assert_eq!(cfg_sb.readonly_subpaths.len(), 1);
         assert_eq!(
-            build_sb.writable_override_subpaths.len(),
+            cfg_sb.writable_override_subpaths.len(),
             6,
             "root + 2 nested packages should have exactly 6 writable output overrides (.lake/{{build,config}})"
         );
         #[cfg(target_os = "macos")]
         {
-            let profile = build_macos_sandbox_profile(&build_sb)?;
+            let profile = build_macos_sandbox_profile(&cfg_sb)?;
             assert!(
                 profile.len() < 4096,
                 "macOS sandbox profile must stay O(1 + #packages) bounded, got {} bytes",
                 profile.len()
             );
         }
+
+        // On supported release CI platforms (macOS and Linux), require live OS sandbox availability
+        // so this test cannot pass vacuously if sandbox probing regresses.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let sb = sb_opt.ok_or(
+            "expected live OS verifier sandbox (sandbox-exec on macOS or bwrap on Linux) to be available",
+        )?;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let Some(sb) = sb_opt else {
+            restore_frozen_verifier_dirs_writable(&canon_priv, None, &frozen_dirs);
+            return Ok(());
+        };
+        let build_sb =
+            configure_lean_build_sandbox(&sb, &canon_clean, &staged.build_output_writable_dirs);
 
         // Functional live check under the bounded sandbox: read staged file succeeds, write to
         // staged file fails, and write to `.lake/build` succeeds.

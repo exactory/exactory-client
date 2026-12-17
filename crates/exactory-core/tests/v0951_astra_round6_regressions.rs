@@ -33,7 +33,7 @@ use exactory_core::review::{
     EXCLUDED_SOURCES, create_review_assignment, record_review_run, record_route_probe,
     register_review_route, set_review_budget,
 };
-use exactory_core::store::{ResearchStore, compute_canonical_digest};
+use exactory_core::store::{ArtifactRef, ResearchStore, compute_canonical_digest};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -5345,17 +5345,86 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
     )?;
     rev = seq_acc;
 
-    // Under Round 21/22 unified StrictV2 delivery, an open unmigrated v1 journal partitions its
-    // historical v1 acceptances into `historical_acceptances[]` with `witness_eligible: false` and
-    // `root_resolution_eligible: false` (granting zero credit and emitting zero orphaned review
-    // links), while closed historical v1 journals (part c below) enforce inherited lean-kernel
-    // policy strictly via `evidence_policy_mismatch`.
-    let del_att_open_ok = run(
+    // Round 24 P1-1: Delivering the in-place v2->v1 downgraded journal back into the SAME
+    // destination workspace `ws` (which already holds a committed v2 `native_acceptance_review`
+    // link for `acceptance-000001` from `del-att-ctrl`) MUST fail closed pre-publish with
+    // `native_attempt_acceptance_omitted` without mutating `ws`!
+    let ws_rev_before_downgrade = store.load_snapshot()?.revision;
+    let downgrade_err = run(
         "deliver-attempt",
         None,
         json!({"workspace": ws.path().to_string_lossy()}),
         rev,
-        "del-att-inh-open",
+        "del-att-inh-downgrade-fail",
+    )
+    .err()
+    .ok_or(
+        "deliver-attempt must refuse omitting a previously delivered v2 acceptance pre-publish",
+    )?;
+    assert!(
+        downgrade_err
+            .to_string()
+            .contains("native_attempt_acceptance_omitted"),
+        "expected native_attempt_acceptance_omitted, got: {downgrade_err}"
+    );
+    assert_eq!(
+        store.load_snapshot()?.revision,
+        ws_rev_before_downgrade,
+        "refused pre-publish delivery must not mutate destination workspace store"
+    );
+
+    // Under Round 21/22 unified StrictV2 delivery, a genuine first delivery of an open unmigrated
+    // v1 journal into a clean destination workspace (`ws_hist`, carrying the review assignments
+    // and CAS artifacts without any prior v2 link for `att`) partitions its historical v1
+    // acceptances into `historical_acceptances[]` with `witness_eligible: false` and
+    // `root_resolution_eligible: false` (granting zero credit and emitting zero orphaned review
+    // links), while closed historical v1 journals (part c below) enforce inherited lean-kernel
+    // policy strictly via `evidence_policy_mismatch`.
+    let ws_hist = tempdir()?;
+    let _ = init_problem_with_openai_route(ws_hist.path())?;
+    let st_hist = ResearchStore::open(ws_hist.path(), false)?;
+    let arts_src = store.build_artifact_store();
+    let arts_hist = st_hist.build_artifact_store();
+    let snap_src = store.load_snapshot()?;
+    for recs in snap_src.records.values() {
+        for rec in recs.values() {
+            for ptr in ["/packet", "/output"] {
+                if let Some(aref) = rec.value.pointer(ptr).filter(|v| v.is_object())
+                    && let Ok(parsed) = serde_json::from_value::<ArtifactRef>(aref.clone())
+                    && let Ok(bytes) = arts_src.read_verified(&parsed)
+                {
+                    let _ = arts_hist.put_bytes(&bytes, &parsed.media_type)?;
+                }
+            }
+        }
+    }
+    let _ =
+        st_hist.mutate_serialized("test.seed_hist_ws", json!({}), "seed-hist", |tx, rev_h| {
+            for (k, v) in snap_src.list_kind("review_assignment") {
+                tx.put_record("review_assignment", &k, v)?;
+            }
+            for (k, mut v) in snap_src.list_kind("review_attempt") {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("recorded_revision".into(), json!(rev_h));
+                }
+                tx.put_record("review_attempt", &k, v)?;
+            }
+            Ok(json!({}))
+        })?;
+    let resolver_hist = WorkspaceAttestationResolver::new(&st_hist);
+    let del_att_open_ok = execute_search_command_with_resolver_in_verifier_dir(
+        &att,
+        &SearchCommandRequest {
+            command: "deliver-attempt",
+            target: None,
+            spec: json!({"workspace": ws_hist.path().to_string_lossy()}),
+            workspace_root: Some(ws_hist.path()),
+            expected_revision: Some(rev),
+            request_id: Some("del-att-inh-open"),
+            is_check: false,
+        },
+        Some(&resolver_hist),
+        Some(&verifier_dir),
     )?;
     let open_sum = &del_att_open_ok["result"]["summary"];
     assert_eq!(open_sum["state"]["witness_mode"], json!("strict_v2"));
@@ -5371,7 +5440,7 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
         "both unmigrated v1 acceptances must be partitioned into historical_acceptances: {open_sum}"
     );
     // Restore the pure v1 journal before part (c) appends historical v1 closure events, and sync
-    // `prob_rev` with the workspace store after part (b)'s open delivery commit.
+    // `prob_rev` with the workspace store.
     prob_rev = store.load_snapshot()?.revision;
     write_atomic_bytes(
         &att.join(".search/tree.json"),
