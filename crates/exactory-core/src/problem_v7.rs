@@ -1487,6 +1487,7 @@ pub struct LifecycleValidationStats {
     pub chronology_candidate_scans: usize,
     pub chronology_adv_auth_calls: usize,
     pub chronology_scope_resolutions: usize,
+    pub chronology_scope_index_membership_checks: usize,
 }
 
 type LatestAdverseByCkptMap = BTreeMap<(String, String, String, String), Option<(String, u64)>>;
@@ -1524,6 +1525,7 @@ pub(crate) struct PinnedChronologyMemo {
     pub(crate) candidate_scans: usize,
     pub(crate) adv_auth_calls: usize,
     pub(crate) scope_resolutions: usize,
+    pub(crate) scope_index_membership_checks: usize,
     pub(crate) event_index_builds: usize,
 }
 
@@ -1541,6 +1543,7 @@ impl PinnedChronologyMemo {
             candidate_scans: 0,
             adv_auth_calls: 0,
             scope_resolutions: 0,
+            scope_index_membership_checks: 0,
             event_index_builds: 0,
         }
     }
@@ -1886,83 +1889,22 @@ pub(crate) struct CheckpointChronologyCheckRequest<'a> {
 /// might target `(obj_id, contract_digest, ckpt_id)` — covering BOTH explicit/dossier-indexed
 /// assignments and packet-derived assignments whose target is stored only inside the verified
 /// CAS blind packet (Round 28 P0-1). Returns `(assignment_id, is_explicit_target)` pairs.
-fn has_modern_native_packet_provenance(cand_asg: &Value) -> bool {
-    cand_asg
-        .get("subject_kind")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        == Some("native_math")
-        || cand_asg.get("review_subject").is_some_and(Value::is_object)
-        || cand_asg
-            .get("context")
-            .and_then(Value::as_object)
-            .is_some_and(|c| {
-                c.get("native_packet").is_some_and(|v| !v.is_null())
-                    || c.get("native_packet_ref").is_some_and(|v| !v.is_null())
-            })
-}
-
-fn has_native_chronology_provenance(cand_asg: &Value) -> bool {
-    if has_modern_native_packet_provenance(cand_asg) {
-        return true;
-    }
-    if cand_asg
-        .get("subject_kind")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        == Some("ordinary")
-        && cand_asg.get("role").and_then(Value::as_str).map(str::trim) != Some("native_math")
-    {
-        return false;
-    }
-    if cand_asg.get("role").and_then(Value::as_str).map(str::trim) == Some("native_math") {
-        return true;
-    }
-    if cand_asg
-        .get("dossier_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .is_some_and(|s| s.starts_with("checkpoint-"))
-    {
-        return true;
-    }
-    if cand_asg
-        .get("checkpoint_sha256")
-        .is_some_and(|v| !v.is_null())
-        || cand_asg.get("packet_sha256").is_some_and(|v| !v.is_null())
-    {
-        return true;
-    }
-    cand_asg
-        .get("context")
-        .and_then(Value::as_object)
-        .is_some_and(|c| {
-            [
-                "objective_id",
-                "contract_digest",
-                "target_id",
-                "checkpoint_sha256",
-                "packet_sha256",
-                "blind_packet_sha256",
-                "result_candidate",
-            ]
-            .iter()
-            .any(|k| c.get(*k).is_some_and(|v| !v.is_null()))
-        })
-}
-
-/// Loads and verifies an assignment's blind-packet JSON according to provenance rules
-/// (Round 30 P1-2 & P1-3):
-/// - Assignments carrying modern native-packet provenance (`subject_kind == "native_math"`,
-///   `review_subject`, or `context.native_packet` / `native_packet_ref`) MUST carry an intact
-///   object `packet` `ArtifactRef` whose verified CAS payload parses as strict JSON; missing,
-///   `null`, or non-object `packet` values fail closed.
-/// - Native-scoped historical assignments fail closed on malformed (`null` / non-object) `packet`
-///   values and on corrupted CAS blind packets, while permitting genuinely absent (`None`)
+/// Loads and verifies an assignment's blind-packet JSON using the single shared provenance
+/// classifier `review::classify_assignment_native_math_provenance` (Round 30 P1-2 & P1-3,
+/// Round 31 P0-1, P1-2, & P1-3):
+/// - `Contradictory` (`subject_kind == "ordinary"` alongside native provenance signals) ALWAYS
+///   fails closed so tampered discriminators can never hide genuine adverse reviews.
+/// - `ModernNative` MUST carry an intact object `packet` `ArtifactRef` whose verified CAS payload
+///   is a JSON object containing a non-empty object-valued `review_subject.native_packet` or
+///   `native_packet`; missing/malformed references, non-object JSON, empty objects, raw
+///   checkpoints, or packets stripped of `native_packet` fail closed without falling back to
+///   historical mode.
+/// - `HistoricalNative` fails closed on malformed (`null`/non-object) `packet` values and
+///   corrupted or non-object CAS blind packets, while permitting genuinely absent (`None`)
 ///   historical `packet` keys.
-/// - Disjoint legacy ordinary `"result"` assignments lacking any native provenance do not block
-///   unrelated math objectives if their blind packet is missing or unreadable, while still
-///   exposing intact historical blind packets for digest discovery.
+/// - `AuthoritativeOrdinary` is disjoint and skipped without touching CAS; `LegacyOrdinary`
+///   inspects intact blind packets for historical digest discovery without letting missing or
+///   unreadable ordinary packets block unrelated math objectives.
 fn read_verified_assignment_blind_packet_for_chronology(
     cand_asg: &Value,
     cand_asg_id: &str,
@@ -1970,8 +1912,28 @@ fn read_verified_assignment_blind_packet_for_chronology(
     err_prefix: &str,
     context_label: &str,
 ) -> CoreResult<Option<Value>> {
-    let modern_native = has_modern_native_packet_provenance(cand_asg);
-    let native_scoped = has_native_chronology_provenance(cand_asg);
+    use crate::review::AssignmentNativeMathProvenance;
+
+    let prov = crate::review::classify_assignment_native_math_provenance(cand_asg);
+    match prov {
+        AssignmentNativeMathProvenance::Contradictory => {
+            return Err(CoreError::Validation(format!(
+                "{err_prefix}: completed review_assignment '{cand_asg_id}'{context_label} has contradictory subject_kind='ordinary' alongside native mathematics provenance"
+            )));
+        }
+        AssignmentNativeMathProvenance::AuthoritativeOrdinary => {
+            return Ok(None);
+        }
+        AssignmentNativeMathProvenance::ModernNative
+        | AssignmentNativeMathProvenance::HistoricalNative
+        | AssignmentNativeMathProvenance::LegacyOrdinary => {}
+    }
+    let modern_native = prov == AssignmentNativeMathProvenance::ModernNative;
+    let native_scoped = matches!(
+        prov,
+        AssignmentNativeMathProvenance::ModernNative
+            | AssignmentNativeMathProvenance::HistoricalNative
+    );
     let pkt_val = match cand_asg.get("packet") {
         None => {
             if modern_native {
@@ -2027,14 +1989,34 @@ fn read_verified_assignment_blind_packet_for_chronology(
             return Ok(None);
         }
     };
+    if !pkt_json.is_object() {
+        if native_scoped {
+            return Err(CoreError::Validation(format!(
+                "{err_prefix}: completed review_assignment '{cand_asg_id}'{context_label} blind packet must be a JSON object"
+            )));
+        }
+        return Ok(None);
+    }
+    if modern_native {
+        let has_native_pkt_obj = pkt_json
+            .pointer("/review_subject/native_packet")
+            .or_else(|| pkt_json.get("native_packet"))
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
+        if !has_native_pkt_obj {
+            return Err(CoreError::Validation(format!(
+                "{err_prefix}: completed modern native review_assignment '{cand_asg_id}'{context_label} blind packet is missing required native_packet subject"
+            )));
+        }
+    }
     Ok(Some(pkt_json))
 }
 
 /// Resolves packet-derived target and checkpoint digest bindings for a single `(scope_obj,
-/// scope_cdig)` bucket at most ONCE per pinned snapshot (Round 29 P1-3, Round 30 P1-2/P1-3/P2-1),
-/// failing closed on missing, malformed, corrupted, or non-JSON blind packet artifacts for
-/// native-scoped completed assignments while keeping disjoint ordinary `"result"` assignments
-/// isolated and deduplicating aliases per assignment in O(1) without quadratic vector scans.
+/// scope_cdig)` bucket at most ONCE per pinned snapshot (Round 29 P1-3, Round 30 P1-2/P1-3/P2-1,
+/// Round 31 P0-1/P1-2/P1-3/P2-1), failing closed on contradictory provenance, missing/malformed
+/// references, or invalid native blind-packet structure while keeping ordinary and auxiliary
+/// `"result"` assignments isolated and deduplicating aliases per assignment in O(1).
 fn ensure_packet_derived_scope_resolved(
     input: &CheckpointAdverseScanInput<'_>,
     scope_obj: &str,
@@ -2084,6 +2066,7 @@ fn ensure_packet_derived_scope_resolved(
                 .filter(|v| v.is_object());
             if let Some(np) = native_pkt_opt {
                 if let Some(tid) = extract_packet_derived_target_id(np) {
+                    *state.scope_index_membership_checks += 1;
                     resolved
                         .by_target
                         .entry(tid.to_string())
@@ -2091,6 +2074,7 @@ fn ensure_packet_derived_scope_resolved(
                         .push(aid.to_string());
                 }
                 let actual_np_sha = compute_canonical_digest(np)?;
+                *state.scope_index_membership_checks += 1;
                 resolved
                     .by_digest
                     .entry(actual_np_sha)
@@ -2100,7 +2084,7 @@ fn ensure_packet_derived_scope_resolved(
                 // Deduplicate the <= 3 aliases within THIS assignment before appending `aid`
                 // (each `aid` in `ids` is unique from the `BTreeMap`), avoiding O(K^2) scans
                 // when many historical assignments share one checkpoint target or digest
-                // (Round 30 P2-1).
+                // (Round 30 P2-1, Round 31 P2-1 deterministic work instrumentation).
                 let mut local_targets: BTreeSet<&str> = BTreeSet::new();
                 for ptr in [
                     "/review_subject/target_id",
@@ -2113,6 +2097,7 @@ fn ensure_packet_derived_scope_resolved(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
+                        *state.scope_index_membership_checks += 1;
                         local_targets.insert(tid);
                     }
                 }
@@ -2135,6 +2120,7 @@ fn ensure_packet_derived_scope_resolved(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
+                        *state.scope_index_membership_checks += 1;
                         local_digests.insert(csha);
                     }
                 }
@@ -2408,6 +2394,7 @@ struct ChronologyScanState<'a> {
     adv_auth_calls: &'a mut usize,
     review_record_scans: &'a mut usize,
     scope_resolutions: &'a mut usize,
+    scope_index_membership_checks: &'a mut usize,
 }
 
 /// Authenticates every completed matching adverse review (`"native_math"` or `"result"`, including
@@ -2688,6 +2675,21 @@ fn ensure_memo_attempt_event_rev_map<'a>(
         .ok_or_else(|| CoreError::Validation("missing event revision index".into()))
 }
 
+pub(crate) fn resolve_review_invocation_ordering_revision_cached(
+    snap: &StoreSnapshot,
+    invocation_id: &str,
+    context_label: &str,
+    memo: &mut PinnedChronologyMemo,
+) -> CoreResult<u64> {
+    let rev_map = ensure_memo_attempt_event_rev_map(snap, memo)?;
+    resolve_review_attempt_ordering_revision_from_ref(
+        snap,
+        EventRevMapRef::Owned(rev_map),
+        invocation_id,
+        context_label,
+    )
+}
+
 fn resolve_latest_checkpoint_adverse_review_cached(
     input: &CheckpointAdverseScanInput<'_>,
     memo: &mut PinnedChronologyMemo,
@@ -2711,6 +2713,7 @@ fn resolve_latest_checkpoint_adverse_review_cached(
             adv_auth_calls: &mut memo.adv_auth_calls,
             review_record_scans: &mut ignored_review_scans,
             scope_resolutions: &mut memo.scope_resolutions,
+            scope_index_membership_checks: &mut memo.scope_index_membership_checks,
         };
         collect_authenticated_checkpoint_adverse_invocations(input, &mut scan_state)?
     };
@@ -4959,6 +4962,9 @@ fn validate_v2_native_attempt_links_and_lifecycles<'a, 'b>(
                     adv_auth_calls: &mut cache.stats.chronology_adv_auth_calls,
                     review_record_scans: &mut cache.stats.review_record_scans,
                     scope_resolutions: &mut cache.stats.chronology_scope_resolutions,
+                    scope_index_membership_checks: &mut cache
+                        .stats
+                        .chronology_scope_index_membership_checks,
                 };
                 collect_authenticated_checkpoint_adverse_invocations(
                     &CheckpointAdverseScanInput {
@@ -12141,7 +12147,7 @@ mod tests {
                 .ok_or("ord_new_pkt_path")?,
         );
         ws_rev = ord_asg_res["revision"].as_u64().ok_or("rev")?;
-        let _ = crate::review::record_review_run(
+        ws_rev = crate::review::record_review_run(
             &ws,
             json!({
                 "id": "run-ord-new",
@@ -12163,7 +12169,99 @@ mod tests {
             }),
             ws_rev,
             "rr-ord-new",
-        )?;
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        // 1b (Round 31 P1-3): Real `create_review_assignment` calls with reading-bound AND
+        // claim-bound auxiliary contexts (which build non-empty `review_subject` via
+        // `AUXILIARY_REVIEW_SUBJECT_KEYS`) MUST ALSO persist `subject_kind: "ordinary"` and stay
+        // isolated from native checkpoint chronology even if their blind packets are deleted!
+        let mut aux_pkt_paths = Vec::new();
+        for (aux_id, aux_run_id, aux_ctx) in [
+            (
+                "asg-aux-reading",
+                "run-aux-reading",
+                json!({
+                    "reading_id": "reading-0001",
+                    "version_id": "v1",
+                    "locator": "Theorem 2.1"
+                }),
+            ),
+            (
+                "asg-aux-claim",
+                "run-aux-claim",
+                json!({
+                    "claim_id": "aux-claim-0001",
+                    "claim_digest": crate::fs_atomic::compute_sha256_hex(b"aux-claim-0001"),
+                    "claim_statement": "External reading establishes bounded variance.",
+                    "support_ref": {
+                        "kind": "reading",
+                        "reading_id": "reading-0001",
+                        "version_id": "v1",
+                        "locator": "Theorem 2.1"
+                    }
+                }),
+            ),
+        ] {
+            let aux_res = crate::review::create_review_assignment(
+                &ws,
+                json!({
+                    "id": aux_id,
+                    "dossier_id": "stmt-1",
+                    "role": "result",
+                    "route_id": "route-openai",
+                    "reviewer_id": format!("rev-{aux_id}"),
+                    "author_id": "author-1",
+                    "context": aux_ctx
+                }),
+                ws_rev,
+                &format!("ca-{aux_id}"),
+            )?;
+            assert_eq!(
+                aux_res["result"]["subject_kind"],
+                json!("ordinary"),
+                "auxiliary reading/claim assignment '{aux_id}' must persist subject_kind='ordinary'"
+            );
+            let pkt_p = ws.join(
+                aux_res["result"]["packet"]["path"]
+                    .as_str()
+                    .ok_or("aux pkt path")?,
+            );
+            // Confirm `build_verified_review_subject` really wrote a non-empty `review_subject`!
+            let pkt_val: Value = serde_json::from_slice(&std::fs::read(&pkt_p)?)?;
+            assert!(
+                pkt_val.get("review_subject").is_some_and(Value::is_object),
+                "auxiliary assignment '{aux_id}' blind packet must actually carry review_subject"
+            );
+            aux_pkt_paths.push(pkt_p);
+            ws_rev = aux_res["revision"].as_u64().ok_or("rev")?;
+            ws_rev = crate::review::record_review_run(
+                &ws,
+                json!({
+                    "id": aux_run_id,
+                    "assignment_id": aux_id,
+                    "route_id": "route-openai",
+                    "status": "completed",
+                    "output": ord_out,
+                    "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                    "context_evidence": {
+                        "input_verified": true,
+                        "context_provenance": "harness_constructed_http_wire",
+                        "excluded_sources": crate::review::EXCLUDED_SOURCES,
+                        "tool_calls_count": 0,
+                        "compaction_detected": false,
+                        "canary_clean": true,
+                        "email_leak_clean": true,
+                        "isolation_assurance_tier": "harness_constructed_http_wire"
+                    }
+                }),
+                ws_rev,
+                &format!("rr-{aux_id}"),
+            )?["revision"]
+                .as_u64()
+                .ok_or("rev")?;
+        }
+        let _ = ws_rev;
         // 2. Legacy ordinary `role: "result"` assignment (no `subject_kind`, empty `context`,
         //    pointing to a missing CAS packet artifact).
         let legacy_ord_pkt = arts.put_bytes(
@@ -12225,9 +12323,12 @@ mod tests {
                 Ok(json!({}))
             },
         )?;
-        // Delete BOTH disjoint ordinary problem-result blind packets!
+        // Delete ALL FOUR disjoint ordinary & auxiliary reading/claim result blind packets!
         std::fs::remove_file(&ord_new_pkt_path)?;
         std::fs::remove_file(&legacy_ord_pkt_path)?;
+        for aux_p in &aux_pkt_paths {
+            std::fs::remove_file(aux_p)?;
+        }
 
         let obj_id = "objective-000001";
         let cdig = crate::fs_atomic::compute_sha256_hex(b"r31-contract");
@@ -12251,8 +12352,9 @@ mod tests {
             &mut memo_ord,
         )?;
 
-        // ---- Part B (Round 30 P1-2): Missing, null, and non-object `packet` on modern native ----
-        // Test ALL THREE mutations across BOTH packet-derived scope path AND explicit-target path!
+        // ---- Part B (Round 30 P1-2 & Round 31 P1-2): Missing/malformed references AND valid-CAS
+        //      structurally invalid blind packets on modern native assignments ----
+        // Test ALL SEVEN mutations across BOTH packet-derived scope path AND explicit-target path!
         let cas_np = arts.put_bytes(
             crate::store::encode_canonical_json(&json!({
                 "id": "checkpoint-000001",
@@ -12262,11 +12364,68 @@ mod tests {
             .as_bytes(),
             "application/json",
         )?;
+        let empty_obj_pkt = arts.put_bytes(b"{}", "application/json")?;
+        let non_obj_json_pkt = arts.put_bytes(b"[1,2,3]", "application/json")?;
+        let raw_ckpt_pkt = arts.put_bytes(
+            crate::store::encode_canonical_json(&json!({
+                "id": "checkpoint-000001",
+                "kind": "proof",
+                "claim": {"statement": "T", "quantifiers": [], "assumption_ids": [], "proof_policy": "reviewed", "scope": {"kind": "named", "name": "s"}}
+            }))?
+            .as_bytes(),
+            "application/json",
+        )?;
+        let stripped_native_subject_pkt = arts.put_bytes(
+            crate::store::encode_canonical_json(&json!({
+                "protocol": "exactory-independent-review-v1",
+                "dossier_id": "stmt-1",
+                "role": "result",
+                "reviewer_id": "rev-modern-bad",
+                "context": {
+                    "objective_id": obj_id,
+                    "contract_digest": cdig,
+                    "target_id": "checkpoint-000001",
+                    "checkpoint_sha256": ck_sha
+                },
+                "review_subject": {
+                    "objective_id": obj_id,
+                    "contract_digest": cdig,
+                    "target_id": "checkpoint-000001",
+                    "checkpoint_sha256": ck_sha
+                }
+            }))?
+            .as_bytes(),
+            "application/json",
+        )?;
         for (path_label, explicit_target) in [("scope_path", false), ("explicit_path", true)] {
-            for (mut_label, pkt_mutation) in [
-                ("missing_key", None),
-                ("null_val", Some(Value::Null)),
-                ("non_object_str", Some(json!("corrupt-packet-ref"))),
+            for (mut_label, pkt_mutation, expected_substr) in [
+                ("missing_key", None, "blind packet reference"),
+                ("null_val", Some(Value::Null), "blind packet reference"),
+                (
+                    "non_object_str",
+                    Some(json!("corrupt-packet-ref")),
+                    "blind packet reference",
+                ),
+                (
+                    "cas_empty_object",
+                    Some(json!(empty_obj_pkt)),
+                    "missing required native_packet subject",
+                ),
+                (
+                    "cas_non_object_json",
+                    Some(json!(non_obj_json_pkt)),
+                    "blind packet must be a JSON object",
+                ),
+                (
+                    "cas_raw_checkpoint_doc",
+                    Some(json!(raw_ckpt_pkt)),
+                    "missing required native_packet subject",
+                ),
+                (
+                    "cas_stripped_native_subject",
+                    Some(json!(stripped_native_subject_pkt)),
+                    "missing required native_packet subject",
+                ),
             ] {
                 let mut mutated_snap = snap_ord.clone();
                 let mut asg_val = json!({
@@ -12362,8 +12521,8 @@ mod tests {
                     format!("modern native assignment with {mut_label} packet on {path_label} must fail closed")
                 })?;
                 assert!(
-                    err.to_string().contains("blind packet reference"),
-                    "({path_label}/{mut_label}) expected blind packet reference failure, got: {err}"
+                    err.to_string().contains(expected_substr),
+                    "({path_label}/{mut_label}) expected '{expected_substr}', got: {err}"
                 );
             }
         }
@@ -12498,6 +12657,17 @@ mod tests {
             indexed_ids.len(),
             SHARED_HIST_N,
             "every assignment must be indexed exactly once without alias duplicates"
+        );
+        // Deterministic work-count regression against quadratic growing-vector scans (Round 31 P2-1):
+        // 1,000 assignments * 2 digest pointers = 2,000 local-set checks (bounded by <= 6 * N),
+        // whereas growing-vector `entry.iter().any(...)` would perform ~1,000,000 comparisons.
+        assert!(
+            memo_h.scope_index_membership_checks >= SHARED_HIST_N
+                && memo_h.scope_index_membership_checks <= 6 * SHARED_HIST_N,
+            "shared-digest alias deduplication must stay O(N) (expected {}..={}, got {})",
+            SHARED_HIST_N,
+            6 * SHARED_HIST_N,
+            memo_h.scope_index_membership_checks
         );
         Ok(())
     }

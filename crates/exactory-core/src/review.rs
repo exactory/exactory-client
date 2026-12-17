@@ -3126,6 +3126,94 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
     Ok(packet)
 }
 
+/// Single shared provenance classification rule for `"native_math"` / `"result"` review
+/// assignments across snapshot indexing and chronology validation (Round 31 P0-1 & P1-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssignmentNativeMathProvenance {
+    ModernNative,
+    HistoricalNative,
+    AuthoritativeOrdinary,
+    LegacyOrdinary,
+    Contradictory,
+}
+
+pub(crate) fn classify_assignment_native_math_provenance(
+    asg: &Value,
+) -> AssignmentNativeMathProvenance {
+    let role = asg
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let subject_kind = asg
+        .get("subject_kind")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let has_modern_native_signal = asg
+        .pointer("/review_subject/native_packet")
+        .is_some_and(Value::is_object)
+        || asg
+            .get("context")
+            .and_then(Value::as_object)
+            .is_some_and(|c| {
+                c.get("native_packet").is_some_and(|v| !v.is_null())
+                    || c.get("native_packet_ref").is_some_and(|v| !v.is_null())
+            });
+    let has_historical_native_signal = role == "native_math"
+        || asg
+            .get("dossier_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| s.starts_with("checkpoint-"))
+        || asg.get("checkpoint_sha256").is_some_and(|v| !v.is_null())
+        || asg.get("packet_sha256").is_some_and(|v| !v.is_null())
+        || asg
+            .get("review_subject")
+            .and_then(Value::as_object)
+            .is_some_and(|rs| {
+                [
+                    "objective_id",
+                    "contract_digest",
+                    "target_id",
+                    "checkpoint_sha256",
+                    "packet_sha256",
+                    "subject_envelope",
+                ]
+                .iter()
+                .any(|k| rs.get(*k).is_some_and(|v| !v.is_null()))
+            })
+        || asg
+            .get("context")
+            .and_then(Value::as_object)
+            .is_some_and(|c| {
+                [
+                    "objective_id",
+                    "contract_digest",
+                    "target_id",
+                    "checkpoint_sha256",
+                    "packet_sha256",
+                    "blind_packet_sha256",
+                    "result_candidate",
+                ]
+                .iter()
+                .any(|k| c.get(*k).is_some_and(|v| !v.is_null()))
+            });
+
+    if subject_kind == Some("ordinary") {
+        if has_modern_native_signal || has_historical_native_signal {
+            AssignmentNativeMathProvenance::Contradictory
+        } else {
+            AssignmentNativeMathProvenance::AuthoritativeOrdinary
+        }
+    } else if subject_kind == Some("native_math") || has_modern_native_signal {
+        AssignmentNativeMathProvenance::ModernNative
+    } else if has_historical_native_signal {
+        AssignmentNativeMathProvenance::HistoricalNative
+    } else {
+        AssignmentNativeMathProvenance::LegacyOrdinary
+    }
+}
+
 const NATIVE_MATH_SUBJECT_TRIGGER_KEYS: &[&str] = &[
     "native_packet",
     "native_packet_ref",
@@ -4069,13 +4157,17 @@ pub fn create_review_assignment(
             };
 
             let packet_ref = artifacts.put_bytes(packet_bytes.as_bytes(), "application/json")?;
-            let subject_kind =
-                if packet.get("review_subject").is_some_and(Value::is_object) || role == "native_math"
-                {
-                    "native_math"
-                } else {
-                    "ordinary"
-                };
+            // Persist `"native_math"` strictly for native mathematics subjects (`role == "native_math"`
+            // or a verified `review_subject.native_packet`), keeping ordinary auxiliary reading/claim
+            // reviews (`AUXILIARY_REVIEW_SUBJECT_KEYS`) as `"ordinary"` (Round 31 P1-3).
+            let has_native_review_subject = packet
+                .pointer("/review_subject/native_packet")
+                .is_some_and(Value::is_object);
+            let subject_kind = if has_native_review_subject || role == "native_math" {
+                "native_math"
+            } else {
+                "ordinary"
+            };
             let mut record = json!({
                 "id": id,
                 "slot_id": slot_id,
@@ -5125,34 +5217,24 @@ impl<'a> ReviewSnapshotIndex<'a> {
                                 .or_default()
                                 .push(aid.as_str());
                         }
-                        // When BOTH `target_id` AND `checkpoint_sha256` are omitted on the
-                        // assignment (for example CAS `ArtifactRef` `native_packet` or historical
-                        // digest stored solely inside the blind packet), index by `(obj_id, cdig)`
-                        // scope so packet-derived targets/digests are resolved once per scope and
-                        // can never escape chronology discovery (Round 28 P0-1, Round 29 P0-1/P1-3).
-                        // Newly created ordinary problem/study `"result"` assignments carry
-                        // authoritative `subject_kind == "ordinary"` and stay disjoint from native
-                        // math chronology scopes (Round 30 P1-3).
-                        let subject_kind = val
-                            .get("subject_kind")
-                            .and_then(Value::as_str)
-                            .map(str::trim);
-                        let is_authoritative_ordinary =
-                            subject_kind == Some("ordinary") && role != "native_math";
-                        if explicit_ckpt_sha.is_none() && !is_authoritative_ordinary {
-                            let has_native_trigger = role == "native_math"
-                                || subject_kind == Some("native_math")
-                                || val.get("packet").is_some_and(Value::is_object)
-                                || val.get("review_subject").is_some_and(Value::is_object)
-                                || val
-                                    .get("context")
-                                    .and_then(Value::as_object)
-                                    .is_some_and(|c| {
-                                        NATIVE_MATH_SUBJECT_TRIGGER_KEYS
-                                            .iter()
-                                            .any(|k| c.get(*k).is_some_and(|v| !v.is_null()))
-                                    });
-                            if has_native_trigger {
+                        // Share ONE provenance classifier between indexing and chronology
+                        // validation (Round 31 P0-1 & P1-3): exclude strictly
+                        // `AuthoritativeOrdinary` assignments, retain `ModernNative`,
+                        // `HistoricalNative`, and `Contradictory` assignments unconditionally,
+                        // and retain `LegacyOrdinary` assignments that carry a blind `packet`
+                        // object for historical digest compatibility.
+                        if explicit_ckpt_sha.is_none() {
+                            let prov = classify_assignment_native_math_provenance(val);
+                            let should_index_in_scope = match prov {
+                                AssignmentNativeMathProvenance::ModernNative
+                                | AssignmentNativeMathProvenance::HistoricalNative
+                                | AssignmentNativeMathProvenance::Contradictory => true,
+                                AssignmentNativeMathProvenance::LegacyOrdinary => {
+                                    val.get("packet").is_some_and(Value::is_object)
+                                }
+                                AssignmentNativeMathProvenance::AuthoritativeOrdinary => false,
+                            };
+                            if should_index_in_scope {
                                 packet_derived_result_assignments_by_scope
                                     .entry((obj_id, cdig))
                                     .or_default()

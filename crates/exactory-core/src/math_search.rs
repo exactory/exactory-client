@@ -430,6 +430,18 @@ pub trait AttestationResolver: Send + Sync {
     ) -> CoreResult<()> {
         Ok(())
     }
+
+    /// Resolves the authenticated ordering revision of a review attempt/invocation in the backing
+    /// store so adverse-review admission and lifecycle audit enforce the exact same monotonic
+    /// ordering rule (`adv_order_rev > orig_order_rev`) as parent lifecycle validation
+    /// (Round 31 P1-1).
+    fn resolve_review_invocation_ordering_revision(
+        &self,
+        _invocation_id: &str,
+        _context_label: &str,
+    ) -> CoreResult<Option<u64>> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug)]
@@ -2057,6 +2069,38 @@ impl AttestationResolver for WorkspaceAttestationResolver<'_> {
             },
             &mut local_memo,
         )
+    }
+
+    fn resolve_review_invocation_ordering_revision(
+        &self,
+        invocation_id: &str,
+        context_label: &str,
+    ) -> CoreResult<Option<u64>> {
+        if let (Some(pinned), Some(memo_lock)) =
+            (self.pinned_snapshot, self.pinned_chronology_memo.as_ref())
+        {
+            let mut memo = memo_lock.lock().map_err(|_| {
+                CoreError::Validation(
+                    "chronology_cache_poisoned: pinned chronology memo lock poisoned".into(),
+                )
+            })?;
+            return crate::problem_v7::resolve_review_invocation_ordering_revision_cached(
+                pinned,
+                invocation_id,
+                context_label,
+                &mut memo,
+            )
+            .map(Some);
+        }
+        let owned_snap = self.store.load_snapshot()?;
+        let mut local_memo = crate::problem_v7::PinnedChronologyMemo::new();
+        crate::problem_v7::resolve_review_invocation_ordering_revision_cached(
+            &owned_snap,
+            invocation_id,
+            context_label,
+            &mut local_memo,
+        )
+        .map(Some)
     }
 }
 
@@ -24773,6 +24817,70 @@ fn build_audit_report(
                 "detail": err.to_string(),
             }));
         }
+        // Round 31 P1-1: Audit monotonic ordering of causal adverse-review supersessions so a
+        // superseded acceptance whose recorded adverse review predates its own approval is flagged.
+        if acc.get("status").and_then(Value::as_str) == Some("superseded")
+            && let Some(active_resolver) = resolver
+            && let Some(sup_rev_id) = acc
+                .get("superseded_by_review_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && let Some(sup_ckpt_id) = acc
+                .get("superseded_via_checkpoint_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| *s == checkpoint_id)
+            && let Some(sup_rv) = state.reviews.get(sup_rev_id)
+        {
+            match (
+                resolve_review_record_ordering_invocation_id(
+                    state,
+                    sup_rev_id,
+                    sup_rv,
+                    sup_ckpt_id,
+                    active_resolver,
+                ),
+                resolve_acceptance_ordering_invocation_id(state, acc_id, acc, active_resolver),
+            ) {
+                (Ok(Some(adv_inv_id)), Ok(Some(orig_inv_id))) => match (
+                    active_resolver.resolve_review_invocation_ordering_revision(
+                        &adv_inv_id,
+                        &format!("adverse review '{sup_rev_id}'"),
+                    ),
+                    active_resolver.resolve_review_invocation_ordering_revision(
+                        &orig_inv_id,
+                        &format!("acceptance '{acc_id}'"),
+                    ),
+                ) {
+                    (Ok(Some(adv_rev)), Ok(Some(orig_rev))) if adv_rev <= orig_rev => {
+                        findings.push(json!({
+                            "code": "adverse_review_ordering_invalid",
+                            "record_id": acc_id,
+                            "detail": format!(
+                                "adverse review '{sup_rev_id}' (rev={adv_rev}) superseding acceptance '{acc_id}' on checkpoint '{checkpoint_id}' predates acceptance approval (rev={orig_rev})"
+                            ),
+                        }));
+                    }
+                    (Err(err), _) | (_, Err(err)) => {
+                        findings.push(json!({
+                            "code": "adverse_review_ordering_invalid",
+                            "record_id": acc_id,
+                            "detail": err.to_string(),
+                        }));
+                    }
+                    _ => {}
+                },
+                (Err(err), _) | (_, Err(err)) => {
+                    findings.push(json!({
+                        "code": "adverse_review_ordering_invalid",
+                        "record_id": acc_id,
+                        "detail": err.to_string(),
+                    }));
+                }
+                _ => {}
+            }
+        }
     }
 
     if let Some(closure) = resolve_active_closure(state) {
@@ -25078,6 +25186,108 @@ fn insert_isolated_same_family_admission_fields(
     admission.insert("isolated_subagent_verified".into(), verified_iso);
 }
 
+fn resolve_acceptance_ordering_invocation_id(
+    state: &ControllerState,
+    acc_id: &str,
+    acc: &Value,
+    resolver: &dyn AttestationResolver,
+) -> CoreResult<Option<String>> {
+    if let Some(inv_id) = acc
+        .get("attestation_invocation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(Some(inv_id.to_string()));
+    }
+    let review = acc.get("review").unwrap_or(&Value::Null);
+    let Some(att_id) = review
+        .pointer("/reviewer/attestation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with(REVIEW_ASSIGNMENT_ATTESTATION_PREFIX_STR))
+    else {
+        return Ok(None);
+    };
+    let (reviewer_id, _) = extract_reviewer_credentials(review, &format!("acceptance '{acc_id}'"))?;
+    let ckpt_id = acc
+        .get("checkpoint_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let ckpt_sha = resolve_acceptance_checkpoint_digest(state, acc_id, acc)?;
+    let is_v2 = state
+        .acceptance_policy_versions
+        .get(acc_id)
+        .copied()
+        .unwrap_or(1)
+        >= SEARCH_EVENT_POLICY_VERSION_V2;
+    let lookup = AttestationLookup {
+        attestation_id: att_id,
+        reviewer_id,
+        role: "result",
+        target_id: ckpt_id,
+        objective_id: state.objective_id.as_str(),
+        checkpoint_sha256: &ckpt_sha,
+        packet_sha256: &ckpt_sha,
+        contract_digest: state.contract_digest.as_str(),
+        require_strict_envelope: is_v2,
+    };
+    let verified = resolver.resolve_historical_review_attestation(&lookup)?;
+    Ok(Some(verified.invocation_id))
+}
+
+fn resolve_review_record_ordering_invocation_id(
+    state: &ControllerState,
+    rev_id: &str,
+    review: &Value,
+    target_id: &str,
+    resolver: &dyn AttestationResolver,
+) -> CoreResult<Option<String>> {
+    if let Some(inv_id) = review
+        .get("attestation_invocation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(Some(inv_id.to_string()));
+    }
+    let Some(att_id) = review
+        .pointer("/reviewer/attestation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with(REVIEW_ASSIGNMENT_ATTESTATION_PREFIX_STR))
+    else {
+        return Ok(None);
+    };
+    let (reviewer_id, _) = extract_reviewer_credentials(review, &format!("review '{rev_id}'"))?;
+    let ckpt_sha = resolve_target_checkpoint_digest(state, target_id)?;
+    let pkt_sha = state
+        .replayed_review_packet_digests
+        .get(rev_id)
+        .cloned()
+        .unwrap_or_else(|| ckpt_sha.clone());
+    let is_v2 = state
+        .review_policy_versions
+        .get(rev_id)
+        .copied()
+        .unwrap_or(1)
+        >= SEARCH_EVENT_POLICY_VERSION_V2;
+    let lookup = AttestationLookup {
+        attestation_id: att_id,
+        reviewer_id,
+        role: "result",
+        target_id,
+        objective_id: state.objective_id.as_str(),
+        checkpoint_sha256: &ckpt_sha,
+        packet_sha256: &pkt_sha,
+        contract_digest: state.contract_digest.as_str(),
+        require_strict_envelope: is_v2,
+    };
+    let verified = resolver.resolve_historical_review_attestation(&lookup)?;
+    Ok(Some(verified.invocation_id))
+}
+
 fn prepare_review_admission(
     workspace_root: &Path,
     state: &ControllerState,
@@ -25161,14 +25371,18 @@ fn prepare_review_admission(
                     require_strict_envelope: true,
                 };
                 let verified_att = active_resolver.resolve_review_attestation(&lookup)?;
-                // When the caller submits an adverse checkpoint review (including `"approve"`
-                // carrying explicit matching nonempty `blocking_objections`), authenticate it via
-                // the adverse verifier so `apply_operation("review")` can ingest it and record
-                // causal supersession; any submission claiming an unblocked approval still runs
-                // the ordinary verifier and fails on blocking objections (Round 30 P1-1).
+                // When the caller submits an adverse result review on a checkpoint, route, or
+                // objective closure (including `"approve"` carrying explicit matching nonempty
+                // `blocking_objections`), authenticate it via the adverse verifier and enforce
+                // monotonic ordering BEFORE mutating the controller so an earlier adverse review
+                // submitted out of order can never irreversibly supersede a newer acceptance,
+                // established route, or active closure (Round 30 P1-1, Round 31 P1-1).
                 let review_label = format!("review target '{target_id}'");
-                if kind == "result"
-                    && state.checkpoints.contains_key(target_id)
+                let is_result_invalidation_target = kind == "result"
+                    && (state.checkpoints.contains_key(target_id)
+                        || state.routes.contains_key(target_id)
+                        || target_id == state.objective_id);
+                if is_result_invalidation_target
                     && is_submitted_review_adverse(raw_spec, &review_label)?
                 {
                     verify_adverse_review_against_attestation_output(
@@ -25177,6 +25391,153 @@ fn prepare_review_admission(
                         &lookup,
                         &review_label,
                     )?;
+                    if state.checkpoints.contains_key(target_id) {
+                        let active_on_ckpt: Vec<(&String, &Value)> = state
+                            .acceptances
+                            .iter()
+                            .filter(|(_, acc)| {
+                                acc.get("status").and_then(Value::as_str) == Some("accepted")
+                                    && acc.get("checkpoint_id").and_then(Value::as_str)
+                                        == Some(target_id)
+                            })
+                            .collect();
+                        if !active_on_ckpt.is_empty()
+                            && let Some(adv_order_rev) = active_resolver
+                                .resolve_review_invocation_ordering_revision(
+                                    &verified_att.invocation_id,
+                                    &review_label,
+                                )?
+                        {
+                            for (acc_id, acc) in active_on_ckpt {
+                                let Some(orig_inv_id) = resolve_acceptance_ordering_invocation_id(
+                                    state,
+                                    acc_id,
+                                    acc,
+                                    active_resolver,
+                                )?
+                                else {
+                                    continue;
+                                };
+                                if let Some(orig_order_rev) = active_resolver
+                                    .resolve_review_invocation_ordering_revision(
+                                        &orig_inv_id,
+                                        &format!("acceptance '{acc_id}'"),
+                                    )?
+                                    && adv_order_rev <= orig_order_rev
+                                {
+                                    return Err(CoreError::Validation(format!(
+                                        "review_adverse_predates_acceptance: adverse review '{}' (rev={adv_order_rev}) on checkpoint '{target_id}' predates active acceptance '{acc_id}' (rev={orig_order_rev}) and cannot supersede it",
+                                        verified_att.assignment_id
+                                    )));
+                                }
+                            }
+                        }
+                    } else if let Some(route) = state.routes.get(target_id)
+                        && route.get("status").and_then(Value::as_str) == Some("established")
+                        && let Some(adv_order_rev) = active_resolver
+                            .resolve_review_invocation_ordering_revision(
+                                &verified_att.invocation_id,
+                                &review_label,
+                            )?
+                    {
+                        let orig_inv_id = if let Some(est_rev_id) = route
+                            .pointer("/establishment/review_id")
+                            .or_else(|| route.get("review_id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            match state.reviews.get(est_rev_id) {
+                                Some(rv) => resolve_review_record_ordering_invocation_id(
+                                    state,
+                                    est_rev_id,
+                                    rv,
+                                    target_id,
+                                    active_resolver,
+                                )?,
+                                None => None,
+                            }
+                        } else if let Some(est_acc_id) = route
+                            .pointer("/establishment/acceptance_id")
+                            .or_else(|| route.get("acceptance_id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            match state.acceptances.get(est_acc_id) {
+                                Some(acc) => resolve_acceptance_ordering_invocation_id(
+                                    state,
+                                    est_acc_id,
+                                    acc,
+                                    active_resolver,
+                                )?,
+                                None => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(orig_inv) = orig_inv_id
+                            && let Some(orig_order_rev) = active_resolver
+                                .resolve_review_invocation_ordering_revision(
+                                    &orig_inv,
+                                    &format!("route '{target_id}'"),
+                                )?
+                            && adv_order_rev <= orig_order_rev
+                        {
+                            return Err(CoreError::Validation(format!(
+                                "review_adverse_predates_route_establishment: adverse review '{}' (rev={adv_order_rev}) on route '{target_id}' predates active route establishment (rev={orig_order_rev}) and cannot supersede it",
+                                verified_att.assignment_id
+                            )));
+                        }
+                    } else if target_id == state.objective_id
+                        && matches!(state.proof_status.as_str(), "proved" | "disproved")
+                        && let Some(closure) = resolve_active_closure(state)
+                        && let Some(adv_order_rev) = active_resolver
+                            .resolve_review_invocation_ordering_revision(
+                                &verified_att.invocation_id,
+                                &review_label,
+                            )?
+                    {
+                        let orig_inv_id = if let Some(inv) = closure
+                            .get("attestation_invocation_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(inv.to_string())
+                        } else if let Some(cls_rev_id) = closure
+                            .get("closure_review_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            match state.reviews.get(cls_rev_id) {
+                                Some(rv) => resolve_review_record_ordering_invocation_id(
+                                    state,
+                                    cls_rev_id,
+                                    rv,
+                                    state.objective_id.as_str(),
+                                    active_resolver,
+                                )?,
+                                None => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(orig_inv) = orig_inv_id
+                            && let Some(orig_order_rev) = active_resolver
+                                .resolve_review_invocation_ordering_revision(
+                                    &orig_inv,
+                                    &format!("closure '{}'", state.objective_id),
+                                )?
+                            && adv_order_rev <= orig_order_rev
+                        {
+                            return Err(CoreError::Validation(format!(
+                                "review_adverse_predates_closure: adverse review '{}' (rev={adv_order_rev}) on objective '{}' predates active closure approval (rev={orig_order_rev}) and cannot invalidate it",
+                                verified_att.assignment_id, state.objective_id
+                            )));
+                        }
+                    }
                 } else {
                     verify_review_against_attestation_output(
                         raw_spec,
