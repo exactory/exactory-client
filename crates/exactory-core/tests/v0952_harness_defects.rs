@@ -1362,6 +1362,13 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
         .ok_or("ckpt_sha")?
         .to_string();
 
+    let valid_openness = json!({
+        "outcome": "supported_open",
+        "searched_at": "2026-12-18",
+        "evidence": [search_digest, reading_digest],
+        "minimum": valid_minimum
+    });
+
     // 1. Submitting a forged `findings.openness.minimum` absent from isolated referee artifact MUST fail.
     let no_min_sha = write_isolated_review_artifact(
         ws.path(),
@@ -1401,7 +1408,7 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
                         "author_context_excluded": true
                     }
                 },
-                "findings": {"openness": {"outcome": "supported_open", "minimum": valid_minimum}}
+                "findings": {"openness": valid_openness}
             }),
             workspace_root: Some(ws.path()),
             expected_revision: Some(rev),
@@ -1425,6 +1432,12 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
         "reading_digests": [reading_digest],
         "settling_work_id": null
     });
+    let bad_min_openness = json!({
+        "outcome": "supported_open",
+        "searched_at": "2026-12-18",
+        "evidence": ["f".repeat(64), reading_digest],
+        "minimum": bad_min
+    });
     let bad_min_sha = write_isolated_review_artifact(
         ws.path(),
         "work/reviews/iso-bad-min.json",
@@ -1437,7 +1450,7 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
             "reviewer_id": "sub-o2",
             "subagent_id": "conv-o2",
             "blocking_objections": [],
-            "findings": {"openness": {"outcome": "supported_open", "minimum": bad_min}}
+            "findings": {"openness": bad_min_openness}
         }),
     )?;
     let bad_store_err = execute_search_command(
@@ -1463,7 +1476,7 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
                         "author_context_excluded": true
                     }
                 },
-                "findings": {"openness": {"outcome": "supported_open", "minimum": bad_min}}
+                "findings": {"openness": bad_min_openness}
             }),
             workspace_root: Some(ws.path()),
             expected_revision: Some(rev),
@@ -1487,6 +1500,12 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
         "reading_digests": [reading_digest],
         "settling_work_id": "arxiv:2601.00001"
     });
+    let bad_settling_openness = json!({
+        "outcome": "supported_open",
+        "searched_at": "2026-12-18",
+        "evidence": [search_digest, reading_digest],
+        "minimum": bad_settling
+    });
     let bad_set_sha = write_isolated_review_artifact(
         ws.path(),
         "work/reviews/iso-bad-settling.json",
@@ -1499,7 +1518,7 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
             "reviewer_id": "sub-o3",
             "subagent_id": "conv-o3",
             "blocking_objections": [],
-            "findings": {"openness": {"outcome": "supported_open", "minimum": bad_settling}}
+            "findings": {"openness": bad_settling_openness}
         }),
     )?;
     assert!(
@@ -1526,7 +1545,7 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
                             "author_context_excluded": true
                         }
                     },
-                    "findings": {"openness": {"outcome": "supported_open", "minimum": bad_settling}}
+                    "findings": {"openness": bad_settling_openness}
                 }),
                 workspace_root: Some(ws.path()),
                 expected_revision: Some(rev),
@@ -1539,6 +1558,12 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
     );
 
     // 3b. Submitting outcome 'already_solved' with null settling_work_id MUST also fail.
+    let bad_solved_openness = json!({
+        "outcome": "already_solved",
+        "searched_at": "2026-12-18",
+        "evidence": [search_digest, reading_digest],
+        "minimum": valid_minimum
+    });
     let bad_solved_sha = write_isolated_review_artifact(
         ws.path(),
         "work/reviews/iso-bad-solved.json",
@@ -1551,7 +1576,7 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
             "reviewer_id": "sub-o3b",
             "subagent_id": "conv-o3b",
             "blocking_objections": ["already solved"],
-            "findings": {"openness": {"outcome": "already_solved", "minimum": valid_minimum}}
+            "findings": {"openness": bad_solved_openness}
         }),
     )?;
     let bad_solved_err = execute_search_command(
@@ -1577,7 +1602,7 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
                         "author_context_excluded": true
                     }
                 },
-                "findings": {"openness": {"outcome": "already_solved", "minimum": valid_minimum}}
+                "findings": {"openness": bad_solved_openness}
             }),
             workspace_root: Some(ws.path()),
             expected_revision: Some(rev),
@@ -1607,7 +1632,7 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
             "reviewer_id": "sub-o4",
             "subagent_id": "conv-o4",
             "blocking_objections": [],
-            "findings": {"openness": {"outcome": "supported_open", "minimum": valid_minimum}}
+            "findings": {"openness": valid_openness}
         }),
     )?;
     rev = execute_search_command(
@@ -1633,7 +1658,7 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
                         "author_context_excluded": true
                     }
                 },
-                "findings": {"openness": {"outcome": "supported_open", "minimum": valid_minimum}}
+                "findings": {"openness": valid_openness}
             }),
             workspace_root: Some(ws.path()),
             expected_revision: Some(rev),
@@ -1670,7 +1695,7 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
                     "decision": "approve",
                     "blocking_objections": [],
                     "reviewer": {"id": "rev-asg-ckpt-nmin", "attestation_id": "review-assignment:asg-ckpt-nmin"},
-                    "findings": {"openness": {"outcome": "supported_open", "minimum": valid_minimum}}
+                    "findings": {"openness": valid_openness}
                 }),
                 workspace_root: Some(ws.path()),
                 expected_revision: Some(rev),
@@ -1694,7 +1719,7 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
             contract_digest: &contract_digest,
             output: json!({
                 "decision": "approve",
-                "findings": {"openness": {"outcome": "supported_open", "minimum": valid_minimum}}
+                "findings": {"openness": valid_openness}
             }),
         },
     )?;
@@ -1709,7 +1734,7 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
                 "decision": "approve",
                 "blocking_objections": [],
                 "reviewer": {"id": "rev-asg-ckpt-vmin", "attestation_id": "review-assignment:asg-ckpt-vmin"},
-                "findings": {"openness": {"outcome": "supported_open", "minimum": valid_minimum}}
+                "findings": {"openness": valid_openness}
             }),
             workspace_root: Some(ws.path()),
             expected_revision: Some(rev),
@@ -2666,6 +2691,12 @@ fn round2_openness_fixes_cover_route_statements_nested_stores_live_recheck_and_l
         "reading_digests": [reading_digest],
         "settling_work_id": null
     });
+    let fake_nested_openness = json!({
+        "outcome": "supported_open",
+        "searched_at": "2026-12-18",
+        "evidence": ["e".repeat(64), reading_digest],
+        "minimum": fake_nested_min
+    });
     let fake_rt_sha = write_isolated_review_artifact(
         &nested_ws,
         "work/reviews/route-fake.json",
@@ -2676,7 +2707,7 @@ fn round2_openness_fixes_cover_route_statements_nested_stores_live_recheck_and_l
             "reviewer_id": "sub-rt2",
             "subagent_id": "conv-rt2",
             "blocking_objections": [],
-            "findings": {"openness": {"outcome": "supported_open", "minimum": fake_nested_min}}
+            "findings": {"openness": fake_nested_openness}
         }),
     )?;
     let nested_err = execute_search_command(
@@ -2702,7 +2733,7 @@ fn round2_openness_fixes_cover_route_statements_nested_stores_live_recheck_and_l
                         "author_context_excluded": true
                     }
                 },
-                "findings": {"openness": {"outcome": "supported_open", "minimum": fake_nested_min}}
+                "findings": {"openness": fake_nested_openness}
             }),
             workspace_root: Some(&nested_ws),
             expected_revision: Some(rev),
@@ -3000,7 +3031,7 @@ fn round2_openness_fixes_cover_route_statements_nested_stores_live_recheck_and_l
         .as_u64()
         .ok_or("rev")?;
 
-    // Accept and complete cleanly with verified OpennessMinimum (checking openness_minimum_verified == true).
+    // Accept and complete cleanly with verified OpennessMinimum (checking openness_minimum_standing).
     let acc = execute_search_command(
         &attack_root,
         &SearchCommandRequest {
@@ -3119,11 +3150,36 @@ fn round2_openness_fixes_cover_route_statements_nested_stores_live_recheck_and_l
         },
     )?;
     assert_eq!(
-        status_good["review_standings"]["closure_review_standing"]["openness_minimum_verified"],
-        json!(true)
+        status_good["review_standings"]["closure_review_standing"]["openness_minimum_standing"],
+        json!("store_validated_current")
+    );
+    // Copying this untouched 0.95.2 completed tree to a standalone dir without any ancestor store
+    // MUST report `store_validated_at_admission_store_unavailable`.
+    let detached_td = tempdir()?;
+    let detached_attack = detached_td.path().join("detached-attack");
+    fs::create_dir_all(detached_attack.join(".search"))?;
+    fs::copy(
+        attack_root.join(".search/tree.json"),
+        detached_attack.join(".search/tree.json"),
+    )?;
+    let status_detached = execute_search_command(
+        &detached_attack,
+        &SearchCommandRequest {
+            command: "status",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(detached_td.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    assert_eq!(
+        status_detached["review_standings"]["closure_review_standing"]["openness_minimum_standing"],
+        json!("store_validated_at_admission_store_unavailable")
     );
 
-    // Now defer the bound source in the ancestor store AFTER completion and verify live audit catches openness_minimum_stale!
+    // Now defer the bound source in the ancestor store AFTER completion and verify live status + audit catch staleness!
     let store_for_defer = ResearchStore::open(ws.path(), false)?;
     let defer_arts = store_for_defer.build_artifact_store();
     let auth_ref = defer_arts.put_bytes(b"owner authorized deferral", "text/plain")?;
@@ -3143,6 +3199,39 @@ fn round2_openness_fixes_cover_route_statements_nested_stores_live_recheck_and_l
         ws_rev,
         "req-defer-r2",
     )?;
+    let status_after_defer = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "status",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(&nested_ws),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    assert_eq!(
+        status_after_defer["review_standings"]["closure_review_standing"]["openness_minimum_standing"],
+        json!("stale_against_live_store")
+    );
+    let _ = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "render",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(&nested_ws),
+            expected_revision: Some(rev),
+            request_id: Some("req-r2-render-stale"),
+            is_check: false,
+        },
+    )?;
+    let rendered_summary = fs::read_to_string(nested_ws.join("final/math/SUMMARY.md"))?;
+    assert!(
+        rendered_summary.contains("stale_against_live_store"),
+        "rendered SUMMARY.md must surface stale_against_live_store: {rendered_summary}"
+    );
     let audit_after_defer = execute_search_command(
         &attack_root,
         &SearchCommandRequest {
@@ -3178,13 +3267,1528 @@ fn round2_openness_fixes_cover_route_statements_nested_stores_live_recheck_and_l
                     "dependency_ids": []
                 }),
                 workspace_root: Some(&nested_ws),
-                expected_revision: Some(rev),
+                expected_revision: Some(rev + 1),
                 request_id: Some("req-r2-acc-stale"),
                 is_check: false,
             },
         )
         .is_err(),
         "accept must fail closed after post-review source deferral invalidates bound openness.minimum"
+    );
+    Ok(())
+}
+
+#[test]
+fn round3_openness_standing_conflicts_dates_open_audit_route_proposal_and_delivery() -> TestResult {
+    // 1. P1-1: Historical pre-0.95.2 closure with unvalidated findings.openness.minimum MUST report
+    // `unvalidated_historical_minimum` (never `store_validated_current`), and external spoofing of
+    // `openness_minimum_standing` MUST be rejected.
+    let hist_td = tempdir()?;
+    let hist_attack = hist_td.path().join("hist-attack");
+    let hist_search = hist_attack.join(".search");
+    fs::create_dir_all(&hist_search)?;
+    let hist_contract = build_contract("main");
+    let hist_init = execute_search_command(
+        &hist_attack,
+        &SearchCommandRequest {
+            command: "init",
+            target: None,
+            spec: hist_contract.clone(),
+            workspace_root: Some(hist_td.path()),
+            expected_revision: Some(0),
+            request_id: Some("req-h-init"),
+            is_check: false,
+        },
+    )?;
+    let mut hist_rev = hist_init["revision"].as_u64().ok_or("rev")?;
+    let hist_cd = hist_init["result"]["contract_digest"]
+        .as_str()
+        .ok_or("cd")?
+        .to_string();
+    hist_rev = execute_search_command(
+        &hist_attack,
+        &SearchCommandRequest {
+            command: "focus",
+            target: None,
+            spec: json!({"session_id": "antigravity:hist", "focus_request_id": "foc-h"}),
+            workspace_root: Some(hist_td.path()),
+            expected_revision: Some(hist_rev),
+            request_id: Some("req-h-foc"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    let hist_prop = execute_search_command(
+        &hist_attack,
+        &SearchCommandRequest {
+            command: "propose",
+            target: None,
+            spec: build_proposal("analytic", "main"),
+            workspace_root: Some(hist_td.path()),
+            expected_revision: Some(hist_rev),
+            request_id: Some("req-h-prop"),
+            is_check: false,
+        },
+    )?;
+    hist_rev = hist_prop["revision"].as_u64().ok_or("rev")?;
+    let hist_prop_id = hist_prop["result"]["proposal_id"]
+        .as_str()
+        .ok_or("pid")?
+        .to_string();
+    // Spoofing reserved `openness_minimum_standing` in external spec must be rejected.
+    let spoof_err = execute_search_command(
+        &hist_attack,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": hist_prop_id,
+                "kind": "proposal",
+                "decision": "approve",
+                "blocking_objections": [],
+                "openness_minimum_standing": "store_validated_at_admission",
+                "reviewer": {"id": "local-rev", "attestation_id": "local-unattested:1"},
+                "findings": {"statement": "ok"}
+            }),
+            workspace_root: None,
+            expected_revision: Some(hist_rev),
+            request_id: Some("req-h-spoof"),
+            is_check: false,
+        },
+    )
+    .err()
+    .ok_or("spoofing openness_minimum_standing must fail")?;
+    assert!(
+        spoof_err.to_string().contains("reserved"),
+        "expected reserved field rejection, got: {spoof_err}"
+    );
+    hist_rev = execute_search_command(
+        &hist_attack,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": hist_prop_id,
+                "kind": "proposal",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {"id": "local-rev", "attestation_id": "local-unattested:1"},
+                "findings": {"statement": "ok"}
+            }),
+            workspace_root: None,
+            expected_revision: Some(hist_rev),
+            request_id: Some("req-h-rv-prop"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    let hist_adm = execute_search_command(
+        &hist_attack,
+        &SearchCommandRequest {
+            command: "admit",
+            target: Some(&hist_prop_id),
+            spec: json!({}),
+            workspace_root: None,
+            expected_revision: Some(hist_rev),
+            request_id: Some("req-h-adm"),
+            is_check: false,
+        },
+    )?;
+    hist_rev = hist_adm["revision"].as_u64().ok_or("rev")?;
+    let hist_nid = hist_adm["result"]["node_id"]
+        .as_str()
+        .ok_or("nid")?
+        .to_string();
+    let hist_step = write_reviewed_step_evidence(&hist_attack, "main", "step-1")?;
+    let hist_ckpt = execute_search_command(
+        &hist_attack,
+        &SearchCommandRequest {
+            command: "checkpoint",
+            target: Some(&hist_nid),
+            spec: json!({
+                "kind": "proof",
+                "origin": {"kind": "external_result"},
+                "obligation_id": "obligation-000001",
+                "evidence_digests": [hist_step],
+                "intended_outcome": "proof",
+                "classification": "analytical",
+                "standard": "reviewed",
+                "claim": hist_contract["original_claim"]
+            }),
+            workspace_root: None,
+            expected_revision: Some(hist_rev),
+            request_id: Some("req-h-ckpt"),
+            is_check: false,
+        },
+    )?;
+    hist_rev = hist_ckpt["revision"].as_u64().ok_or("rev")?;
+    let hist_ckpt_id = hist_ckpt["result"]["checkpoint_id"]
+        .as_str()
+        .ok_or("cid")?
+        .to_string();
+    hist_rev = execute_search_command(
+        &hist_attack,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": hist_ckpt_id,
+                "kind": "result",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {"id": "local-rev", "attestation_id": "local-unattested:2"},
+                "findings": {"openness": {"outcome": "supported_open"}}
+            }),
+            workspace_root: None,
+            expected_revision: Some(hist_rev),
+            request_id: Some("req-h-rv-ckpt"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    let hist_acc = execute_search_command(
+        &hist_attack,
+        &SearchCommandRequest {
+            command: "accept",
+            target: Some(&hist_ckpt_id),
+            spec: json!({
+                "outcome": "proof",
+                "classification": "analytical",
+                "standard": "reviewed",
+                "dependency_ids": []
+            }),
+            workspace_root: None,
+            expected_revision: Some(hist_rev),
+            request_id: Some("req-h-acc"),
+            is_check: false,
+        },
+    )?;
+    hist_rev = hist_acc["revision"].as_u64().ok_or("rev")?;
+    let hist_acc_id = hist_acc["result"]["acceptance_id"]
+        .as_str()
+        .ok_or("aid")?
+        .to_string();
+    hist_rev = execute_search_command(
+        &hist_attack,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": "objective-000001",
+                "kind": "result",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {"id": "local-rev", "attestation_id": "local-unattested:3"},
+                "findings": {"openness": {"outcome": "supported_open"}}
+            }),
+            workspace_root: None,
+            expected_revision: Some(hist_rev),
+            request_id: Some("req-h-rv-cls"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    let _ = execute_search_command(
+        &hist_attack,
+        &SearchCommandRequest {
+            command: "complete",
+            target: None,
+            spec: json!({
+                "outcome": "proof",
+                "acceptance_ids": [hist_acc_id],
+                "deliverables": ["proof.tex"]
+            }),
+            workspace_root: None,
+            expected_revision: Some(hist_rev),
+            request_id: Some("req-h-comp"),
+            is_check: false,
+        },
+    )?;
+    let status_omitted = execute_search_command(
+        &hist_attack,
+        &SearchCommandRequest {
+            command: "status",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(hist_td.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    assert_eq!(
+        status_omitted["review_standings"]["closure_review_standing"]["openness_minimum_standing"],
+        json!("omitted")
+    );
+    // Inject a pre-0.95.2 unvalidated findings.openness.minimum (no admission receipt) into the committed closure review event.
+    let hist_tree_path = hist_search.join("tree.json");
+    let mut hist_doc: Value = serde_json::from_str(&fs::read_to_string(&hist_tree_path)?)?;
+    if let Some(evs) = hist_doc["events"].as_array_mut() {
+        let legacy_min = json!({
+            "schema_version": 1,
+            "statement": CLAIM_STATEMENT
+        });
+        let mut replayed_cls_review = Value::Null;
+        for ev in evs.iter_mut() {
+            if ev["request_id"].as_str() == Some("req-h-rv-cls") {
+                ev["payload"]["spec"]["findings"]["openness"]["minimum"] = legacy_min.clone();
+                let new_dig =
+                    exactory_core::store::compute_canonical_digest(&ev["payload"]["spec"])?;
+                ev["payload"]["spec_digest"] = json!(new_dig);
+                let mut rv = ev["payload"]["spec"].clone();
+                if let Some(m) = rv.as_object_mut() {
+                    m.insert("id".into(), ev["payload"]["result"]["review_id"].clone());
+                    m.insert(
+                        "standing".into(),
+                        ev["payload"]["admission"]["standing"].clone(),
+                    );
+                    m.insert(
+                        "reviewed_packet_sha256".into(),
+                        ev["payload"]["admission"]["reviewed_packet_sha256"].clone(),
+                    );
+                }
+                replayed_cls_review = rv;
+            } else if ev["request_id"].as_str() == Some("req-h-comp") {
+                let cls_val = json!({
+                    "schema_version": 2,
+                    "acceptance_ids": [hist_acc_id],
+                    "support_graph": {
+                        "outcome": "proof",
+                        "acceptance_ids": [hist_acc_id],
+                        "acceptance_policies": { hist_acc_id.clone(): "reviewed" },
+                        "route_ids": [],
+                        "route_authorizations": []
+                    },
+                    "deliverables": ["proof.tex"],
+                    "openness": replayed_cls_review["findings"]["openness"],
+                    "review": replayed_cls_review,
+                    "closure_review_id": replayed_cls_review["id"]
+                });
+                let new_cls_digest = exactory_core::store::compute_canonical_digest(&cls_val)?;
+                ev["payload"]["result"]["closure_digest"] = json!(new_cls_digest);
+            }
+        }
+    }
+    fs::remove_file(&hist_tree_path)?;
+    fs::write(&hist_tree_path, serde_json::to_string_pretty(&hist_doc)?)?;
+    let status_hist_unval = execute_search_command(
+        &hist_attack,
+        &SearchCommandRequest {
+            command: "status",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(hist_td.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    assert_eq!(
+        status_hist_unval["review_standings"]["closure_review_standing"]["openness_minimum_standing"],
+        json!("unvalidated_historical_minimum"),
+        "historical unvalidated minimum without admission receipt must never report store_validated_current"
+    );
+
+    // 2. Build a full workspace store for P1-2 (workspace_conflict), P1-3 & P2-5 (evidence/date validation),
+    // P1-4 (open-objective audit + route/proposal dependency revalidation), and delivery staleness checks.
+    let ws = tempdir()?;
+    let other_ws = tempdir()?;
+    let mut ws_rev = init_workspace_with_verified_route(ws.path())?;
+    let _ = init_workspace_with_verified_route(other_ws.path())?;
+    let paper_file = ws.path().join("work/paper-r3.txt");
+    fs::create_dir_all(ws.path().join("work"))?;
+    fs::write(
+        &paper_file,
+        "Theorem 1: Prior work leaves Q(n) >= 2 open for all n >= 2.\n",
+    )?;
+    let imp = import_fulltext_file(
+        ws.path(),
+        "arxiv:2601.00003v1",
+        &paper_file,
+        &FulltextOrigin {
+            saved_by: "tester".to_string(),
+            obtained_from: "https://arxiv.org/abs/2601.00003v1".to_string(),
+            obtained_at: "2026-12-18T00:00:00Z".to_string(),
+            statement: "prior art text r3".to_string(),
+        },
+        "imp-r3",
+        ws_rev,
+    )?;
+    ws_rev = imp["revision"].as_u64().ok_or("rev")?;
+    let source_id = imp["result"]["id"].as_str().ok_or("sid")?.to_string();
+    let text_art = imp["result"]["text"].clone();
+    let seven_notes = json!({
+        "problem": {"status": "present", "text": "Spectral price lower bound."},
+        "claims": {"status": "present", "text": "Q(n) >= 2 remains open."},
+        "assumptions": {"status": "present", "text": "Standard real planar tensor."},
+        "methods": {"status": "present", "text": "Spectral comparison."},
+        "evidence": {"status": "present", "text": "Theorem 1."},
+        "limitations": {"status": "present", "text": "Open for all n >= 2."},
+        "relevance": {"status": "present", "text": "Direct prior work."}
+    });
+    let rd = record_reading(
+        ws.path(),
+        json!({
+            "id": "read-r3",
+            "version_id": "arxiv:2601.00003v1",
+            "source_id": source_id,
+            "depth": "fulltext",
+            "note": "Read fulltext confirming Q(n) >= 2 remains open.",
+            "notes": seven_notes,
+            "inspections": [{
+                "kind": "fulltext",
+                "link": {
+                    "version_id": "arxiv:2601.00003v1",
+                    "source_id": source_id,
+                    "artifact": text_art
+                },
+                "excerpt": "Prior work leaves Q(n) >= 2 open"
+            }]
+        }),
+        ws_rev,
+        "rd-r3",
+    )?;
+    ws_rev = rd["revision"].as_u64().ok_or("rev")?;
+    let search_rec = record_literature_search(
+        ws.path(),
+        json!({
+            "id": "search-r3",
+            "profile": "research",
+            "purpose": "direct",
+            "question": CLAIM_STATEMENT,
+            "queries": [CLAIM_STATEMENT],
+            "responses": [],
+            "captured_at": "2026-12-18T00:00:00Z",
+            "coverage": [{"query": CLAIM_STATEMENT, "kind": "complete", "inspected_count": 1}],
+            "found_work_ids": ["arxiv:2601.00003v1"],
+            "verdict": "novel-confirmed",
+            "cited_work_ids": ["arxiv:2601.00003v1"],
+            "impact": "Confirms claim remains open.",
+            "dispositions": {"arxiv:2601.00003v1": "relevant"},
+            "gaps": []
+        }),
+        ws_rev,
+        "srch-r3",
+    )?;
+    ws_rev = search_rec["revision"].as_u64().ok_or("rev")?;
+    let snap = ResearchStore::open(ws.path(), false)?.load_snapshot()?;
+    let search_digest = snap.records["literature_search"]["search-r3"]
+        .digest
+        .clone();
+    let reading_digest = snap.records["reading"]["read-r3"].digest.clone();
+    let valid_min = json!({
+        "schema_version": 2,
+        "statement": CLAIM_STATEMENT,
+        "neighbours": [],
+        "searches": [{"formulation": CLAIM_STATEMENT, "search_digest": search_digest}],
+        "reading_digests": [reading_digest],
+        "settling_work_id": null
+    });
+    let valid_openness = json!({
+        "outcome": "supported_open",
+        "searched_at": "2026-12-18",
+        "evidence": [search_digest, reading_digest],
+        "minimum": valid_min
+    });
+
+    let attack_root = ws.path().join("attack-r3");
+    let init = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "init",
+            target: None,
+            spec: build_contract("main"),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(0),
+            request_id: Some("req-r3-init"),
+            is_check: false,
+        },
+    )?;
+    let mut rev = init["revision"].as_u64().ok_or("rev")?;
+    let contract_digest = init["result"]["contract_digest"]
+        .as_str()
+        .ok_or("cd")?
+        .to_string();
+    assert!(!hist_cd.is_empty());
+    rev = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "focus",
+            target: None,
+            spec: json!({"session_id": "antigravity:r3", "focus_request_id": "foc-r3"}),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-r3-foc"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+
+    // P1-2: Conflicting --workspace-root vs spec.workspace MUST fail closed with workspace_conflict.
+    let conflict_abs_err = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "audit",
+            target: None,
+            spec: json!({"workspace": other_ws.path().display().to_string()}),
+            workspace_root: Some(ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )
+    .err()
+    .ok_or("conflicting absolute spec.workspace and workspace_root must fail")?;
+    assert!(
+        conflict_abs_err.to_string().contains("workspace_conflict"),
+        "expected workspace_conflict, got: {conflict_abs_err}"
+    );
+    let conflict_rel_err = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "status",
+            target: None,
+            spec: json!({"workspace": "subdir"}),
+            workspace_root: Some(ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )
+    .err()
+    .ok_or("conflicting relative spec.workspace and workspace_root must fail")?;
+    assert!(
+        conflict_rel_err.to_string().contains("workspace_conflict"),
+        "expected workspace_conflict on relative subdir, got: {conflict_rel_err}"
+    );
+
+    // Propose an auxiliary lemma + main proposal with route -> obligation-000001.
+    let mut aux_prop_spec = build_proposal("analytic", "aux");
+    aux_prop_spec["claim"] = json!({
+        "statement": "Auxiliary lemma P holds for all n >= 2.",
+        "quantifiers": ["forall n >= 2"],
+        "assumption_ids": ["A1"],
+        "proof_policy": "reviewed",
+        "scope": {"kind": "named", "name": "aux_lemma"}
+    });
+    let aux_prop = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "propose",
+            target: None,
+            spec: aux_prop_spec,
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-r3-aux-prop"),
+            is_check: false,
+        },
+    )?;
+    rev = aux_prop["revision"].as_u64().ok_or("rev")?;
+    let aux_prop_id = aux_prop["result"]["proposal_id"]
+        .as_str()
+        .ok_or("aux_pid")?
+        .to_string();
+    let mut main_prop_spec = build_proposal("analytic", "main");
+    main_prop_spec["route"] = json!({
+        "conclusion": "obligation-000001",
+        "premises": ["obligation-000002"]
+    });
+    let main_prop = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "propose",
+            target: None,
+            spec: main_prop_spec,
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-r3-main-prop"),
+            is_check: false,
+        },
+    )?;
+    rev = main_prop["revision"].as_u64().ok_or("rev")?;
+    let main_prop_id = main_prop["result"]["proposal_id"]
+        .as_str()
+        .ok_or("main_pid")?
+        .to_string();
+    let route_id = "route-000001";
+    let main_prop_pkt = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some(&main_prop_id),
+            spec: json!({}),
+            workspace_root: Some(ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let main_prop_sha = main_prop_pkt["packet_sha256"]
+        .as_str()
+        .ok_or("mpsha")?
+        .to_string();
+
+    // P1-3 & P2-5: Missing evidence OR missing/malformed/impossible searched_at MUST fail closed.
+    let no_ev_art = write_isolated_review_artifact(
+        ws.path(),
+        "work/reviews/no-ev.json",
+        &json!({
+            "decision": "approve",
+            "target_id": main_prop_id,
+            "packet_sha256": main_prop_sha,
+            "reviewer_id": "sub-noev",
+            "subagent_id": "conv-noev",
+            "blocking_objections": [],
+            "findings": {"openness": {"outcome": "supported_open", "searched_at": "2026-12-18", "minimum": valid_min}}
+        }),
+    )?;
+    let no_ev_err = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": main_prop_id,
+                "kind": "proposal",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {
+                    "id": "sub-noev",
+                    "attestation_id": "isolated-same-family:noev",
+                    "isolated_subagent": {
+                        "host": "antigravity",
+                        "model_family": "google",
+                        "subagent_id": "conv-noev",
+                        "blind_packet_sha256": main_prop_sha,
+                        "artifact_path": "work/reviews/no-ev.json",
+                        "artifact_sha256": no_ev_art,
+                        "author_context_excluded": true
+                    }
+                },
+                "findings": {"openness": {"outcome": "supported_open", "searched_at": "2026-12-18", "minimum": valid_min}}
+            }),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-r3-noev"),
+            is_check: false,
+        },
+    )
+    .err()
+    .ok_or("missing evidence with minimum must fail")?;
+    assert!(
+        no_ev_err.to_string().contains("openness_evidence_mismatch"),
+        "expected openness_evidence_mismatch, got: {no_ev_err}"
+    );
+
+    for (idx, bad_date) in [
+        "not-a-date",
+        "2026-02-30",
+        "9999-99-99",
+        "2026-12-18T00:00:00Z",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let art_rel = format!("work/reviews/bad-date-{idx}.json");
+        let bad_openness = json!({
+            "outcome": "supported_open",
+            "searched_at": bad_date,
+            "evidence": [search_digest, reading_digest],
+            "minimum": valid_min
+        });
+        let art_sha = write_isolated_review_artifact(
+            ws.path(),
+            &art_rel,
+            &json!({
+                "decision": "approve",
+                "target_id": main_prop_id,
+                "packet_sha256": main_prop_sha,
+                "reviewer_id": format!("sub-bd-{idx}"),
+                "subagent_id": format!("conv-bd-{idx}"),
+                "blocking_objections": [],
+                "findings": {"openness": bad_openness}
+            }),
+        )?;
+        let date_err = execute_search_command(
+            &attack_root,
+            &SearchCommandRequest {
+                command: "review",
+                target: None,
+                spec: json!({
+                    "target_id": main_prop_id,
+                    "kind": "proposal",
+                    "decision": "approve",
+                    "blocking_objections": [],
+                    "reviewer": {
+                        "id": format!("sub-bd-{idx}"),
+                        "attestation_id": format!("isolated-same-family:bd-{idx}"),
+                        "isolated_subagent": {
+                            "host": "antigravity",
+                            "model_family": "google",
+                            "subagent_id": format!("conv-bd-{idx}"),
+                            "blind_packet_sha256": main_prop_sha,
+                            "artifact_path": art_rel,
+                            "artifact_sha256": art_sha,
+                            "author_context_excluded": true
+                        }
+                    },
+                    "findings": {"openness": bad_openness}
+                }),
+                workspace_root: Some(ws.path()),
+                expected_revision: Some(rev),
+                request_id: Some(&format!("req-r3-bd-{idx}")),
+                is_check: false,
+            },
+        )
+        .err()
+        .ok_or("invalid calendar searched_at must fail")?;
+        assert!(
+            date_err.to_string().contains("openness_search_date"),
+            "expected openness_search_date for '{bad_date}', got: {date_err}"
+        );
+    }
+
+    // Approve aux proposal (outcome-only), approve main proposal (carrying valid_openness with minimum),
+    // approve route-000001 (carrying valid_openness with minimum), admit aux, accept aux checkpoint (outcome-only),
+    // then test open-objective audit + complete blocking after source deferral!
+    let aux_prop_pkt = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some(&aux_prop_id),
+            spec: json!({}),
+            workspace_root: Some(ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    attest_workspace_review(
+        ws.path(),
+        &mut ws_rev,
+        WorkspaceAttestationInput {
+            asg_id: "asg-r3-aux-prop",
+            run_id: "run-r3-aux-prop",
+            target_id: &aux_prop_id,
+            review_role: "proposal",
+            packet: &aux_prop_pkt,
+            contract_digest: &contract_digest,
+            output: json!({"decision": "approve"}),
+        },
+    )?;
+    rev = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": aux_prop_id,
+                "kind": "proposal",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {"id": "rev-asg-r3-aux-prop", "attestation_id": "review-assignment:asg-r3-aux-prop"},
+                "findings": {"statement": "ok"}
+            }),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-r3-rv-aux-prop"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    let aux_adm = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "admit",
+            target: Some(&aux_prop_id),
+            spec: json!({}),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-r3-adm-aux"),
+            is_check: false,
+        },
+    )?;
+    rev = aux_adm["revision"].as_u64().ok_or("rev")?;
+    let aux_nid = aux_adm["result"]["node_id"]
+        .as_str()
+        .ok_or("aux_nid")?
+        .to_string();
+
+    // Approve route-000001 with valid_openness (verified-assignment) so route establishment carries minimum.
+    let route_pkt = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some(route_id),
+            spec: json!({}),
+            workspace_root: Some(ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    attest_workspace_review(
+        ws.path(),
+        &mut ws_rev,
+        WorkspaceAttestationInput {
+            asg_id: "asg-r3-route",
+            run_id: "run-r3-route",
+            target_id: route_id,
+            review_role: "result",
+            packet: &route_pkt,
+            contract_digest: &contract_digest,
+            output: json!({
+                "decision": "approve",
+                "findings": {"openness": valid_openness}
+            }),
+        },
+    )?;
+    rev = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": route_id,
+                "kind": "result",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {"id": "rev-asg-r3-route", "attestation_id": "review-assignment:asg-r3-route"},
+                "findings": {"openness": valid_openness}
+            }),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-r3-rv-route"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    // Checkpoint and accept aux (obligation-000002), without closing objective-000001 yet.
+    let aux_step = write_reviewed_step_evidence(&attack_root, "aux", "step-aux")?;
+    let aux_ckpt = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "checkpoint",
+            target: Some(&aux_nid),
+            spec: json!({
+                "kind": "proof",
+                "origin": {"kind": "external_result"},
+                "obligation_id": "obligation-000002",
+                "evidence_digests": [aux_step],
+                "intended_outcome": "proof",
+                "classification": "analytical",
+                "standard": "reviewed",
+                "claim": {
+                    "statement": "Auxiliary lemma P holds for all n >= 2.",
+                    "quantifiers": ["forall n >= 2"],
+                    "assumption_ids": ["A1"],
+                    "proof_policy": "reviewed",
+                    "scope": {"kind": "named", "name": "aux_lemma"}
+                }
+            }),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-r3-aux-ckpt"),
+            is_check: false,
+        },
+    )?;
+    rev = aux_ckpt["revision"].as_u64().ok_or("rev")?;
+    let aux_ckpt_id = aux_ckpt["result"]["checkpoint_id"]
+        .as_str()
+        .ok_or("aux_cid")?
+        .to_string();
+    let aux_ckpt_pkt = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some(&aux_ckpt_id),
+            spec: json!({}),
+            workspace_root: Some(ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    attest_workspace_review(
+        ws.path(),
+        &mut ws_rev,
+        WorkspaceAttestationInput {
+            asg_id: "asg-r3-aux-ckpt",
+            run_id: "run-r3-aux-ckpt",
+            target_id: &aux_ckpt_id,
+            review_role: "result",
+            packet: &aux_ckpt_pkt,
+            contract_digest: &contract_digest,
+            output: json!({
+                "decision": "approve",
+                "findings": {"openness": {"outcome": "supported_open"}}
+            }),
+        },
+    )?;
+    rev = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": aux_ckpt_id,
+                "kind": "result",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {"id": "rev-asg-r3-aux-ckpt", "attestation_id": "review-assignment:asg-r3-aux-ckpt"},
+                "findings": {"openness": {"outcome": "supported_open"}}
+            }),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-r3-rv-aux-ckpt"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    let aux_acc = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "accept",
+            target: Some(&aux_ckpt_id),
+            spec: json!({
+                "outcome": "proof",
+                "classification": "analytical",
+                "standard": "reviewed",
+                "dependency_ids": []
+            }),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-r3-acc-aux"),
+            is_check: false,
+        },
+    )?;
+    rev = aux_acc["revision"].as_u64().ok_or("rev")?;
+    let aux_acc_id = aux_acc["result"]["acceptance_id"]
+        .as_str()
+        .ok_or("aux_aid")?
+        .to_string();
+    // Record approving closure review (outcome-only!) BEFORE deferring source so ONLY route-000001 has minimum.
+    let cls_pkt = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    attest_workspace_review(
+        ws.path(),
+        &mut ws_rev,
+        WorkspaceAttestationInput {
+            asg_id: "asg-r3-cls",
+            run_id: "run-r3-cls",
+            target_id: "objective-000001",
+            review_role: "result",
+            packet: &cls_pkt,
+            contract_digest: &contract_digest,
+            output: json!({
+                "decision": "approve",
+                "findings": {"openness": {"outcome": "supported_open"}}
+            }),
+        },
+    )?;
+    rev = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": "objective-000001",
+                "kind": "result",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {"id": "rev-asg-r3-cls", "attestation_id": "review-assignment:asg-r3-cls"},
+                "findings": {"openness": {"outcome": "supported_open"}}
+            }),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-r3-rv-cls"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+
+    // Verify open-objective audit is clean BEFORE deferral.
+    let audit_before = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "audit",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    assert_eq!(audit_before["ok"], json!(true), "{audit_before}");
+
+    // Clone attack_root before deferring so we can also test complete-before-defer -> deliver-closure-after-defer.
+    let copy_for_delivery = ws.path().join("attack-r3-delivery");
+    fs::create_dir_all(&copy_for_delivery)?;
+    fs::create_dir_all(copy_for_delivery.join(".search"))?;
+    fs::create_dir_all(copy_for_delivery.join("aux/steps/step-aux"))?;
+    fs::copy(
+        attack_root.join(".search/tree.json"),
+        copy_for_delivery.join(".search/tree.json"),
+    )?;
+    let _ = write_reviewed_step_evidence(&copy_for_delivery, "aux", "step-aux")?;
+    let comp_before_defer = execute_search_command(
+        &copy_for_delivery,
+        &SearchCommandRequest {
+            command: "complete",
+            target: None,
+            spec: json!({
+                "outcome": "proof",
+                "acceptance_ids": [aux_acc_id],
+                "deliverables": ["proof.tex"]
+            }),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-r3-comp-ok"),
+            is_check: false,
+        },
+    )?;
+    let comp_rev = comp_before_defer["revision"].as_u64().ok_or("crev")?;
+
+    // Now defer arxiv:2601.00003v1 in ws!
+    let store_defer = ResearchStore::open(ws.path(), false)?;
+    let arts = store_defer.build_artifact_store();
+    let auth_ref = arts.put_bytes(b"owner deferral", "text/plain")?;
+    let ev_ref = arts.put_bytes(b"mirror unavailable", "text/plain")?;
+    let _ = defer_source(
+        ws.path(),
+        json!({
+            "id": "defer-r3",
+            "profile": "research",
+            "version_id": "arxiv:2601.00003v1",
+            "reason": "paywall_or_recheck",
+            "authorization": auth_ref,
+            "acquisition_evidence": [ev_ref],
+            "dependent_claims": ["c1"],
+            "continuing_work": ["c2"]
+        }),
+        ws_rev,
+        "req-defer-r3",
+    )?;
+
+    // P1-4a: Open objective (NO closure!) MUST fail `audit` with `openness_minimum_stale` because route-000001's review is stale!
+    let audit_open_after = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "audit",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    assert_eq!(audit_open_after["ok"], json!(false), "{audit_open_after}");
+    assert!(
+        audit_open_after["findings"]
+            .as_array()
+            .is_some_and(|arr| arr
+                .iter()
+                .any(|f| f["code"].as_str() == Some("openness_minimum_stale"))),
+        "open-objective audit must flag stale contributing route review: {audit_open_after}"
+    );
+
+    // P1-4b: `complete` MUST fail closed via revalidate_review_dependency on stale route-000001 review!
+    let comp_stale_err = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "complete",
+            target: None,
+            spec: json!({
+                "outcome": "proof",
+                "acceptance_ids": [aux_acc_id],
+                "deliverables": ["proof.tex"]
+            }),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-r3-comp-stale"),
+            is_check: false,
+        },
+    )
+    .err()
+    .ok_or("complete must reject stale contributing route openness.minimum")?;
+    assert!(
+        comp_stale_err.to_string().contains("reading_deferred"),
+        "expected reading_deferred blocking complete via route dependency, got: {comp_stale_err}"
+    );
+
+    // Sibling §13: `deliver-closure` on the previously completed copy MUST ALSO fail closed against the deferred destination store!
+    let deliver_stale_err = execute_search_command(
+        &copy_for_delivery,
+        &SearchCommandRequest {
+            command: "deliver-closure",
+            target: None,
+            spec: json!({"workspace": ws.path().display().to_string()}),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(comp_rev),
+            request_id: Some("req-r3-deliver-stale"),
+            is_check: false,
+        },
+    )
+    .err()
+    .ok_or(
+        "deliver-closure must reject stale contributing openness.minimum in destination store",
+    )?;
+    assert!(
+        deliver_stale_err.to_string().contains("reading_deferred"),
+        "expected reading_deferred on deliver-closure, got: {deliver_stale_err}"
+    );
+
+    // P1-4c: Proposal-review dependency revalidation at `complete` MUST also reject a stale proposal openness.minimum!
+    let prop_ws = tempdir()?;
+    let mut prop_ws_rev = init_workspace_with_verified_route(prop_ws.path())?;
+    let p_paper = prop_ws.path().join("work/paper-p.txt");
+    fs::create_dir_all(prop_ws.path().join("work"))?;
+    fs::write(&p_paper, "Theorem 1: Q(n) >= 2 remains open.\n")?;
+    let p_imp = import_fulltext_file(
+        prop_ws.path(),
+        "arxiv:2601.00004v1",
+        &p_paper,
+        &FulltextOrigin {
+            saved_by: "tester".to_string(),
+            obtained_from: "https://arxiv.org/abs/2601.00004v1".to_string(),
+            obtained_at: "2026-12-18T00:00:00Z".to_string(),
+            statement: "prior art text p".to_string(),
+        },
+        "imp-p",
+        prop_ws_rev,
+    )?;
+    prop_ws_rev = p_imp["revision"].as_u64().ok_or("rev")?;
+    let p_sid = p_imp["result"]["id"].as_str().ok_or("sid")?.to_string();
+    let p_art = p_imp["result"]["text"].clone();
+    let p_rd = record_reading(
+        prop_ws.path(),
+        json!({
+            "id": "read-p",
+            "version_id": "arxiv:2601.00004v1",
+            "source_id": p_sid,
+            "depth": "fulltext",
+            "note": "Read fulltext confirming Q(n) >= 2 remains open.",
+            "notes": seven_notes,
+            "inspections": [{
+                "kind": "fulltext",
+                "link": {
+                    "version_id": "arxiv:2601.00004v1",
+                    "source_id": p_sid,
+                    "artifact": p_art
+                },
+                "excerpt": "Q(n) >= 2 remains open"
+            }]
+        }),
+        prop_ws_rev,
+        "rd-p",
+    )?;
+    prop_ws_rev = p_rd["revision"].as_u64().ok_or("rev")?;
+    let p_srch = record_literature_search(
+        prop_ws.path(),
+        json!({
+            "id": "search-p",
+            "profile": "research",
+            "purpose": "direct",
+            "question": CLAIM_STATEMENT,
+            "queries": [CLAIM_STATEMENT],
+            "responses": [],
+            "captured_at": "2026-12-18T00:00:00Z",
+            "coverage": [{"query": CLAIM_STATEMENT, "kind": "complete", "inspected_count": 1}],
+            "found_work_ids": ["arxiv:2601.00004v1"],
+            "verdict": "novel-confirmed",
+            "cited_work_ids": ["arxiv:2601.00004v1"],
+            "impact": "Confirms open.",
+            "dispositions": {"arxiv:2601.00004v1": "relevant"},
+            "gaps": []
+        }),
+        prop_ws_rev,
+        "srch-p",
+    )?;
+    prop_ws_rev = p_srch["revision"].as_u64().ok_or("rev")?;
+    let p_snap = ResearchStore::open(prop_ws.path(), false)?.load_snapshot()?;
+    let p_sdig = p_snap.records["literature_search"]["search-p"]
+        .digest
+        .clone();
+    let p_rdig = p_snap.records["reading"]["read-p"].digest.clone();
+    let p_openness = json!({
+        "outcome": "supported_open",
+        "searched_at": "2026-12-18",
+        "evidence": [p_sdig, p_rdig],
+        "minimum": {
+            "schema_version": 2,
+            "statement": CLAIM_STATEMENT,
+            "neighbours": [],
+            "searches": [{"formulation": CLAIM_STATEMENT, "search_digest": p_sdig}],
+            "reading_digests": [p_rdig],
+            "settling_work_id": null
+        }
+    });
+    let p_atk = prop_ws.path().join("attack-p");
+    let p_init = execute_search_command(
+        &p_atk,
+        &SearchCommandRequest {
+            command: "init",
+            target: None,
+            spec: build_contract("main"),
+            workspace_root: Some(prop_ws.path()),
+            expected_revision: Some(0),
+            request_id: Some("req-p-init"),
+            is_check: false,
+        },
+    )?;
+    let mut p_rev = p_init["revision"].as_u64().ok_or("rev")?;
+    let p_cd = p_init["result"]["contract_digest"]
+        .as_str()
+        .ok_or("cd")?
+        .to_string();
+    p_rev = execute_search_command(
+        &p_atk,
+        &SearchCommandRequest {
+            command: "focus",
+            target: None,
+            spec: json!({"session_id": "antigravity:p", "focus_request_id": "foc-p"}),
+            workspace_root: Some(prop_ws.path()),
+            expected_revision: Some(p_rev),
+            request_id: Some("req-p-foc"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    let p_prop = execute_search_command(
+        &p_atk,
+        &SearchCommandRequest {
+            command: "propose",
+            target: None,
+            spec: build_proposal("analytic", "main"),
+            workspace_root: Some(prop_ws.path()),
+            expected_revision: Some(p_rev),
+            request_id: Some("req-p-prop"),
+            is_check: false,
+        },
+    )?;
+    p_rev = p_prop["revision"].as_u64().ok_or("rev")?;
+    let p_prop_id = p_prop["result"]["proposal_id"]
+        .as_str()
+        .ok_or("pid")?
+        .to_string();
+    let p_prop_pkt = execute_search_command(
+        &p_atk,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some(&p_prop_id),
+            spec: json!({}),
+            workspace_root: Some(prop_ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let p_prop_sha = p_prop_pkt["packet_sha256"]
+        .as_str()
+        .ok_or("psha")?
+        .to_string();
+    let p_prop_art = write_isolated_review_artifact(
+        prop_ws.path(),
+        "work/reviews/prop-min.json",
+        &json!({
+            "decision": "approve",
+            "target_id": p_prop_id,
+            "objective_id": "objective-000001",
+            "contract_digest": p_cd,
+            "packet_sha256": p_prop_sha,
+            "reviewer_id": "sub-pmin",
+            "subagent_id": "conv-pmin",
+            "blocking_objections": [],
+            "findings": {"openness": p_openness}
+        }),
+    )?;
+    p_rev = execute_search_command(
+        &p_atk,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": p_prop_id,
+                "kind": "proposal",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {
+                    "id": "sub-pmin",
+                    "attestation_id": "isolated-same-family:pmin",
+                    "isolated_subagent": {
+                        "host": "antigravity",
+                        "model_family": "google",
+                        "subagent_id": "conv-pmin",
+                        "blind_packet_sha256": p_prop_sha,
+                        "artifact_path": "work/reviews/prop-min.json",
+                        "artifact_sha256": p_prop_art,
+                        "author_context_excluded": true
+                    }
+                },
+                "findings": {"openness": p_openness}
+            }),
+            workspace_root: Some(prop_ws.path()),
+            expected_revision: Some(p_rev),
+            request_id: Some("req-p-rv-prop"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    let p_adm = execute_search_command(
+        &p_atk,
+        &SearchCommandRequest {
+            command: "admit",
+            target: Some(&p_prop_id),
+            spec: json!({}),
+            workspace_root: Some(prop_ws.path()),
+            expected_revision: Some(p_rev),
+            request_id: Some("req-p-adm"),
+            is_check: false,
+        },
+    )?;
+    p_rev = p_adm["revision"].as_u64().ok_or("rev")?;
+    let p_nid = p_adm["result"]["node_id"]
+        .as_str()
+        .ok_or("nid")?
+        .to_string();
+    let p_step = write_reviewed_step_evidence(&p_atk, "main", "step-1")?;
+    let p_ckpt = execute_search_command(
+        &p_atk,
+        &SearchCommandRequest {
+            command: "checkpoint",
+            target: Some(&p_nid),
+            spec: json!({
+                "kind": "proof",
+                "origin": {"kind": "external_result"},
+                "obligation_id": "obligation-000001",
+                "evidence_digests": [p_step],
+                "intended_outcome": "proof",
+                "classification": "analytical",
+                "standard": "reviewed",
+                "claim": build_contract("main")["original_claim"]
+            }),
+            workspace_root: Some(prop_ws.path()),
+            expected_revision: Some(p_rev),
+            request_id: Some("req-p-ckpt"),
+            is_check: false,
+        },
+    )?;
+    p_rev = p_ckpt["revision"].as_u64().ok_or("rev")?;
+    let p_cid = p_ckpt["result"]["checkpoint_id"]
+        .as_str()
+        .ok_or("cid")?
+        .to_string();
+    let p_cpkt = execute_search_command(
+        &p_atk,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some(&p_cid),
+            spec: json!({}),
+            workspace_root: Some(prop_ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let p_csha = p_cpkt["packet_sha256"].as_str().ok_or("csha")?.to_string();
+    let p_cart = write_isolated_review_artifact(
+        prop_ws.path(),
+        "work/reviews/p-ckpt.json",
+        &json!({
+            "decision": "approve",
+            "target_id": p_cid,
+            "objective_id": "objective-000001",
+            "contract_digest": p_cd,
+            "packet_sha256": p_csha,
+            "reviewer_id": "sub-pckpt",
+            "subagent_id": "conv-pckpt",
+            "blocking_objections": [],
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+    )?;
+    p_rev = execute_search_command(
+        &p_atk,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": p_cid,
+                "kind": "result",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {
+                    "id": "sub-pckpt",
+                    "attestation_id": "isolated-same-family:pckpt",
+                    "isolated_subagent": {
+                        "host": "antigravity",
+                        "model_family": "google",
+                        "subagent_id": "conv-pckpt",
+                        "blind_packet_sha256": p_csha,
+                        "artifact_path": "work/reviews/p-ckpt.json",
+                        "artifact_sha256": p_cart,
+                        "author_context_excluded": true
+                    }
+                },
+                "findings": {"openness": {"outcome": "supported_open"}}
+            }),
+            workspace_root: Some(prop_ws.path()),
+            expected_revision: Some(p_rev),
+            request_id: Some("req-p-rv-ckpt"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    let p_acc = execute_search_command(
+        &p_atk,
+        &SearchCommandRequest {
+            command: "accept",
+            target: Some(&p_cid),
+            spec: json!({
+                "outcome": "proof",
+                "classification": "analytical",
+                "standard": "reviewed",
+                "dependency_ids": []
+            }),
+            workspace_root: Some(prop_ws.path()),
+            expected_revision: Some(p_rev),
+            request_id: Some("req-p-acc"),
+            is_check: false,
+        },
+    )?;
+    p_rev = p_acc["revision"].as_u64().ok_or("rev")?;
+    let p_aid = p_acc["result"]["acceptance_id"]
+        .as_str()
+        .ok_or("aid")?
+        .to_string();
+    let p_clspkt = execute_search_command(
+        &p_atk,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(prop_ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let p_clssha = p_clspkt["packet_sha256"]
+        .as_str()
+        .ok_or("clssha")?
+        .to_string();
+    let p_clsart = write_isolated_review_artifact(
+        prop_ws.path(),
+        "work/reviews/p-cls.json",
+        &json!({
+            "decision": "approve",
+            "target_id": "objective-000001",
+            "objective_id": "objective-000001",
+            "contract_digest": p_cd,
+            "packet_sha256": p_clssha,
+            "reviewer_id": "sub-pcls",
+            "subagent_id": "conv-pcls",
+            "blocking_objections": [],
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+    )?;
+    p_rev = execute_search_command(
+        &p_atk,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": "objective-000001",
+                "kind": "result",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {
+                    "id": "sub-pcls",
+                    "attestation_id": "isolated-same-family:pcls",
+                    "isolated_subagent": {
+                        "host": "antigravity",
+                        "model_family": "google",
+                        "subagent_id": "conv-pcls",
+                        "blind_packet_sha256": p_clssha,
+                        "artifact_path": "work/reviews/p-cls.json",
+                        "artifact_sha256": p_clsart,
+                        "author_context_excluded": true
+                    }
+                },
+                "findings": {"openness": {"outcome": "supported_open"}}
+            }),
+            workspace_root: Some(prop_ws.path()),
+            expected_revision: Some(p_rev),
+            request_id: Some("req-p-rv-cls"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    // Defer arxiv:2601.00004v1 so ONLY the contributing proposal review's openness.minimum becomes stale.
+    let p_store = ResearchStore::open(prop_ws.path(), false)?;
+    let p_arts = p_store.build_artifact_store();
+    let p_auth = p_arts.put_bytes(b"owner deferral", "text/plain")?;
+    let p_ev = p_arts.put_bytes(b"mirror unavailable", "text/plain")?;
+    let _ = defer_source(
+        prop_ws.path(),
+        json!({
+            "id": "defer-p",
+            "profile": "research",
+            "version_id": "arxiv:2601.00004v1",
+            "reason": "paywall_or_recheck",
+            "authorization": p_auth,
+            "acquisition_evidence": [p_ev],
+            "dependent_claims": ["c1"],
+            "continuing_work": ["c2"]
+        }),
+        prop_ws_rev,
+        "req-defer-p",
+    )?;
+    let p_comp_err = execute_search_command(
+        &p_atk,
+        &SearchCommandRequest {
+            command: "complete",
+            target: None,
+            spec: json!({
+                "outcome": "proof",
+                "acceptance_ids": [p_aid],
+                "deliverables": ["proof.tex"]
+            }),
+            workspace_root: Some(prop_ws.path()),
+            expected_revision: Some(p_rev),
+            request_id: Some("req-p-comp-stale"),
+            is_check: false,
+        },
+    )
+    .err()
+    .ok_or("complete must reject stale contributing proposal openness.minimum")?;
+    assert!(
+        p_comp_err.to_string().contains("reading_deferred"),
+        "expected reading_deferred via proposal dependency, got: {p_comp_err}"
     );
     Ok(())
 }

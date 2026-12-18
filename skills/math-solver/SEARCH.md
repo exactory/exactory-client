@@ -1147,11 +1147,15 @@ The controller verifies the confined workspace artifact bytes against
 `blind_packet_sha256`, `reviewer_id`, `subagent_id`, `decision`,
 `blocking_objections`, checkpoint `objective_id` and `contract_digest`,
 `findings.openness`, and (when `minimum` is present on either side)
-bidirectionally binds `findings.openness` (`minimum`, `evidence`,
-`searched_at`, `statement_digest`, `coverage`, `reason`) to the referee output
-and validates it against the associated workspace store (resolved via
-`spec.workspace` or ancestor discovery) at review, accept, complete, and audit.
-It refuses artifact reuse across reviews and requires distinct `subagent_id`
+bidirectionally binds `findings.openness` (`minimum`, required `evidence`,
+required strict `YYYY-MM-DD` `searched_at`, `statement_digest`, `coverage`,
+`reason`) to the referee output and validates it on the store side against the
+associated workspace store (resolved via one authoritative lookup that rejects
+conflicting `--workspace-root` and `spec.workspace` paths with
+`workspace_conflict`, falling back to ancestor discovery) at review, accept,
+complete (including contributing route and proposal reviews), audit (across all
+active contributing reviews on open and closed objectives), and Option B
+delivery. It refuses artifact reuse across reviews and requires distinct `subagent_id`
 values on standalone proposals. Stored reviews carry
 `standing: "isolated_same_family_review"`,
 `independence_standing: "single_family_degraded"`,
@@ -1161,8 +1165,11 @@ values on standalone proposals. Stored reviews carry
 `search status` exposes `review_standings` with counts by provenance
 (`verified_assignment`, `isolated_same_family_review`,
 `local_unattested_review`), per-independence counts, `closure_review_standing`
-(including `openness_minimum_verified`), and `supporting_reviews_standing`
-separately. `SEARCH_TREE.md` and `final/math/SUMMARY.md` render
+(including derived `openness_minimum_standing`: `store_validated_current`,
+`stale_against_live_store`, `store_validated_at_admission_store_unavailable`,
+`unvalidated_historical_minimum`, or `omitted`), and
+`supporting_reviews_standing` separately. `SEARCH_TREE.md` and
+`final/math/SUMMARY.md` render
 `## Review Standing` and `## Acceptances` with explicit non-instrumented
 subagent provenance (`host`, `model_family`, `subagent_id`). Calling
 `search review-packet` without a positional target exports the objective closure

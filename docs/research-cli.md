@@ -5100,28 +5100,40 @@ subagent reviews `isolated-same-family:<id>`), whenever `findings.openness.minim
 is present on either the submission or the verified referee output, the entire
 `findings.openness` binding (`outcome`, `minimum`, `evidence`, `searched_at`,
 `statement_digest`, `coverage`, `reason`) is bound bidirectionally by canonical
-JSON digest to the verified referee output and validated through the shared
-`openness` store validator (`validate_openness_minimum`, `settling_work_id`
-consistency, authoritative target claim statement match across checkpoints,
-proposals, routes via `route.conclusion`, nodes, and objectives, ancestor-aware
-associated store lookup via `spec.workspace` or parent discovery, gap checks,
-`evidence` digest binding, `searched_at` date ordering, and
-`openness_beta_venue_deferred` checks). The same live store check runs again at
-`search accept`, `search complete` (for both closure and contributing acceptance
-reviews), and `search audit` (emitting `openness_minimum_stale` findings if
-later store deferrals or gaps invalidate a bound minimum), while replay of
-pre-0.95.2 `tree.json` events stays backward compatible. Problem-store
+JSON digest to the verified referee output and validated on the store side
+through the shared `openness` validator (`validate_openness_minimum`,
+`settling_work_id` consistency, authoritative target claim statement match
+across checkpoints, proposals, routes via `route.conclusion`, nodes, and
+objectives, one authoritative workspace store lookup that rejects conflicting
+`--workspace-root` and `spec.workspace` paths with `workspace_conflict` and
+shares one pinned snapshot with attestation resolution, mandatory `evidence`
+digest binding, mandatory strict calendar `YYYY-MM-DD` `searched_at` ordering,
+gap checks, and `openness_beta_venue_deferred` checks). Note that native
+`math search review-packet` does not yet embed `openness_minimum` into packets,
+so this check verifies store-side validity and referee-output equality rather
+than packet-delivery attestation. The same live store check runs again at
+`search accept`, `search complete` (for closure, contributing acceptances,
+contributing route reviews, and contributing proposal reviews), `search audit`
+(across all active contributing reviews on both open and closed objectives,
+emitting `openness_minimum_stale` findings if later store deferrals or gaps
+invalidate a bound minimum), and Option B `deliver-attempt` / `deliver-closure`
+against the pinned destination store snapshot, while replay of pre-0.95.2
+`tree.json` events stays backward compatible. Problem-store
 `exactory problem openness` records continue to require a schema-2 or schema-3
 `OpennessMinimum` unconditionally; native `math-solver` objectives without a
-bound `minimum` remain supported and report `openness_minimum_verified: false`
-on `closure_review_standing`. Calling `exactory math search review-packet` with
-no positional target exports the objective closure review packet with
+bound `minimum` remain supported and report `openness_minimum_standing: "omitted"`
+on `closure_review_standing` (validated closures report
+`store_validated_current`, `stale_against_live_store`, or
+`store_validated_at_admission_store_unavailable`, while historical pre-0.95.2
+closures lacking an admission validation receipt report
+`unvalidated_historical_minimum`). Calling `exactory math search review-packet`
+with no positional target exports the objective closure review packet with
 `target_id` and `subject_envelope.target_id` normalized to `objective_id`.
 
 `exactory math search status` reports `review_standings` (counts across
 `verified_assignment`, `isolated_same_family_review`, and
 `local_unattested_review`, plus `by_independence_standing`,
-`closure_review_standing` with `openness_minimum_verified`, and
+`closure_review_standing` with `openness_minimum_standing`, and
 `supporting_reviews_standing` kept distinct), while
 `exactory math search guard-status` stays minimal for lifecycle hooks.
 `SEARCH_TREE.md` and `final/math/SUMMARY.md` render `## Review Standing`,

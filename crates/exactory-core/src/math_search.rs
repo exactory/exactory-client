@@ -53,6 +53,13 @@ pub const MAX_NATIVE_NESTING_DEPTH: usize = 32;
 pub const STANDING_LOCAL_UNATTESTED_REVIEW: &str = "local_unattested_review";
 pub const STANDING_ISOLATED_SAME_FAMILY_REVIEW: &str = "isolated_same_family_review";
 pub const STANDING_VERIFIED_ASSIGNMENT: &str = "verified_assignment";
+const OPENNESS_MINIMUM_STANDING_STORE_VALIDATED_AT_ADMISSION: &str = "store_validated_at_admission";
+const OPENNESS_MINIMUM_STANDING_STORE_VALIDATED_CURRENT: &str = "store_validated_current";
+const OPENNESS_MINIMUM_STANDING_STALE_LIVE_STORE: &str = "stale_against_live_store";
+const OPENNESS_MINIMUM_STANDING_STORE_UNAVAILABLE: &str =
+    "store_validated_at_admission_store_unavailable";
+const OPENNESS_MINIMUM_STANDING_UNVALIDATED_HISTORICAL: &str = "unvalidated_historical_minimum";
+const OPENNESS_MINIMUM_STANDING_OMITTED: &str = "omitted";
 const PIVOT_LITERATURE_CHECK_FIELD_NAME: &str = "literature_pivot_check";
 const PIVOT_LITERATURE_CHECK_STATUSES: &[&str] = &["executed", "skipped"];
 const PIVOT_LITERATURE_CHECK_TRIGGERS: &[&str] =
@@ -110,6 +117,7 @@ const RESERVED_EXTERNAL_SPEC_KEYS: &[&str] = &[
     "attestation_invocation_id",
     "provenance",
     "isolated_subagent_verified",
+    "openness_minimum_standing",
 ];
 const DELIVERY_ATTEMPT_INTEGRITY_ID: &str = "filesystem-audit:deliver-attempt";
 const DELIVERY_CLOSURE_INTEGRITY_ID: &str = "filesystem-audit:deliver-closure";
@@ -231,6 +239,7 @@ const COMPLETE_ADMISSION_FIELD_KEYS: &[&str] = &[
     "standing",
     "provenance",
     "isolated_subagent_verified",
+    "openness_minimum_standing",
 ];
 const REVIEW_ADMISSION_FIELD_KEYS: &[&str] = &[
     "standing",
@@ -242,6 +251,7 @@ const REVIEW_ADMISSION_FIELD_KEYS: &[&str] = &[
     "reviewed_packet_sha256",
     "provenance",
     "isolated_subagent_verified",
+    "openness_minimum_standing",
 ];
 const HANDOFF_ADMISSION_FIELD_KEYS: &[&str] =
     &["handoff_sha256", "handoff_size", "verified_scripts"];
@@ -23329,7 +23339,51 @@ fn extract_isolated_subagent_summary(
     }))
 }
 
-fn summarize_review_standings(state: &ControllerState) -> Value {
+fn resolve_closure_openness_minimum_standing(
+    state: &ControllerState,
+    closure: &Value,
+    review_val: Option<&Value>,
+    live_store_snap: Option<&StoreSnapshot>,
+) -> &'static str {
+    let has_admission_receipt = closure
+        .get("openness_minimum_standing")
+        .and_then(Value::as_str)
+        == Some(OPENNESS_MINIMUM_STANDING_STORE_VALIDATED_AT_ADMISSION)
+        || review_val
+            .and_then(|rv| rv.get("openness_minimum_standing"))
+            .and_then(Value::as_str)
+            == Some(OPENNESS_MINIMUM_STANDING_STORE_VALIDATED_AT_ADMISSION);
+    let has_minimum_obj = review_val
+        .and_then(|rv| rv.pointer("/findings/openness/minimum"))
+        .or_else(|| closure.pointer("/openness/minimum"))
+        .is_some_and(Value::is_object);
+    if !has_minimum_obj {
+        return OPENNESS_MINIMUM_STANDING_OMITTED;
+    }
+    if !has_admission_receipt {
+        return OPENNESS_MINIMUM_STANDING_UNVALIDATED_HISTORICAL;
+    }
+    let Some(snap) = live_store_snap else {
+        return OPENNESS_MINIMUM_STANDING_STORE_UNAVAILABLE;
+    };
+    let Some(rv) = review_val else {
+        return OPENNESS_MINIMUM_STANDING_STALE_LIVE_STORE;
+    };
+    match validate_review_openness_against_context(
+        state,
+        rv,
+        state.objective_id.as_str(),
+        Some(snap),
+    ) {
+        Ok(true) => OPENNESS_MINIMUM_STANDING_STORE_VALIDATED_CURRENT,
+        _ => OPENNESS_MINIMUM_STANDING_STALE_LIVE_STORE,
+    }
+}
+
+fn summarize_review_standings(
+    state: &ControllerState,
+    live_store_snap: Option<&StoreSnapshot>,
+) -> Value {
     let mut verified_count = 0u64;
     let mut isolated_count = 0u64;
     let mut local_count = 0u64;
@@ -23364,17 +23418,15 @@ fn summarize_review_standings(state: &ControllerState) -> Value {
         let iso_summary = review_val
             .and_then(|rv| extract_isolated_subagent_summary(rv, Some(closure)))
             .or_else(|| extract_isolated_subagent_summary(closure, None));
-        let has_openness_minimum = review_val
-            .and_then(|rv| rv.pointer("/findings/openness/minimum"))
-            .or_else(|| closure.pointer("/openness/minimum"))
-            .is_some_and(Value::is_object);
+        let openness_minimum_standing =
+            resolve_closure_openness_minimum_standing(state, closure, review_val, live_store_snap);
         closure_review_id = rid.clone();
         let mut obj = json!({
             "review_id": rid,
             "standing": standing,
             "independence_standing": independence,
             "isolation_assurance_tier": isolation_tier,
-            "openness_minimum_verified": has_openness_minimum,
+            "openness_minimum_standing": openness_minimum_standing,
         });
         if let (Some(iso), Some(map)) = (iso_summary, obj.as_object_mut()) {
             map.insert("isolated_subagent".into(), iso);
@@ -23473,8 +23525,12 @@ fn summarize_review_standings(state: &ControllerState) -> Value {
     })
 }
 
-fn append_review_standing_and_pivot_markdown(md: &mut String, state: &ControllerState) {
-    let standings = summarize_review_standings(state);
+fn append_review_standing_and_pivot_markdown(
+    md: &mut String,
+    state: &ControllerState,
+    live_store_snap: Option<&StoreSnapshot>,
+) {
+    let standings = summarize_review_standings(state, live_store_snap);
     md.push_str("\n## Review Standing\n\n");
     md.push_str(&format!(
         "- Verified external assignments (`{STANDING_VERIFIED_ASSIGNMENT}`): `{}`\n",
@@ -23525,15 +23581,10 @@ fn append_review_standing_and_pivot_markdown(md: &mut String, state: &Controller
         {
             suffix = format!(" (isolation_tier: `{tier}`)");
         }
-        let min_label = if cls
-            .get("openness_minimum_verified")
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
-            "verified"
-        } else {
-            "omitted"
-        };
+        let min_label = cls
+            .get("openness_minimum_standing")
+            .and_then(Value::as_str)
+            .unwrap_or(OPENNESS_MINIMUM_STANDING_OMITTED);
         md.push_str(&format!(
             "- Closure review standing: `{cls_standing}` (independence: `{cls_ind}`, review: `{cls_rid}`, openness_minimum: `{min_label}`){suffix}\n"
         ));
@@ -23644,6 +23695,7 @@ fn render_search_views(
     attack_root: &Path,
     workspace_root: &Path,
     state: &ControllerState,
+    live_store_snap: Option<&StoreSnapshot>,
 ) -> CoreResult<Value> {
     let mut md = format!(
         "# Search Tree (`{}`)\n\n- Proof status: `{}`\n- Execution status: `{}`\n- Revision: `{}`\n- Moves used: `{}`\n- Runs used: `{}`\n\n## Nodes\n\n",
@@ -23820,7 +23872,7 @@ fn render_search_views(
         }
     }
 
-    append_review_standing_and_pivot_markdown(&mut md, state);
+    append_review_standing_and_pivot_markdown(&mut md, state, live_store_snap);
 
     let tree_md_path = attack_root.join("SEARCH_TREE.md");
     write_atomic_bytes(&tree_md_path, md.as_bytes(), false)?;
@@ -24444,6 +24496,7 @@ struct VerifiedDeliveredRouteReview {
 fn verify_delivery_lineage_provenance(
     state: &ControllerState,
     resolver: &dyn AttestationResolver,
+    destination_snap: &StoreSnapshot,
     scope: &DeliveryVerificationScope<'_>,
     scoped_acceptance_ids: &BTreeSet<String>,
 ) -> CoreResult<BTreeMap<String, VerifiedDeliveredRouteReview>> {
@@ -24566,6 +24619,8 @@ fn verify_delivery_lineage_provenance(
                 "attestation_drift: proposal '{prop_id}' review '{rev_id}': {detail}"
             )));
         }
+        let _ =
+            validate_review_openness_against_context(state, rv, &prop_id, Some(destination_snap))?;
     }
     let mut verified_route_reviews: BTreeMap<String, VerifiedDeliveredRouteReview> =
         BTreeMap::new();
@@ -24607,6 +24662,8 @@ fn verify_delivery_lineage_provenance(
                 "attestation_drift: route '{route_id}' review '{rev_id}': {detail}"
             )));
         }
+        let _ =
+            validate_review_openness_against_context(state, rv, &route_id, Some(destination_snap))?;
         let route_label = format!("route '{route_id}' review '{rev_id}'");
         resolver.verify_target_result_approval_chronology(&TargetResultChronologyInput {
             objective_id: state.objective_id.as_str(),
@@ -24670,13 +24727,19 @@ fn verify_accepted_attestations(
     attack_root: &Path,
     state: &ControllerState,
     resolver: &dyn AttestationResolver,
+    destination_snap: &StoreSnapshot,
     scope: &DeliveryVerificationScope<'_>,
     witness_mode: WitnessEligibilityMode,
     verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<VerifiedDeliveryLineage> {
     let scoped_acceptance_ids = collect_scoped_acceptance_ids(state, scope, witness_mode)?;
-    let verified_route_reviews =
-        verify_delivery_lineage_provenance(state, resolver, scope, &scoped_acceptance_ids)?;
+    let verified_route_reviews = verify_delivery_lineage_provenance(
+        state,
+        resolver,
+        destination_snap,
+        scope,
+        &scoped_acceptance_ids,
+    )?;
     let closure_witness_policies = match scope {
         DeliveryVerificationScope::ActiveClosure(closure) => {
             validate_active_closure_witness(state, closure)?.acceptance_policies
@@ -24752,6 +24815,12 @@ fn verify_accepted_attestations(
             &format!("acceptance '{acc_id}'"),
         )?;
         verify_persisted_acceptance_attestation_details(acc_id, acc, &verified, is_v2)?;
+        let _ = validate_review_openness_against_context(
+            state,
+            review,
+            checkpoint_id,
+            Some(destination_snap),
+        )?;
         if matches!(scope, DeliveryVerificationScope::ActiveClosure(_)) {
             resolver.verify_checkpoint_approval_chronology(&CheckpointChronologyInput {
                 objective_id: state.objective_id.as_str(),
@@ -24869,6 +24938,12 @@ fn verify_accepted_attestations(
                 "attestation_drift: closure: {detail}"
             )));
         }
+        let _ = validate_review_openness_against_context(
+            state,
+            review,
+            state.objective_id.as_str(),
+            Some(destination_snap),
+        )?;
         resolver.verify_target_result_approval_chronology(&TargetResultChronologyInput {
             objective_id: state.objective_id.as_str(),
             contract_digest: state.contract_digest.as_str(),
@@ -25159,6 +25234,7 @@ fn deliver_attempt_records(
             attack_root,
             state,
             &resolver,
+            &snap,
             &DeliveryVerificationScope::AllAttempt,
             delivery_witness_mode,
             verifier_dir_opt,
@@ -25656,6 +25732,7 @@ fn deliver_closure_record(
             attack_root,
             state,
             &resolver,
+            &snap,
             &DeliveryVerificationScope::ActiveClosure(closure),
             closure_witness_mode,
             verifier_dir_opt,
@@ -26376,7 +26453,8 @@ fn build_audit_report(
         }
         active_accepted_ids.insert(acc_id.clone());
         if let Some(rev_id) = acc
-            .pointer("/review/id")
+            .get("review_id")
+            .or_else(|| acc.pointer("/review/id"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -26392,20 +26470,28 @@ fn build_audit_report(
             route.get("status").and_then(Value::as_str),
             Some("established" | "accepted")
         );
-        if is_active_route
-            && route.pointer("/establishment/kind").and_then(Value::as_str) == Some("route_review")
-            && let Some(rev_id) = route
-                .pointer("/establishment/review_id")
+        if is_active_route {
+            let est_kind = route.pointer("/establishment/kind").and_then(Value::as_str);
+            let rev_id_opt = if est_kind == Some("route_review") {
+                route.pointer("/establishment/review_id")
+            } else if est_kind.is_none() {
+                route.get("review_id")
+            } else {
+                None
+            };
+            if let Some(rev_id) = rev_id_opt
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-        {
-            active_contributing_review_ids.insert(rev_id.to_string());
+            {
+                active_contributing_review_ids.insert(rev_id.to_string());
+            }
         }
     }
     if let Some(closure) = resolve_active_closure(state)
         && let Some(rev_id) = closure
-            .pointer("/review/id")
+            .get("closure_review_id")
+            .or_else(|| closure.pointer("/review/id"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -26471,6 +26557,20 @@ fn build_audit_report(
             state,
             resolver,
         );
+        if active_contributing_review_ids.contains(review_id.as_str())
+            && let Err(err) = validate_review_openness_against_context(
+                state,
+                review,
+                target_id,
+                associated_store_snap,
+            )
+        {
+            findings.push(json!({
+                "code": "openness_minimum_stale",
+                "record_id": review_id,
+                "detail": err.to_string(),
+            }));
+        }
     }
 
     let all_acceptance_ids: BTreeSet<String> = state.acceptances.keys().cloned().collect();
@@ -26528,6 +26628,33 @@ fn build_audit_report(
             resolver,
         );
 
+        if is_accepted && let Some(acc_rev) = acc.get("review") {
+            let embedded_rev_id = acc
+                .get("review_id")
+                .or_else(|| acc_rev.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let already_checked_identical = embedded_rev_id
+                .and_then(|rid| state.reviews.get(rid))
+                .is_some_and(|rv| {
+                    rv.pointer("/findings/openness") == acc_rev.pointer("/findings/openness")
+                });
+            if !already_checked_identical
+                && let Err(err) = validate_review_openness_against_context(
+                    state,
+                    acc_rev,
+                    checkpoint_id,
+                    associated_store_snap,
+                )
+            {
+                findings.push(json!({
+                    "code": "openness_minimum_stale",
+                    "record_id": acc_id,
+                    "detail": err.to_string(),
+                }));
+            }
+        }
         let has_non_empty_digests = acc
             .get("evidence_digests")
             .is_some_and(|v| v.as_array().is_some_and(|arr| !arr.is_empty()));
@@ -26636,19 +26763,32 @@ fn build_audit_report(
 
     if let Some(closure) = resolve_active_closure(state) {
         let is_v2_cls = state.closure_policy_version.unwrap_or(1) >= SEARCH_EVENT_POLICY_VERSION_V2;
-        if let Some(cls_rev) = closure.get("review")
-            && let Err(err) = validate_review_openness_against_context(
-                state,
-                cls_rev,
-                state.objective_id.as_str(),
-                associated_store_snap,
-            )
-        {
-            findings.push(json!({
-                "code": "openness_minimum_stale",
-                "record_id": state.objective_id,
-                "detail": err.to_string(),
-            }));
+        if let Some(cls_rev) = closure.get("review") {
+            let embedded_cls_rev_id = closure
+                .get("closure_review_id")
+                .or_else(|| cls_rev.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let already_checked_identical = embedded_cls_rev_id
+                .and_then(|rid| state.reviews.get(rid))
+                .is_some_and(|rv| {
+                    rv.pointer("/findings/openness") == cls_rev.pointer("/findings/openness")
+                });
+            if !already_checked_identical
+                && let Err(err) = validate_review_openness_against_context(
+                    state,
+                    cls_rev,
+                    state.objective_id.as_str(),
+                    associated_store_snap,
+                )
+            {
+                findings.push(json!({
+                    "code": "openness_minimum_stale",
+                    "record_id": state.objective_id,
+                    "detail": err.to_string(),
+                }));
+            }
         }
         append_attestation_audit_findings(
             &mut findings,
@@ -26694,22 +26834,6 @@ fn build_audit_report(
                     {
                         findings.push(json!({
                             "code": "evidence_policy_violation",
-                            "record_id": acc_id,
-                            "detail": err.to_string(),
-                        }));
-                    }
-                    if let Some(acc) = state.acceptances.get(acc_id)
-                        && let Some(ckpt_id) = acc.get("checkpoint_id").and_then(Value::as_str)
-                        && let Some(acc_rev) = acc.get("review")
-                        && let Err(err) = validate_review_openness_against_context(
-                            state,
-                            acc_rev,
-                            ckpt_id,
-                            associated_store_snap,
-                        )
-                    {
-                        findings.push(json!({
-                            "code": "openness_minimum_stale",
                             "record_id": acc_id,
                             "detail": err.to_string(),
                         }));
@@ -27187,41 +27311,90 @@ struct LiveAdmissionContext<'a> {
     verifier_dir: Option<&'a Path>,
 }
 
-fn resolve_associated_research_store_snapshot(
-    attack_root: &Path,
-    request_workspace_root: Option<&Path>,
-    spec: &Value,
-) -> CoreResult<Option<StoreSnapshot>> {
-    let spec_ws = spec
-        .get("workspace")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let store_root = if let Some(raw_spec_ws) = spec_ws {
-        let resolved = if raw_spec_ws.is_absolute() {
-            raw_spec_ws
-        } else if let Some(flag_ws) = request_workspace_root {
-            flag_ws.join(raw_spec_ws)
-        } else {
-            raw_spec_ws
-        };
-        let Some(found) = resolve_parent_research_store_root(attack_root, Some(&resolved)) else {
-            return Err(CoreError::Validation(format!(
-                "workspace_store_missing: explicit workspace '{}' does not contain {STORE_FILE_REL_PATH}",
-                resolved.display()
-            )));
-        };
-        Some(found)
-    } else if let Some(flag_ws) = request_workspace_root {
-        resolve_parent_research_store_root(attack_root, Some(flag_ws))
-            .or_else(|| resolve_parent_research_store_root(attack_root, None))
-    } else {
-        resolve_parent_research_store_root(attack_root, None)
+fn resolve_explicit_workspace_spec(
+    request: &SearchCommandRequest<'_>,
+) -> CoreResult<Option<(PathBuf, bool)>> {
+    let flag_ws = match request.workspace_root {
+        Some(ws) => {
+            if ws.as_os_str().is_empty() || ws.to_str().is_some_and(|s| s.trim().is_empty()) {
+                return Err(CoreError::Validation(
+                    "workspace_invalid: explicit workspace_root must not be empty".into(),
+                ));
+            }
+            Some(ws)
+        }
+        None => None,
     };
-    store_root
-        .map(|root| ResearchStore::open(&root, false)?.load_snapshot())
-        .transpose()
+    let spec_ws = match request.spec.get("workspace") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Validation(
+                    "workspace_invalid: spec.workspace must not be empty".into(),
+                ));
+            }
+            Some(PathBuf::from(trimmed))
+        }
+        Some(_) => {
+            return Err(CoreError::Validation(
+                "workspace_invalid: spec.workspace must be a string".into(),
+            ));
+        }
+    };
+    match (flag_ws, spec_ws) {
+        (Some(flag), Some(raw_spec)) => {
+            let resolved_spec = if raw_spec.is_absolute() {
+                raw_spec
+            } else {
+                flag.join(raw_spec)
+            };
+            let canon_flag = fs::canonicalize(flag).unwrap_or_else(|_| flag.to_path_buf());
+            let canon_spec =
+                fs::canonicalize(&resolved_spec).unwrap_or_else(|_| resolved_spec.clone());
+            if canon_flag != canon_spec {
+                return Err(CoreError::Validation(format!(
+                    "workspace_conflict: --workspace-root '{}' conflicts with spec.workspace '{}'",
+                    flag.display(),
+                    resolved_spec.display()
+                )));
+            }
+            Ok(Some((resolved_spec, true)))
+        }
+        (Some(flag), None) => Ok(Some((flag.to_path_buf(), false))),
+        (None, Some(raw_spec)) => Ok(Some((raw_spec, true))),
+        (None, None) => Ok(None),
+    }
+}
+
+fn resolve_authoritative_research_store_root(
+    attack_root: &Path,
+    request: &SearchCommandRequest<'_>,
+    require_store_for_explicit_flag: bool,
+) -> CoreResult<Option<PathBuf>> {
+    match resolve_explicit_workspace_spec(request)? {
+        Some((ws, has_spec_workspace)) => {
+            if let Some(found) = resolve_parent_research_store_root(attack_root, Some(&ws)) {
+                Ok(Some(found))
+            } else if has_spec_workspace {
+                Err(CoreError::Validation(format!(
+                    "workspace_store_missing: explicit workspace '{}' does not contain {STORE_FILE_REL_PATH}",
+                    ws.display()
+                )))
+            } else if !require_store_for_explicit_flag
+                || (request.command != "review" && is_descendant_or_same_path(&ws, attack_root))
+            {
+                // Preserve any legitimate ancestor research store rather than silently dropping it (P1-14).
+                Ok(resolve_parent_research_store_root(attack_root, None))
+            } else {
+                Err(CoreError::Validation(format!(
+                    "workspace_store_missing: explicit workspace '{}' does not contain {STORE_FILE_REL_PATH}",
+                    ws.display()
+                )))
+            }
+        }
+        None => Ok(resolve_parent_research_store_root(attack_root, None)),
+    }
 }
 
 fn resolve_review_target_claim_statement<'a>(
@@ -27277,9 +27450,9 @@ fn validate_review_openness_against_context(
     review_spec: &Value,
     target_id: &str,
     associated_store_snap: Option<&StoreSnapshot>,
-) -> CoreResult<()> {
+) -> CoreResult<bool> {
     let openness_obj = match review_spec.pointer("/findings/openness") {
-        None | Some(Value::Null) => return Ok(()),
+        None | Some(Value::Null) => return Ok(false),
         Some(val @ Value::Object(_)) => val,
         Some(_) => {
             return Err(CoreError::Validation(
@@ -27288,7 +27461,7 @@ fn validate_review_openness_against_context(
         }
     };
     let minimum = match openness_obj.get("minimum") {
-        None | Some(Value::Null) => return Ok(()),
+        None | Some(Value::Null) => return Ok(false),
         Some(val @ Value::Object(_)) => val,
         Some(_) => {
             return Err(CoreError::Validation(
@@ -27343,7 +27516,8 @@ fn validate_review_openness_against_context(
         expected_stmt,
         snap,
         None,
-    )
+    )?;
+    Ok(true)
 }
 
 fn prepare_review_admission(
@@ -27373,7 +27547,7 @@ fn prepare_review_admission(
         return Ok(None);
     };
     validate_review_target_exists(state, kind, target_id)?;
-    validate_review_openness_against_context(
+    let openness_minimum_validated = validate_review_openness_against_context(
         state,
         raw_spec,
         target_id,
@@ -27419,6 +27593,12 @@ fn prepare_review_admission(
                 "reviewed_packet_sha256".into(),
                 Value::String(reviewed_packet_sha256),
             );
+            if openness_minimum_validated {
+                admission.insert(
+                    "openness_minimum_standing".into(),
+                    Value::String(OPENNESS_MINIMUM_STANDING_STORE_VALIDATED_AT_ADMISSION.into()),
+                );
+            }
             Ok(Some(Value::Object(admission)))
         }
         MathReviewProvenance::VerifiedAssignment => {
@@ -27701,7 +27881,20 @@ fn prepare_review_admission(
                     "reviewed_packet_sha256".into(),
                     Value::String(reviewed_packet_sha256),
                 );
+                if openness_minimum_validated {
+                    admission.insert(
+                        "openness_minimum_standing".into(),
+                        Value::String(
+                            OPENNESS_MINIMUM_STANDING_STORE_VALIDATED_AT_ADMISSION.into(),
+                        ),
+                    );
+                }
                 return Ok(Some(Value::Object(admission)));
+            }
+            if openness_minimum_validated {
+                return Ok(Some(json!({
+                    "openness_minimum_standing": OPENNESS_MINIMUM_STANDING_STORE_VALIDATED_AT_ADMISSION,
+                })));
             }
             Ok(None)
         }
@@ -27715,6 +27908,12 @@ fn prepare_review_admission(
                 "reviewed_packet_sha256".into(),
                 Value::String(reviewed_packet_sha256),
             );
+            if openness_minimum_validated {
+                admission.insert(
+                    "openness_minimum_standing".into(),
+                    Value::String(OPENNESS_MINIMUM_STANDING_STORE_VALIDATED_AT_ADMISSION.into()),
+                );
+            }
             Ok(Some(Value::Object(admission)))
         }
     }
@@ -27827,7 +28026,12 @@ fn prepare_accept_admission(
     let Some(review) = find_approving_result_review(state, ckpt_id) else {
         return Ok(None);
     };
-    validate_review_openness_against_context(state, review, ckpt_id, ctx.associated_store_snap)?;
+    let _ = validate_review_openness_against_context(
+        state,
+        review,
+        ckpt_id,
+        ctx.associated_store_snap,
+    )?;
 
     let requires_formal_target = standard == "lean-kernel" || req_policy == "lean-kernel";
     let expected_formal_target = resolve_expected_formal_target_for_obligation(
@@ -28005,16 +28209,22 @@ struct ReviewDependencyRef<'a> {
 }
 
 fn revalidate_review_dependency(
-    workspace_root: &Path,
+    ctx: &LiveAdmissionContext<'_>,
     state: &ControllerState,
     dep: &ReviewDependencyRef<'_>,
-    resolver: Option<&dyn AttestationResolver>,
 ) -> CoreResult<()> {
-    let provenance = classify_persisted_review_provenance(dep.review, None, resolver.is_some())?;
+    let _ = validate_review_openness_against_context(
+        state,
+        dep.review,
+        dep.target_id,
+        ctx.associated_store_snap,
+    )?;
+    let provenance =
+        classify_persisted_review_provenance(dep.review, None, ctx.resolver.is_some())?;
     match provenance {
         MathReviewProvenance::IsolatedSameFamily => {
             let _ = verify_isolated_same_family_review_evidence(
-                workspace_root,
+                ctx.workspace_root,
                 state,
                 dep.review,
                 dep.target_id,
@@ -28022,7 +28232,7 @@ fn revalidate_review_dependency(
             Ok(())
         }
         MathReviewProvenance::VerifiedAssignment => {
-            let Some(active_resolver) = resolver else {
+            let Some(active_resolver) = ctx.resolver else {
                 return Err(CoreError::Validation(format!(
                     "attestation_store_missing: {} references a verified review-assignment attestation but no parent research store was resolved",
                     dep.label
@@ -28142,7 +28352,7 @@ fn prepare_complete_admission(
         })?;
         let ckpt_sha = compute_checkpoint_canonical_digest(ckpt)?;
         let acc_review = acc.get("review").unwrap_or(&Value::Null);
-        validate_review_openness_against_context(
+        let _ = validate_review_openness_against_context(
             state,
             acc_review,
             ckpt_id,
@@ -28235,7 +28445,7 @@ fn prepare_complete_admission(
             let route_pkt_sha = compute_target_review_packet_digest(state, Some(&auth.route_id))?;
             let route_label = format!("route '{}' review '{rev_id}'", auth.route_id);
             revalidate_review_dependency(
-                workspace_root,
+                ctx,
                 state,
                 &ReviewDependencyRef {
                     review: route_rv,
@@ -28245,7 +28455,6 @@ fn prepare_complete_admission(
                     packet_sha256: &route_pkt_sha,
                     label: &route_label,
                 },
-                resolver,
             )?;
         } else if auth.kind == "reduction_acceptance"
             && let Some(active_resolver) = resolver
@@ -28275,7 +28484,7 @@ fn prepare_complete_admission(
                     if let Some(prop_rv) = state.reviews.get(rid) {
                         let prop_label = format!("proposal '{prop_id}' review '{rid}'");
                         revalidate_review_dependency(
-                            workspace_root,
+                            ctx,
                             state,
                             &ReviewDependencyRef {
                                 review: prop_rv,
@@ -28285,7 +28494,6 @@ fn prepare_complete_admission(
                                 packet_sha256: &prop_pkt_sha,
                                 label: &prop_label,
                             },
-                            resolver,
                         )?;
                     }
                 }
@@ -28317,7 +28525,7 @@ fn prepare_complete_admission(
             "closure_review_stale: objective closure review '{selected_rev_id}' predates the current proof witness (reviewed packet {reviewed_cls_pkt:?} != current '{cls_pkt_sha}'); record a fresh objective review before completing"
         )));
     }
-    validate_review_openness_against_context(
+    let closure_openness_validated = validate_review_openness_against_context(
         state,
         review,
         state.objective_id.as_str(),
@@ -28384,6 +28592,12 @@ fn prepare_complete_admission(
                 Value::String(STANDING_LOCAL_UNATTESTED_REVIEW.to_string()),
             );
         }
+    }
+    if closure_openness_validated {
+        admission.insert(
+            "openness_minimum_standing".into(),
+            Value::String(OPENNESS_MINIMUM_STANDING_STORE_VALIDATED_AT_ADMISSION.into()),
+        );
     }
     admission.insert("reviewed_packet_sha256".into(), Value::String(cls_pkt_sha));
     Ok(Some(Value::Object(admission)))
@@ -28531,34 +28745,6 @@ fn project_managed_node_files(
     Ok(())
 }
 
-fn resolve_explicit_workspace_path<'a>(
-    request: &'a SearchCommandRequest<'_>,
-) -> CoreResult<Option<&'a Path>> {
-    if let Some(ws) = request.workspace_root {
-        if ws.as_os_str().is_empty() || ws.to_str().is_some_and(|s| s.trim().is_empty()) {
-            return Err(CoreError::Validation(
-                "workspace_invalid: explicit workspace_root must not be empty".into(),
-            ));
-        }
-        return Ok(Some(ws));
-    }
-    match request.spec.get("workspace") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(raw)) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err(CoreError::Validation(
-                    "workspace_invalid: spec.workspace must not be empty".into(),
-                ));
-            }
-            Ok(Some(Path::new(trimmed)))
-        }
-        Some(_) => Err(CoreError::Validation(
-            "workspace_invalid: spec.workspace must be a string".into(),
-        )),
-    }
-}
-
 fn is_descendant_or_same_path(parent: &Path, child: &Path) -> bool {
     let norm_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
     let norm_child = fs::canonicalize(child).unwrap_or_else(|_| child.to_path_buf());
@@ -28577,8 +28763,6 @@ pub fn execute_search_command_in_verifier_dir(
     request: &SearchCommandRequest<'_>,
     verifier_dir: Option<&Path>,
 ) -> CoreResult<Value> {
-    let explicit_workspace = resolve_explicit_workspace_path(request)?;
-    let has_spec_workspace = request.spec.get("workspace").is_some_and(|v| !v.is_null());
     let is_isolated_same_family_review = request.command == "review"
         && request
             .spec
@@ -28590,27 +28774,12 @@ pub fn execute_search_command_in_verifier_dir(
             });
     let needs_parent_resolver = !is_isolated_same_family_review
         && matches!(request.command, "review" | "accept" | "complete" | "audit");
-    let parent_store = if needs_parent_resolver {
-        let store_root = match explicit_workspace {
-            Some(ws) => {
-                if let Some(found) = resolve_parent_research_store_root(attack_root, Some(ws)) {
-                    Some(found)
-                } else if !has_spec_workspace
-                    && request.command != "review"
-                    && is_descendant_or_same_path(ws, attack_root)
-                {
-                    // Preserve any legitimate ancestor research store rather than silently dropping it (P1-14).
-                    resolve_parent_research_store_root(attack_root, None)
-                } else {
-                    return Err(CoreError::Validation(format!(
-                        "workspace_store_missing: explicit workspace '{}' does not contain {STORE_FILE_REL_PATH}",
-                        ws.display()
-                    )));
-                }
-            }
-            None => resolve_parent_research_store_root(attack_root, None),
-        };
-        store_root
+    let needs_store_snapshot = matches!(
+        request.command,
+        "review" | "accept" | "complete" | "audit" | "status" | "render"
+    );
+    let parent_store = if needs_store_snapshot {
+        resolve_authoritative_research_store_root(attack_root, request, needs_parent_resolver)?
             .map(|root| ResearchStore::open(&root, false))
             .transpose()?
     } else {
@@ -28620,16 +28789,22 @@ pub fn execute_search_command_in_verifier_dir(
         .as_ref()
         .map(ResearchStore::load_snapshot)
         .transpose()?;
-    let resolver = match (parent_store.as_ref(), pinned_parent_snap.as_ref()) {
-        (Some(store), Some(snap)) => Some(WorkspaceAttestationResolver::with_pinned_snapshot(
-            store, snap,
-        )),
-        _ => None,
+    let resolver = if needs_parent_resolver {
+        match (parent_store.as_ref(), pinned_parent_snap.as_ref()) {
+            (Some(store), Some(snap)) => Some(WorkspaceAttestationResolver::with_pinned_snapshot(
+                store, snap,
+            )),
+            _ => None,
+        }
+    } else {
+        None
     };
-    execute_search_command_with_resolver_in_verifier_dir(
+    execute_search_command_internal(
         attack_root,
         request,
         resolver.as_ref().map(|r| r as &dyn AttestationResolver),
+        Some(pinned_parent_snap.as_ref()),
+        None,
         verifier_dir,
     )
 }
@@ -29106,9 +29281,42 @@ pub fn execute_search_command_with_delivery_hook_in_verifier_dir(
     on_delivery_verified: Option<&dyn Fn(u64, usize) -> CoreResult<()>>,
     verifier_dir: Option<&Path>,
 ) -> CoreResult<Value> {
+    execute_search_command_internal(
+        attack_root,
+        request,
+        resolver,
+        None,
+        on_delivery_verified,
+        verifier_dir,
+    )
+}
+
+fn execute_search_command_internal(
+    attack_root: &Path,
+    request: &SearchCommandRequest<'_>,
+    resolver: Option<&dyn AttestationResolver>,
+    preloaded_store_snap: Option<Option<&StoreSnapshot>>,
+    on_delivery_verified: Option<&dyn Fn(u64, usize) -> CoreResult<()>>,
+    verifier_dir: Option<&Path>,
+) -> CoreResult<Value> {
     let search_dir = attack_root.join(".search");
     let tree_path = search_dir.join("tree.json");
     let effective_ws_root = resolve_effective_workspace_root(attack_root, request.workspace_root);
+    let loaded_fallback_snap = if preloaded_store_snap.is_none()
+        && matches!(
+            request.command,
+            "review" | "accept" | "complete" | "audit" | "status" | "render"
+        ) {
+        resolve_authoritative_research_store_root(attack_root, request, false)?
+            .map(|root| ResearchStore::open(&root, false)?.load_snapshot())
+            .transpose()?
+    } else {
+        None
+    };
+    let associated_store_snap: Option<&StoreSnapshot> = match preloaded_store_snap {
+        Some(opt_snap) => opt_snap,
+        None => loaded_fallback_snap.as_ref(),
+    };
     let read_only = matches!(
         request.command,
         "status" | "guard-status" | "next" | "strategy-context" | "review-packet" | "audit"
@@ -29133,7 +29341,7 @@ pub fn execute_search_command_with_delivery_hook_in_verifier_dir(
                 "acceptances": state.acceptances.len(),
                 "handoffs": state.handoffs.len(),
                 "pivot_literature_checks": state.pivot_literature_checks.len(),
-                "review_standings": summarize_review_standings(&state),
+                "review_standings": summarize_review_standings(&state, associated_store_snap),
             })),
             "guard-status" => Ok(json!({
                 "objective_id": state.objective_id,
@@ -29189,21 +29397,14 @@ pub fn execute_search_command_with_delivery_hook_in_verifier_dir(
                 }
                 Ok(packet)
             }
-            "audit" => {
-                let associated_store_snap = resolve_associated_research_store_snapshot(
-                    attack_root,
-                    request.workspace_root,
-                    &request.spec,
-                )?;
-                build_audit_report(
-                    attack_root,
-                    &effective_ws_root,
-                    &state,
-                    resolver,
-                    associated_store_snap.as_ref(),
-                    verifier_dir,
-                )
-            }
+            "audit" => build_audit_report(
+                attack_root,
+                &effective_ws_root,
+                &state,
+                resolver,
+                associated_store_snap,
+                verifier_dir,
+            ),
             _ => {
                 let mut ctx = json!({
                     "objective_id": state.objective_id,
@@ -29530,20 +29731,11 @@ pub fn execute_search_command_with_delivery_hook_in_verifier_dir(
         }
     }
 
-    let associated_store_snap = if matches!(request.command, "review" | "accept" | "complete") {
-        resolve_associated_research_store_snapshot(
-            attack_root,
-            request.workspace_root,
-            &request.spec,
-        )?
-    } else {
-        None
-    };
     let live_ctx = LiveAdmissionContext {
         attack_root,
         workspace_root: &effective_ws_root,
         resolver,
-        associated_store_snap: associated_store_snap.as_ref(),
+        associated_store_snap,
         verifier_dir,
     };
     let admission = match request.command {
@@ -29573,7 +29765,7 @@ pub fn execute_search_command_with_delivery_hook_in_verifier_dir(
     // local filesystem projections (admit/init/reconcile) run AFTER tree.json commits (P1-12).
     match request.command {
         "render" => {
-            result = render_search_views(attack_root, &ws_root, &state)?;
+            result = render_search_views(attack_root, &ws_root, &state, associated_store_snap)?;
         }
         "deliver-attempt" => {
             let spec_obj = require_obj(&request.spec, "deliver-attempt spec")?;
