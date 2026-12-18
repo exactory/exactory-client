@@ -52,6 +52,30 @@ const STEP_TIMEOUT_SECS: u64 = 300;
 pub const MAX_NATIVE_NESTING_DEPTH: usize = 32;
 pub const STANDING_LOCAL_UNATTESTED_REVIEW: &str = "local_unattested_review";
 pub const STANDING_ISOLATED_SAME_FAMILY_REVIEW: &str = "isolated_same_family_review";
+pub const STANDING_VERIFIED_ASSIGNMENT: &str = "verified_assignment";
+const PIVOT_LITERATURE_CHECK_FIELD_NAME: &str = "literature_pivot_check";
+const PIVOT_LITERATURE_CHECK_STATUSES: &[&str] = &["executed", "skipped"];
+const PIVOT_LITERATURE_CHECK_TRIGGERS: &[&str] =
+    &["new_subfield", "new_obstruction", "post_stall_replan"];
+const PIVOT_SKIPPED_ALLOWED_KEYS: &[&str] = &["status", "reason"];
+const PIVOT_EXECUTED_ALLOWED_KEYS: &[&str] = &[
+    "status",
+    "trigger",
+    "external_queries",
+    "local_extracts",
+    "citations",
+    "summary",
+    "note_path",
+];
+const MAX_PIVOT_EXTERNAL_QUERIES_COUNT: usize = 4;
+const MAX_PIVOT_LOCAL_EXTRACTS_COUNT: usize = 2;
+const MAX_PIVOT_CITATIONS_COUNT: usize = 16;
+const MAX_PIVOT_ITEM_STRING_BYTES: usize = 256;
+const MAX_PIVOT_REASON_BYTES: usize = 240;
+const MAX_PIVOT_SUMMARY_WORDS_COUNT: usize = 400;
+const MAX_PIVOT_SUMMARY_BYTES: usize = 2_400;
+const MAX_PIVOT_CHECK_TOTAL_BYTES: usize = 4_096;
+const MAX_STRATEGY_CONTEXT_PIVOT_CHECKS_COUNT: usize = 5;
 const SYNTHETIC_AUDIT_ATTESTATION_PREFIX_STR: &str = "filesystem-audit:";
 const REVIEW_ASSIGNMENT_ATTESTATION_PREFIX_STR: &str = "review-assignment:";
 const ISOLATED_SAME_FAMILY_ATTESTATION_PREFIX_STR: &str = "isolated-same-family:";
@@ -377,6 +401,8 @@ pub struct VerifiedReviewAttestation {
     #[serde(default)]
     pub output_openness_outcome: Option<String>,
     #[serde(default)]
+    pub output_openness_minimum: Option<Value>,
+    #[serde(default)]
     pub output_target_id: Option<String>,
     #[serde(default)]
     pub output_packet_sha256: Option<String>,
@@ -634,6 +660,7 @@ struct ControllerState {
     closure: Option<Value>,
     retreats: Vec<Value>,
     dispositions: Vec<Value>,
+    pivot_literature_checks: Vec<Value>,
     used_moves: u64,
     used_runs: u64,
     max_admitted_workers: u64,
@@ -2475,6 +2502,7 @@ pub(crate) fn resolve_review_attestation_in_snapshot_typed(
             output_decision: parsed_output.output_decision,
             output_blocking_objections: parsed_output.output_blocking_objections,
             output_openness_outcome: parsed_output.output_openness_outcome,
+            output_openness_minimum: parsed_output.output_openness_minimum,
             output_target_id: parsed_output.output_target_id,
             output_packet_sha256: parsed_output.output_packet_sha256,
             output_objective_id: parsed_output.output_objective_id,
@@ -2676,6 +2704,7 @@ struct ParsedAttemptOutput {
     output_decision: Option<String>,
     output_blocking_objections: Option<Vec<String>>,
     output_openness_outcome: Option<String>,
+    output_openness_minimum: Option<Value>,
     output_target_id: Option<String>,
     output_packet_sha256: Option<String>,
     output_objective_id: Option<String>,
@@ -2718,6 +2747,7 @@ struct ParsedRefereeEnvelope {
     decision: Option<String>,
     blocking_objections: Vec<String>,
     openness_outcome: Option<String>,
+    openness_minimum: Option<Value>,
     target_id: Option<String>,
     packet_sha256: Option<String>,
     objective_id: Option<String>,
@@ -2852,6 +2882,15 @@ fn parse_referee_envelope_object(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let openness_minimum = match parsed.pointer("/findings/openness/minimum") {
+        None | Some(Value::Null) => None,
+        Some(val @ Value::Object(_)) => Some(val.clone()),
+        Some(_) => {
+            return Err(CoreError::Validation(format!(
+                "{err_prefix}_invalid: {label} findings.openness.minimum must be a JSON object"
+            )));
+        }
+    };
     let packet_sha256 = match (
         merge_envelope_str("packet_sha256")?,
         merge_envelope_str("blind_packet_sha256")?,
@@ -2881,6 +2920,7 @@ fn parse_referee_envelope_object(
         decision,
         blocking_objections,
         openness_outcome,
+        openness_minimum,
         target_id: merge_envelope_str("target_id")?,
         packet_sha256,
         objective_id: merge_envelope_str("objective_id")?,
@@ -2970,6 +3010,7 @@ fn read_and_parse_attempt_output(
             output_decision: None,
             output_blocking_objections: None,
             output_openness_outcome: None,
+            output_openness_minimum: None,
             output_target_id: None,
             output_packet_sha256: None,
             output_objective_id: None,
@@ -3005,6 +3046,7 @@ fn read_and_parse_attempt_output(
                 output_decision: env.decision,
                 output_blocking_objections: Some(env.blocking_objections),
                 output_openness_outcome: env.openness_outcome,
+                output_openness_minimum: env.openness_minimum,
                 output_target_id: env.target_id,
                 output_packet_sha256: env.packet_sha256,
                 output_objective_id: env.objective_id,
@@ -3063,7 +3105,32 @@ struct ReviewSemanticOutput<'a> {
     decision: Option<&'a str>,
     blocking_objections: Option<&'a [String]>,
     openness_outcome: Option<&'a str>,
+    openness_minimum: Option<&'a Value>,
     classification: Option<&'a str>,
+}
+
+fn validate_openness_minimum_outcome_consistency(
+    outcome: Option<&str>,
+    minimum: &Value,
+    label: &str,
+) -> CoreResult<()> {
+    crate::openness::validate_openness_minimum(minimum)?;
+    let settling_work_id = minimum
+        .get("settling_work_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if outcome == Some("supported_open") && settling_work_id.is_some() {
+        return Err(CoreError::Validation(format!(
+            "openness_settling_conflict: {label} reports outcome 'supported_open' with non-null settling_work_id"
+        )));
+    }
+    if outcome == Some("already_solved") && settling_work_id.is_none() {
+        return Err(CoreError::Validation(format!(
+            "openness_settling_missing: {label} reports outcome 'already_solved' without settling_work_id"
+        )));
+    }
+    Ok(())
 }
 
 fn verify_review_semantic_claims(
@@ -3119,25 +3186,53 @@ fn verify_review_semantic_claims(
             )));
         }
     }
-    if let Some(claimed_openness) = review
+    let claimed_openness = review
         .pointer("/findings/openness/outcome")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    if let Some(claimed_openness_val) = claimed_openness {
         match output.openness_outcome {
-            Some(actual_openness) if actual_openness == claimed_openness => {}
+            Some(actual_openness) if actual_openness == claimed_openness_val => {}
             Some(actual_openness) => {
                 return Err(CoreError::Validation(format!(
-                    "{err_prefix}_findings_mismatch: {label} submitted openness outcome '{claimed_openness}' disagrees with verified referee output '{actual_openness}'"
+                    "{err_prefix}_findings_mismatch: {label} submitted openness outcome '{claimed_openness_val}' disagrees with verified referee output '{actual_openness}'"
                 )));
             }
             None if require_strict => {
                 return Err(CoreError::Validation(format!(
-                    "{err_prefix}_findings_mismatch: {label} claims openness outcome '{claimed_openness}' not attested in verified referee output"
+                    "{err_prefix}_findings_mismatch: {label} claims openness outcome '{claimed_openness_val}' not attested in verified referee output"
                 )));
             }
             None => {}
+        }
+    }
+    match review.pointer("/findings/openness/minimum") {
+        None | Some(Value::Null) => {}
+        Some(claimed_min @ Value::Object(_)) => {
+            validate_openness_minimum_outcome_consistency(claimed_openness, claimed_min, label)?;
+            match output.openness_minimum {
+                Some(actual_min) => {
+                    let claimed_digest = compute_canonical_digest(claimed_min)?;
+                    let actual_digest = compute_canonical_digest(actual_min)?;
+                    if claimed_digest != actual_digest {
+                        return Err(CoreError::Validation(format!(
+                            "{err_prefix}_openness_mismatch: {label} submitted findings.openness.minimum disagrees with verified referee output"
+                        )));
+                    }
+                }
+                None if require_strict => {
+                    return Err(CoreError::Validation(format!(
+                        "{err_prefix}_openness_mismatch: {label} claims findings.openness.minimum not attested in verified referee output"
+                    )));
+                }
+                None => {}
+            }
+        }
+        Some(_) => {
+            return Err(CoreError::Validation(format!(
+                "{err_prefix}_openness_invalid: {label} submitted findings.openness.minimum must be a JSON object"
+            )));
         }
     }
     if let Some(actual_class) = output.classification
@@ -3294,6 +3389,7 @@ pub(crate) fn verify_review_against_attestation_output(
             decision: verified.output_decision.as_deref(),
             blocking_objections: verified.output_blocking_objections.as_deref(),
             openness_outcome: verified.output_openness_outcome.as_deref(),
+            openness_minimum: verified.output_openness_minimum.as_ref(),
             classification: verified.output_classification.as_deref(),
         },
         lookup.require_strict_envelope,
@@ -3336,6 +3432,7 @@ pub(crate) fn verify_adverse_review_against_attestation_output(
             decision: verified.output_decision.as_deref(),
             blocking_objections: verified.output_blocking_objections.as_deref(),
             openness_outcome: verified.output_openness_outcome.as_deref(),
+            openness_minimum: verified.output_openness_minimum.as_ref(),
             classification: verified.output_classification.as_deref(),
         },
         lookup.require_strict_envelope,
@@ -7563,6 +7660,7 @@ fn verify_isolated_same_family_review_evidence_with_packet(
             decision: Some(art_decision),
             blocking_objections: Some(&env.blocking_objections),
             openness_outcome: env.openness_outcome.as_deref(),
+            openness_minimum: env.openness_minimum.as_ref(),
             classification: env.classification.as_deref(),
         },
         true,
@@ -11787,6 +11885,161 @@ pub fn rank_attack(attack_root: &Path, slug: &str) -> CoreResult<Value> {
     }))
 }
 
+fn validate_bounded_pivot_string_list(
+    obj: &Map<String, Value>,
+    field: &str,
+    max_items: usize,
+) -> CoreResult<Vec<String>> {
+    let items = obj
+        .get(field)
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "pivot_literature_check_invalid: literature_pivot_check.{field} must be a JSON array of strings"
+            ))
+        })?;
+    if items.len() > max_items {
+        return Err(CoreError::Validation(format!(
+            "pivot_literature_check_budget_exceeded: literature_pivot_check.{field} has {} items (maximum {max_items})",
+            items.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let s = item
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "pivot_literature_check_invalid: literature_pivot_check.{field}[{idx}] must be a non-empty string"
+                ))
+            })?;
+        if s.len() > MAX_PIVOT_ITEM_STRING_BYTES {
+            return Err(CoreError::Validation(format!(
+                "pivot_literature_check_budget_exceeded: literature_pivot_check.{field}[{idx}] exceeds {MAX_PIVOT_ITEM_STRING_BYTES} bytes"
+            )));
+        }
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+fn validate_pivot_literature_check(raw: &Value) -> CoreResult<Value> {
+    let obj = require_obj(raw, PIVOT_LITERATURE_CHECK_FIELD_NAME)?;
+    let raw_bytes = encode_canonical_json(raw)?.len();
+    if raw_bytes > MAX_PIVOT_CHECK_TOTAL_BYTES {
+        return Err(CoreError::Validation(format!(
+            "pivot_literature_check_budget_exceeded: literature_pivot_check is {raw_bytes} bytes (maximum {MAX_PIVOT_CHECK_TOTAL_BYTES})"
+        )));
+    }
+    let status = require_enum(obj, "status", PIVOT_LITERATURE_CHECK_STATUSES)?;
+    let normalized = if status == "skipped" {
+        for key in obj.keys() {
+            if !PIVOT_SKIPPED_ALLOWED_KEYS.contains(&key.as_str()) {
+                return Err(CoreError::Validation(format!(
+                    "pivot_literature_check_invalid: skipped literature_pivot_check does not allow field '{key}'"
+                )));
+            }
+        }
+        let reason = require_str(obj, "reason")?;
+        if reason.len() > MAX_PIVOT_REASON_BYTES {
+            return Err(CoreError::Validation(format!(
+                "pivot_literature_check_budget_exceeded: literature_pivot_check.reason exceeds {MAX_PIVOT_REASON_BYTES} bytes"
+            )));
+        }
+        json!({
+            "status": "skipped",
+            "reason": reason,
+        })
+    } else {
+        for key in obj.keys() {
+            if !PIVOT_EXECUTED_ALLOWED_KEYS.contains(&key.as_str()) {
+                return Err(CoreError::Validation(format!(
+                    "pivot_literature_check_invalid: executed literature_pivot_check does not allow field '{key}'"
+                )));
+            }
+        }
+        let trigger = require_enum(obj, "trigger", PIVOT_LITERATURE_CHECK_TRIGGERS)?;
+        let external_queries = validate_bounded_pivot_string_list(
+            obj,
+            "external_queries",
+            MAX_PIVOT_EXTERNAL_QUERIES_COUNT,
+        )?;
+        let local_extracts = validate_bounded_pivot_string_list(
+            obj,
+            "local_extracts",
+            MAX_PIVOT_LOCAL_EXTRACTS_COUNT,
+        )?;
+        let citations =
+            validate_bounded_pivot_string_list(obj, "citations", MAX_PIVOT_CITATIONS_COUNT)?;
+        if external_queries.is_empty() && local_extracts.is_empty() {
+            return Err(CoreError::Validation(
+                "pivot_literature_check_empty: executed literature_pivot_check must include at least one external query or local extract"
+                    .into(),
+            ));
+        }
+        let summary = require_str(obj, "summary")?;
+        if summary.len() > MAX_PIVOT_SUMMARY_BYTES {
+            return Err(CoreError::Validation(format!(
+                "pivot_literature_check_budget_exceeded: literature_pivot_check.summary exceeds {MAX_PIVOT_SUMMARY_BYTES} bytes"
+            )));
+        }
+        let word_count = summary.split_whitespace().count();
+        if word_count > MAX_PIVOT_SUMMARY_WORDS_COUNT {
+            return Err(CoreError::Validation(format!(
+                "pivot_literature_check_budget_exceeded: literature_pivot_check.summary has {word_count} words (maximum {MAX_PIVOT_SUMMARY_WORDS_COUNT})"
+            )));
+        }
+        let note_path = match obj.get("note_path") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw_path)) => {
+                if raw_path.trim().len() > MAX_PIVOT_ITEM_STRING_BYTES {
+                    return Err(CoreError::Validation(format!(
+                        "pivot_literature_check_budget_exceeded: literature_pivot_check.note_path exceeds {MAX_PIVOT_ITEM_STRING_BYTES} bytes"
+                    )));
+                }
+                let norm = normalize_confined_workspace_rel_path(
+                    "literature_pivot_check.note_path",
+                    raw_path,
+                )?;
+                let first_seg = norm.split('/').next().unwrap_or("");
+                if matches!(first_seg, ".exactory" | ".search") {
+                    return Err(CoreError::Validation(format!(
+                        "pivot_literature_check_invalid: literature_pivot_check.note_path '{norm}' must not point inside internal harness metadata"
+                    )));
+                }
+                Some(norm)
+            }
+            Some(_) => {
+                return Err(CoreError::Validation(
+                    "pivot_literature_check_invalid: literature_pivot_check.note_path must be a string"
+                        .into(),
+                ));
+            }
+        };
+        let mut out = json!({
+            "status": "executed",
+            "trigger": trigger,
+            "external_queries": external_queries,
+            "local_extracts": local_extracts,
+            "citations": citations,
+            "summary": summary,
+        });
+        if let (Some(np), Some(out_obj)) = (note_path, out.as_object_mut()) {
+            out_obj.insert("note_path".into(), Value::String(np));
+        }
+        out
+    };
+    let norm_bytes = encode_canonical_json(&normalized)?.len();
+    if norm_bytes > MAX_PIVOT_CHECK_TOTAL_BYTES {
+        return Err(CoreError::Validation(format!(
+            "pivot_literature_check_budget_exceeded: normalized literature_pivot_check exceeds {MAX_PIVOT_CHECK_TOTAL_BYTES} bytes"
+        )));
+    }
+    Ok(normalized)
+}
+
 pub fn add_journal_move(attack_root: &Path, slug: &str, move_obj: Value) -> CoreResult<Value> {
     let check = check_problem(attack_root, slug)?;
     let prob_digest = check["problem_digest"].as_str().unwrap_or("").to_string();
@@ -11794,11 +12047,20 @@ pub fn add_journal_move(attack_root: &Path, slug: &str, move_obj: Value) -> Core
     let obj = require_obj(&move_obj, "journal move")?;
     let actual_keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
     let expected_keys: BTreeSet<&str> = JOURNAL_MOVE_KEYS.iter().copied().collect();
-    if actual_keys != expected_keys {
+    let missing_required = expected_keys.iter().any(|k| !actual_keys.contains(k));
+    let has_unexpected_key = actual_keys
+        .iter()
+        .any(|k| !expected_keys.contains(k) && *k != PIVOT_LITERATURE_CHECK_FIELD_NAME);
+    if missing_required || has_unexpected_key {
         return Err(CoreError::Validation(
-            "journal move must contain the exact 14 required keys".into(),
+            "journal move must contain the exact 14 required keys plus optional 'literature_pivot_check'"
+                .into(),
         ));
     }
+    let validated_pivot_check = match obj.get(PIVOT_LITERATURE_CHECK_FIELD_NAME) {
+        None => None,
+        Some(raw_pivot) => Some(validate_pivot_literature_check(raw_pivot)?),
+    };
 
     let move_num = obj
         .get("move")
@@ -11986,6 +12248,9 @@ pub fn add_journal_move(attack_root: &Path, slug: &str, move_obj: Value) -> Core
     }
 
     let mut stored = obj.clone();
+    if let Some(pivot_check) = validated_pivot_check {
+        stored.insert(PIVOT_LITERATURE_CHECK_FIELD_NAME.into(), pivot_check);
+    }
     stored.insert("problem_digest".into(), Value::String(prob_digest));
     let stored_val = Value::Object(stored);
 
@@ -17116,6 +17381,7 @@ fn new_initial_state(objective_id: &str, contract: &Value) -> CoreResult<Control
         closure: None,
         retreats: Vec::new(),
         dispositions: Vec::new(),
+        pivot_literature_checks: Vec::new(),
         used_moves: 0,
         used_runs: 0,
         max_admitted_workers: 0,
@@ -19779,6 +20045,10 @@ fn apply_operation(
                 .get("made_progress")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let validated_pivot = match spec.get(PIVOT_LITERATURE_CHECK_FIELD_NAME) {
+                None | Some(Value::Null) => None,
+                Some(raw_pivot) => Some(validate_pivot_literature_check(raw_pivot)?),
+            };
             if made_progress {
                 state.nonprogress_replans = 0;
                 state.execution_status = "needs_replan".into();
@@ -19788,10 +20058,22 @@ fn apply_operation(
                     state.execution_status = "paused".into();
                 }
             }
-            Ok(json!({
+            let mut resp = json!({
                 "nonprogress_replans": state.nonprogress_replans,
                 "execution_status": state.execution_status,
-            }))
+            });
+            if let Some(pivot_check) = validated_pivot {
+                let mut stored = pivot_check.clone();
+                if let Some(m) = stored.as_object_mut() {
+                    m.insert("revision".into(), json!(state.revision.saturating_add(1)));
+                    m.insert("made_progress".into(), json!(made_progress));
+                }
+                state.pivot_literature_checks.push(stored);
+                if let Some(resp_obj) = resp.as_object_mut() {
+                    resp_obj.insert(PIVOT_LITERATURE_CHECK_FIELD_NAME.into(), pivot_check);
+                }
+            }
+            Ok(resp)
         }
         "side-interval" => {
             let obj = require_obj(spec, "side-interval spec")?;
@@ -20059,16 +20341,40 @@ fn apply_operation(
             if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
                 validate_review_target_exists(state, kind, target_id)?;
             }
-            if let Some(out) = obj
+            let openness_outcome = obj
                 .get("findings")
                 .and_then(|f| f.get("openness"))
                 .and_then(|o| o.get("outcome"))
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(out) = openness_outcome
                 && !OPENNESS_OUTCOMES.contains(&out)
             {
                 return Err(CoreError::Validation(format!(
                     "invalid openness outcome '{out}'"
                 )));
+            }
+            if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
+                match obj
+                    .get("findings")
+                    .and_then(|f| f.pointer("/openness/minimum"))
+                {
+                    None | Some(Value::Null) => {}
+                    Some(min_val @ Value::Object(_)) => {
+                        validate_openness_minimum_outcome_consistency(
+                            openness_outcome,
+                            min_val,
+                            &format!("review target '{target_id}'"),
+                        )?;
+                    }
+                    Some(_) => {
+                        return Err(CoreError::Validation(
+                            "openness_minimum_invalid: findings.openness.minimum must be a JSON object"
+                                .into(),
+                        ));
+                    }
+                }
             }
             let rev_id = alloc_id(state, "review");
             let mut rec = obj.clone();
@@ -22899,6 +23205,368 @@ fn update_discovery_registry(
     Ok(())
 }
 
+fn format_review_standing_label(provenance: MathReviewProvenance) -> &'static str {
+    match provenance {
+        MathReviewProvenance::VerifiedAssignment => STANDING_VERIFIED_ASSIGNMENT,
+        MathReviewProvenance::IsolatedSameFamily => STANDING_ISOLATED_SAME_FAMILY_REVIEW,
+        MathReviewProvenance::LocalUnattested => STANDING_LOCAL_UNATTESTED_REVIEW,
+    }
+}
+
+fn resolve_review_standing_details(
+    review: &Value,
+    parent_record: Option<&Value>,
+) -> (String, String, Option<String>) {
+    let provenance = classify_persisted_review_provenance(review, parent_record, false)
+        .unwrap_or(MathReviewProvenance::LocalUnattested);
+    let standing = format_review_standing_label(provenance).to_string();
+    let independence = review
+        .get("independence_standing")
+        .or_else(|| parent_record.and_then(|p| p.get("independence_standing")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| match provenance {
+            MathReviewProvenance::IsolatedSameFamily => IndependenceStanding::SingleFamilyDegraded
+                .as_str()
+                .to_string(),
+            MathReviewProvenance::VerifiedAssignment | MathReviewProvenance::LocalUnattested => {
+                "unrecorded".to_string()
+            }
+        });
+    let isolation_tier = review
+        .get("isolation_assurance_tier")
+        .or_else(|| parent_record.and_then(|p| p.get("isolation_assurance_tier")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (standing, independence, isolation_tier)
+}
+
+fn extract_isolated_subagent_summary(
+    review: &Value,
+    parent_record: Option<&Value>,
+) -> Option<Value> {
+    let iso = review
+        .get("isolated_subagent_verified")
+        .or_else(|| parent_record.and_then(|p| p.get("isolated_subagent_verified")))
+        .or_else(|| review.pointer("/reviewer/isolated_subagent"))
+        .and_then(Value::as_object)?;
+    let host = iso.get("host").and_then(Value::as_str).unwrap_or("");
+    let model_family = iso
+        .get("model_family")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let subagent_id = iso.get("subagent_id").and_then(Value::as_str).unwrap_or("");
+    if host.is_empty() && model_family.is_empty() && subagent_id.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "host": host,
+        "model_family": model_family,
+        "subagent_id": subagent_id,
+    }))
+}
+
+fn summarize_review_standings(state: &ControllerState) -> Value {
+    let mut verified_count = 0u64;
+    let mut isolated_count = 0u64;
+    let mut local_count = 0u64;
+    let mut by_independence: BTreeMap<String, u64> = BTreeMap::new();
+    for review in state.reviews.values() {
+        let (standing, independence, _) = resolve_review_standing_details(review, None);
+        match standing.as_str() {
+            STANDING_VERIFIED_ASSIGNMENT => verified_count += 1,
+            STANDING_ISOLATED_SAME_FAMILY_REVIEW => isolated_count += 1,
+            _ => local_count += 1,
+        }
+        *by_independence.entry(independence).or_insert(0) += 1;
+    }
+
+    let mut closure_review_id: Option<String> = None;
+    let closure_standing = if let Some(closure) = resolve_active_closure(state) {
+        let rid = closure
+            .get("closure_review_id")
+            .or_else(|| closure.pointer("/review/id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let review_val = rid
+            .as_deref()
+            .and_then(|id| state.reviews.get(id))
+            .or_else(|| closure.get("review"));
+        let (standing, independence, isolation_tier) = match review_val {
+            Some(rv) => resolve_review_standing_details(rv, Some(closure)),
+            None => resolve_review_standing_details(closure, None),
+        };
+        let iso_summary = review_val
+            .and_then(|rv| extract_isolated_subagent_summary(rv, Some(closure)))
+            .or_else(|| extract_isolated_subagent_summary(closure, None));
+        closure_review_id = rid.clone();
+        let mut obj = json!({
+            "review_id": rid,
+            "standing": standing,
+            "independence_standing": independence,
+            "isolation_assurance_tier": isolation_tier,
+        });
+        if let (Some(iso), Some(map)) = (iso_summary, obj.as_object_mut()) {
+            map.insert("isolated_subagent".into(), iso);
+        }
+        obj
+    } else {
+        Value::Null
+    };
+
+    let mut supporting_sources: BTreeMap<String, (&Value, Option<&Value>)> = BTreeMap::new();
+    let mut active_accepted_ids = BTreeSet::new();
+    for (acc_id, acc) in &state.acceptances {
+        if acc.get("status").and_then(Value::as_str) != Some("accepted") {
+            continue;
+        }
+        active_accepted_ids.insert(acc_id.clone());
+        let rid = acc
+            .get("review_id")
+            .or_else(|| acc.pointer("/review/id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(rev_id) = rid
+            && closure_review_id.as_deref() != Some(rev_id)
+            && let Some(rv) = state.reviews.get(rev_id).or_else(|| acc.get("review"))
+        {
+            supporting_sources
+                .entry(rev_id.to_string())
+                .or_insert((rv, Some(acc)));
+        }
+    }
+    for route in state.routes.values() {
+        let is_active_route = matches!(
+            route.get("status").and_then(Value::as_str),
+            Some("established" | "accepted")
+        );
+        if !is_active_route {
+            continue;
+        }
+        let est_kind = route.pointer("/establishment/kind").and_then(Value::as_str);
+        if est_kind == Some("route_review")
+            || (est_kind.is_none() && route.get("review_id").and_then(Value::as_str).is_some())
+        {
+            let rid = route
+                .pointer("/establishment/review_id")
+                .or_else(|| route.get("review_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(rev_id) = rid
+                && closure_review_id.as_deref() != Some(rev_id)
+                && let Some(rv) = state.reviews.get(rev_id)
+            {
+                supporting_sources
+                    .entry(rev_id.to_string())
+                    .or_insert((rv, Some(route)));
+            }
+        }
+    }
+    for (_, rid, rv) in collect_contributing_proposal_reviews(state, &active_accepted_ids, true) {
+        if closure_review_id.as_deref() != Some(rid.as_str()) {
+            supporting_sources.entry(rid).or_insert((rv, None));
+        }
+    }
+
+    let mut sup_verified = 0u64;
+    let mut sup_isolated = 0u64;
+    let mut sup_local = 0u64;
+    let mut sup_by_ind: BTreeMap<String, u64> = BTreeMap::new();
+    for (rv, parent) in supporting_sources.values() {
+        let (standing, independence, _) = resolve_review_standing_details(rv, *parent);
+        match standing.as_str() {
+            STANDING_VERIFIED_ASSIGNMENT => sup_verified += 1,
+            STANDING_ISOLATED_SAME_FAMILY_REVIEW => sup_isolated += 1,
+            _ => sup_local += 1,
+        }
+        *sup_by_ind.entry(independence).or_insert(0) += 1;
+    }
+
+    json!({
+        "total_reviews": state.reviews.len(),
+        "counts": {
+            "verified_assignment": verified_count,
+            "isolated_same_family_review": isolated_count,
+            "local_unattested_review": local_count,
+        },
+        "by_independence_standing": by_independence,
+        "closure_review_standing": closure_standing,
+        "supporting_reviews_standing": {
+            "total": supporting_sources.len(),
+            "verified_assignment": sup_verified,
+            "isolated_same_family_review": sup_isolated,
+            "local_unattested_review": sup_local,
+            "by_independence_standing": sup_by_ind,
+        },
+    })
+}
+
+fn append_review_standing_and_pivot_markdown(md: &mut String, state: &ControllerState) {
+    let standings = summarize_review_standings(state);
+    md.push_str("\n## Review Standing\n\n");
+    md.push_str(&format!(
+        "- Verified external assignments (`{STANDING_VERIFIED_ASSIGNMENT}`): `{}`\n",
+        standings["counts"]["verified_assignment"]
+            .as_u64()
+            .unwrap_or(0)
+    ));
+    md.push_str(&format!(
+        "- Isolated same-family reviews (`{STANDING_ISOLATED_SAME_FAMILY_REVIEW}`): `{}`\n",
+        standings["counts"]["isolated_same_family_review"]
+            .as_u64()
+            .unwrap_or(0)
+    ));
+    md.push_str(&format!(
+        "- Local unattested reviews (`{STANDING_LOCAL_UNATTESTED_REVIEW}`): `{}`\n",
+        standings["counts"]["local_unattested_review"]
+            .as_u64()
+            .unwrap_or(0)
+    ));
+    if let Some(cls) = standings["closure_review_standing"].as_object() {
+        let cls_standing = cls
+            .get("standing")
+            .and_then(Value::as_str)
+            .unwrap_or("unrecorded");
+        let cls_ind = cls
+            .get("independence_standing")
+            .and_then(Value::as_str)
+            .unwrap_or("unrecorded");
+        let cls_rid = cls
+            .get("review_id")
+            .and_then(Value::as_str)
+            .unwrap_or("unrecorded");
+        let mut suffix = String::new();
+        if let Some(iso) = cls.get("isolated_subagent").and_then(Value::as_object) {
+            let host = iso.get("host").and_then(Value::as_str).unwrap_or("");
+            let family = iso
+                .get("model_family")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let sub_id = iso.get("subagent_id").and_then(Value::as_str).unwrap_or("");
+            suffix = format!(
+                " (host: `{host}`, model_family: `{family}`, subagent_id: `{sub_id}`, non-instrumented)"
+            );
+        } else if let Some(tier) = cls
+            .get("isolation_assurance_tier")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            suffix = format!(" (isolation_tier: `{tier}`)");
+        }
+        md.push_str(&format!(
+            "- Closure review standing: `{cls_standing}` (independence: `{cls_ind}`, review: `{cls_rid}`){suffix}\n"
+        ));
+    }
+    let sup = &standings["supporting_reviews_standing"];
+    md.push_str(&format!(
+        "- Supporting reviews standing: `verified_assignment={}`, `isolated_same_family_review={}`, `local_unattested_review={}`\n",
+        sup["verified_assignment"].as_u64().unwrap_or(0),
+        sup["isolated_same_family_review"].as_u64().unwrap_or(0),
+        sup["local_unattested_review"].as_u64().unwrap_or(0),
+    ));
+    for (rid, review) in &state.reviews {
+        let kind = review.get("kind").and_then(Value::as_str).unwrap_or("");
+        let target_id = review
+            .get("target_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let decision = review.get("decision").and_then(Value::as_str).unwrap_or("");
+        let (standing, independence, isolation_tier) =
+            resolve_review_standing_details(review, None);
+        let detail = if standing == STANDING_ISOLATED_SAME_FAMILY_REVIEW {
+            if let Some(iso) = extract_isolated_subagent_summary(review, None) {
+                format!(
+                    " (host: `{}`, model_family: `{}`, subagent_id: `{}`, non-instrumented)",
+                    iso["host"].as_str().unwrap_or(""),
+                    iso["model_family"].as_str().unwrap_or(""),
+                    iso["subagent_id"].as_str().unwrap_or("")
+                )
+            } else {
+                " (non-instrumented)".to_string()
+            }
+        } else if let Some(tier) = isolation_tier {
+            format!(" (isolation_tier: `{tier}`)")
+        } else {
+            String::new()
+        };
+        md.push_str(&format!(
+            "- `{rid}` (`{kind}` on `{target_id}`, decision: `{decision}`): standing=`{standing}`, independence=`{independence}`{detail}\n"
+        ));
+    }
+
+    if !state.acceptances.is_empty() {
+        md.push_str("\n## Acceptances\n\n");
+        for (aid, acc) in &state.acceptances {
+            let status = acc.get("status").and_then(Value::as_str).unwrap_or("");
+            let outcome = acc.get("outcome").and_then(Value::as_str).unwrap_or("");
+            let standard = acc.get("standard").and_then(Value::as_str).unwrap_or("");
+            let ckpt_id = acc
+                .get("checkpoint_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let rev_id = acc
+                .get("review_id")
+                .or_else(|| acc.pointer("/review/id"))
+                .and_then(Value::as_str);
+            let rev_val = rev_id
+                .and_then(|id| state.reviews.get(id))
+                .or_else(|| acc.get("review"));
+            let (standing, independence, _) = match rev_val {
+                Some(rv) => resolve_review_standing_details(rv, Some(acc)),
+                None => resolve_review_standing_details(acc, None),
+            };
+            md.push_str(&format!(
+                "- `{aid}` (`{status}`, outcome: `{outcome}`, standard: `{standard}`, checkpoint: `{ckpt_id}`): standing=`{standing}`, independence=`{independence}`\n"
+            ));
+        }
+    }
+
+    if !state.pivot_literature_checks.is_empty() {
+        md.push_str("\n## Pivot Literature Checks\n\n");
+        for entry in &state.pivot_literature_checks {
+            let rev = entry.get("revision").and_then(Value::as_u64).unwrap_or(0);
+            let status = entry.get("status").and_then(Value::as_str).unwrap_or("");
+            if status == "skipped" {
+                let reason = entry.get("reason").and_then(Value::as_str).unwrap_or("");
+                md.push_str(&format!(
+                    "- Revision `{rev}`: `skipped` (reason: `{reason}`)\n"
+                ));
+            } else {
+                let trigger = entry.get("trigger").and_then(Value::as_str).unwrap_or("");
+                let q_len = entry
+                    .get("external_queries")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                let e_len = entry
+                    .get("local_extracts")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                let c_len = entry
+                    .get("citations")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                let summary = entry.get("summary").and_then(Value::as_str).unwrap_or("");
+                let note_suffix = entry
+                    .get("note_path")
+                    .and_then(Value::as_str)
+                    .map(|p| format!(", note: `{p}`"))
+                    .unwrap_or_default();
+                md.push_str(&format!(
+                    "- Revision `{rev}`: `executed` (trigger: `{trigger}`, queries: `{q_len}`, local_extracts: `{e_len}`, citations: `{c_len}`{note_suffix}): {summary}\n"
+                ));
+            }
+        }
+    }
+}
+
 fn render_search_views(
     attack_root: &Path,
     workspace_root: &Path,
@@ -23078,6 +23746,8 @@ fn render_search_views(
             md.push_str(&format!("- `{hid}`: {title} (`{pstatus}`, `{path}`)\n"));
         }
     }
+
+    append_review_standing_and_pivot_markdown(&mut md, state);
 
     let tree_md_path = attack_root.join("SEARCH_TREE.md");
     write_atomic_bytes(&tree_md_path, md.as_bytes(), false)?;
@@ -26405,6 +27075,98 @@ fn verify_reduction_route_chronology(
     )
 }
 
+fn resolve_review_target_claim_statement<'a>(
+    state: &'a ControllerState,
+    target_id: &str,
+) -> Option<&'a str> {
+    let raw = if let Some(ckpt) = state.checkpoints.get(target_id) {
+        ckpt.pointer("/claim/statement").or_else(|| {
+            ckpt.get("obligation_id")
+                .and_then(Value::as_str)
+                .and_then(|oid| state.obligations.get(oid))
+                .and_then(|ob| ob.pointer("/claim/statement"))
+        })
+    } else if let Some(prop) = state.proposals.get(target_id) {
+        prop.pointer("/claim/statement")
+    } else if let Some(route) = state.routes.get(target_id) {
+        route.pointer("/conclusion/statement").or_else(|| {
+            route
+                .get("conclusion_obligation_id")
+                .and_then(Value::as_str)
+                .and_then(|oid| state.obligations.get(oid))
+                .and_then(|ob| ob.pointer("/claim/statement"))
+        })
+    } else if target_id == state.objective_id {
+        state
+            .obligations
+            .get("obligation-000001")
+            .and_then(|ob| ob.pointer("/claim/statement"))
+            .or_else(|| state.contract.pointer("/original_claim/statement"))
+    } else {
+        None
+    };
+    raw.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn validate_review_openness_minimum_against_context(
+    workspace_root: &Path,
+    state: &ControllerState,
+    raw_spec: &Value,
+    target_id: &str,
+) -> CoreResult<()> {
+    let minimum = match raw_spec.pointer("/findings/openness/minimum") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(val @ Value::Object(_)) => val,
+        Some(_) => {
+            return Err(CoreError::Validation(
+                "openness_minimum_invalid: findings.openness.minimum must be a JSON object".into(),
+            ));
+        }
+    };
+    let outcome = raw_spec
+        .pointer("/findings/openness/outcome")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    validate_openness_minimum_outcome_consistency(
+        outcome,
+        minimum,
+        &format!("review target '{target_id}'"),
+    )?;
+    let expected_stmt = resolve_review_target_claim_statement(state, target_id);
+    let min_stmt = minimum
+        .get("statement")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if let Some(exp) = expected_stmt
+        && min_stmt != exp
+    {
+        return Err(CoreError::Validation(format!(
+            "openness_statement_mismatch: findings.openness.minimum.statement disagrees with review target '{target_id}' claim statement"
+        )));
+    }
+    if workspace_root.join(STORE_FILE_REL_PATH).is_file() {
+        let store = ResearchStore::open(workspace_root, false)?;
+        let snap = store.load_snapshot()?;
+        let stmt_for_check = expected_stmt.unwrap_or(min_stmt);
+        let gaps = crate::openness::list_minimum_gaps(minimum, stmt_for_check, &snap)?;
+        let forecast = crate::openness::forecast_openness_outcomes(&gaps);
+        if let Some(out) = outcome
+            && matches!(out, "supported_open" | "already_solved")
+            && forecast.get(out).and_then(Value::as_str) == Some("blocked")
+        {
+            return Err(CoreError::Validation(format!(
+                "openness_gaps_unresolved: findings.openness.minimum blocks outcome '{out}' against workspace store ({} gap(s))",
+                gaps.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn prepare_review_admission(
     workspace_root: &Path,
     state: &ControllerState,
@@ -26431,6 +27193,7 @@ fn prepare_review_admission(
         return Ok(None);
     };
     validate_review_target_exists(state, kind, target_id)?;
+    validate_review_openness_minimum_against_context(workspace_root, state, raw_spec, target_id)?;
     let Some(reviewer) = obj.get("reviewer").and_then(Value::as_object) else {
         return Ok(None);
     };
@@ -27748,9 +28511,11 @@ pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value>
             &[
                 "blocking_objections",
                 "findings.openness.outcome",
+                "findings.openness.minimum",
+                "reviewer.isolated_subagent ({host, model_family, subagent_id, blind_packet_sha256, artifact_path, artifact_sha256, author_context_excluded: true})",
                 "workspace",
             ],
-            "Pass a flat Review object (not wrapped in {proposal_id, review, inputs}).",
+            "Pass a flat Review object (not wrapped in {proposal_id, review, inputs}). Use reviewer.attestation_id='review-assignment:<id>' for observed external-route attestations, or 'isolated-same-family:<id>' with reviewer.isolated_subagent for non-instrumented isolated same-family subagent reviews (recorded as isolated_same_family_review / single_family_degraded and refused by Option B store delivery).",
         ),
         entry(
             "admit",
@@ -27861,8 +28626,11 @@ pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value>
             false,
             None,
             &[],
-            &["made_progress"],
-            "Records a replanning step.",
+            &[
+                "made_progress",
+                "literature_pivot_check ({status: skipped|executed, reason?|trigger?, external_queries?, local_extracts?, citations?, summary?, note_path?})",
+            ],
+            "Records a replanning step. Optionally attaches a bounded phase-pivot literature check (skipped for same-regime continuation, or executed with at most 4 external_queries, 2 local_extracts, 16 citations, and a summary <= 400 words / 2400 bytes).",
         ),
         entry(
             "side-interval",
@@ -28009,10 +28777,10 @@ pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value>
             "review-packet",
             false,
             false,
-            Some("target (optional)"),
+            Some("target (optional; defaults to objective_id for closure)"),
             &[],
             &[],
-            "Read-only review packet export.",
+            "Read-only review packet export. When target is omitted, exports the objective closure review packet with target_id and subject_envelope.target_id normalized to objective_id.",
         ),
         entry(
             "audit",
@@ -28151,7 +28919,23 @@ pub fn execute_search_command_with_delivery_hook_in_verifier_dir(
             .map_err(|e| CoreError::Validation(format!("invalid tree.json: {e}")))?;
         let state = replay_existing_tree(&doc)?;
         return match request.command {
-            "status" | "guard-status" => Ok(json!({
+            "status" => Ok(json!({
+                "objective_id": state.objective_id,
+                "contract_digest": state.contract_digest,
+                "revision": state.revision,
+                "proof_status": state.proof_status,
+                "execution_status": state.execution_status,
+                "focus": state.focus,
+                "used_moves": state.used_moves,
+                "used_runs": state.used_runs,
+                "obligations": state.obligations.len(),
+                "nodes": state.nodes.len(),
+                "acceptances": state.acceptances.len(),
+                "handoffs": state.handoffs.len(),
+                "pivot_literature_checks": state.pivot_literature_checks.len(),
+                "review_standings": summarize_review_standings(&state),
+            })),
+            "guard-status" => Ok(json!({
                 "objective_id": state.objective_id,
                 "contract_digest": state.contract_digest,
                 "revision": state.revision,
@@ -28167,13 +28951,14 @@ pub fn execute_search_command_with_delivery_hook_in_verifier_dir(
             })),
             "next" => compute_next_action(&state),
             "review-packet" => {
+                let effective_target_id = request.target.unwrap_or(state.objective_id.as_str());
                 let (packet_sha256, immutable_packet) =
                     compute_target_review_packet_and_digest(&state, request.target)?;
                 let mut subject_envelope = json!({
                     "schema_version": 2,
                     "objective_id": state.objective_id,
                     "contract_digest": state.contract_digest,
-                    "target_id": request.target,
+                    "target_id": effective_target_id,
                     "packet_sha256": packet_sha256,
                 });
                 let mut packet = json!({
@@ -28181,7 +28966,7 @@ pub fn execute_search_command_with_delivery_hook_in_verifier_dir(
                     "objective_id": state.objective_id,
                     "contract_digest": state.contract_digest,
                     "target": request.target,
-                    "target_id": request.target,
+                    "target_id": effective_target_id,
                     "packet_sha256": packet_sha256,
                     "packet": immutable_packet,
                     "summary": build_attempt_summary(attack_root, &state)?,
@@ -28211,12 +28996,26 @@ pub fn execute_search_command_with_delivery_hook_in_verifier_dir(
                 resolver,
                 verifier_dir,
             ),
-            _ => Ok(json!({
-                "objective_id": state.objective_id,
-                "revision": state.revision,
-                "nodes": state.nodes,
-                "retreats": state.retreats,
-            })),
+            _ => {
+                let mut ctx = json!({
+                    "objective_id": state.objective_id,
+                    "revision": state.revision,
+                    "nodes": state.nodes,
+                    "retreats": state.retreats,
+                });
+                if !state.pivot_literature_checks.is_empty()
+                    && let Some(ctx_obj) = ctx.as_object_mut()
+                {
+                    let total = state.pivot_literature_checks.len();
+                    let start = total.saturating_sub(MAX_STRATEGY_CONTEXT_PIVOT_CHECKS_COUNT);
+                    ctx_obj.insert("pivot_literature_checks_total".into(), json!(total));
+                    ctx_obj.insert(
+                        "pivot_literature_checks".into(),
+                        Value::Array(state.pivot_literature_checks[start..].to_vec()),
+                    );
+                }
+                Ok(ctx)
+            }
         };
     }
 

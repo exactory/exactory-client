@@ -146,17 +146,30 @@ fn init_workspace_with_verified_route(ws: &Path) -> Result<u64, Box<dyn Error>> 
     Ok(rev)
 }
 
+struct WorkspaceAttestationInput<'a> {
+    asg_id: &'a str,
+    run_id: &'a str,
+    target_id: &'a str,
+    review_role: &'a str,
+    packet: &'a Value,
+    contract_digest: &'a str,
+    output: Value,
+}
+
 fn attest_workspace_review(
     ws: &Path,
     ws_rev: &mut u64,
-    asg_id: &str,
-    run_id: &str,
-    target_id: &str,
-    review_role: &str,
-    packet: &Value,
-    contract_digest: &str,
-    output: Value,
+    input: WorkspaceAttestationInput<'_>,
 ) -> Result<(), Box<dyn Error>> {
+    let WorkspaceAttestationInput {
+        asg_id,
+        run_id,
+        target_id,
+        review_role,
+        packet,
+        contract_digest,
+        output,
+    } = input;
     let store = ResearchStore::open(ws, false)?;
     let artifacts = store.build_artifact_store();
     let packet_sha = packet["packet_sha256"].as_str().ok_or("packet_sha256")?;
@@ -952,16 +965,18 @@ fn standing_display_derives_verified_assignment_provenance_and_separates_closure
     attest_workspace_review(
         ws.path(),
         &mut ws_rev,
-        "asg-cls-ext",
-        "run-cls-ext",
-        "objective-000001",
-        "result",
-        &cls_pkt,
-        &contract_digest,
-        json!({
-            "decision": "approve",
-            "findings": {"openness": {"outcome": "supported_open"}}
-        }),
+        WorkspaceAttestationInput {
+            asg_id: "asg-cls-ext",
+            run_id: "run-cls-ext",
+            target_id: "objective-000001",
+            review_role: "result",
+            packet: &cls_pkt,
+            contract_digest: &contract_digest,
+            output: json!({
+                "decision": "approve",
+                "findings": {"openness": {"outcome": "supported_open"}}
+            }),
+        },
     )?;
     rev = execute_search_command(
         &attack_root,
@@ -1035,8 +1050,12 @@ fn standing_display_derives_verified_assignment_provenance_and_separates_closure
         json!("verified_assignment")
     );
     assert_eq!(
+        status["review_standings"]["closure_review_standing"]["isolation_assurance_tier"],
+        json!("harness_constructed_http_wire")
+    );
+    assert_eq!(
         status["review_standings"]["closure_review_standing"]["independence_standing"],
-        json!("cross_family_attested")
+        json!("single_family_degraded")
     );
     assert_eq!(
         status["review_standings"]["supporting_reviews_standing"]["isolated_same_family_review"],
@@ -1061,12 +1080,30 @@ fn standing_display_derives_verified_assignment_provenance_and_separates_closure
     )?;
     let tree_md = fs::read_to_string(attack_root.join("SEARCH_TREE.md"))?;
     assert!(
-        tree_md.contains("verified_assignment") && tree_md.contains("cross_family_attested"),
-        "SEARCH_TREE.md must show verified_assignment and cross_family_attested:\n{tree_md}"
+        tree_md.contains("verified_assignment")
+            && tree_md.contains("harness_constructed_http_wire"),
+        "SEARCH_TREE.md must show verified_assignment and isolation tier:\n{tree_md}"
     );
     assert!(
-        tree_md.contains("Closure review standing") && tree_md.contains("Supporting reviews standing"),
+        tree_md.contains("Closure review standing")
+            && tree_md.contains("Supporting reviews standing"),
         "SEARCH_TREE.md must label closure review standing separately from supporting reviews:\n{tree_md}"
+    );
+    let guard_status = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "guard-status",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    assert!(
+        guard_status.get("review_standings").is_none(),
+        "guard-status must stay minimal without review_standings: {guard_status}"
     );
     Ok(())
 }
@@ -1098,10 +1135,7 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
         ws_rev,
     )?;
     ws_rev = imp["revision"].as_u64().ok_or("rev")?;
-    let source_id = imp["result"]["id"]
-        .as_str()
-        .ok_or("source_id")?
-        .to_string();
+    let source_id = imp["result"]["id"].as_str().ok_or("source_id")?.to_string();
     let text_artifact = imp["result"]["text"].clone();
     let seven_notes = json!({
         "problem": {"status": "present", "text": "Spectral price lower bound for n >= 2."},
@@ -1145,7 +1179,7 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
             "queries": [CLAIM_STATEMENT],
             "responses": [],
             "captured_at": "2026-12-18T00:00:00Z",
-            "coverage": {"kind": "complete", "inspected_count": 1},
+            "coverage": [{"query": CLAIM_STATEMENT, "kind": "complete", "inspected_count": 1}],
             "found_work_ids": ["arxiv:2601.00001v1"],
             "verdict": "novel-confirmed",
             "cited_work_ids": ["arxiv:2601.00001v1"],
@@ -1162,7 +1196,7 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
     let search_digest = snap.records["literature_search"]["search-1"].digest.clone();
     let reading_digest = snap.records["reading"]["read-1"].digest.clone();
     let valid_minimum = json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "statement": CLAIM_STATEMENT,
         "neighbours": [],
         "searches": [{"formulation": CLAIM_STATEMENT, "search_digest": search_digest}],
@@ -1235,13 +1269,15 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
     attest_workspace_review(
         ws.path(),
         &mut ws_rev,
-        "asg-prop",
-        "run-prop",
-        &prop_id,
-        "proposal",
-        &prop_pkt,
-        &contract_digest,
-        json!({"decision": "approve"}),
+        WorkspaceAttestationInput {
+            asg_id: "asg-prop",
+            run_id: "run-prop",
+            target_id: &prop_id,
+            review_role: "proposal",
+            packet: &prop_pkt,
+            contract_digest: &contract_digest,
+            output: json!({"decision": "approve"}),
+        },
     )?;
     rev = execute_search_command(
         &attack_root,
@@ -1382,7 +1418,7 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
 
     // 2. Submitting an openness.minimum with an unbound/nonexistent search digest MUST fail against store.
     let bad_min = json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "statement": CLAIM_STATEMENT,
         "neighbours": [],
         "searches": [{"formulation": CLAIM_STATEMENT, "search_digest": "f".repeat(64)}],
@@ -1444,7 +1480,7 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
 
     // 3. Submitting contradictory settling_work_id on supported_open MUST fail even if echoed by referee.
     let bad_settling = json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "statement": CLAIM_STATEMENT,
         "neighbours": [],
         "searches": [{"formulation": CLAIM_STATEMENT, "search_digest": search_digest}],
@@ -1502,6 +1538,62 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
         "supported_open with non-null settling_work_id must fail"
     );
 
+    // 3b. Submitting outcome 'already_solved' with null settling_work_id MUST also fail.
+    let bad_solved_sha = write_isolated_review_artifact(
+        ws.path(),
+        "work/reviews/iso-bad-solved.json",
+        &json!({
+            "decision": "reject",
+            "target_id": ckpt_id,
+            "objective_id": "objective-000001",
+            "contract_digest": contract_digest,
+            "packet_sha256": ckpt_sha,
+            "reviewer_id": "sub-o3b",
+            "subagent_id": "conv-o3b",
+            "blocking_objections": ["already solved"],
+            "findings": {"openness": {"outcome": "already_solved", "minimum": valid_minimum}}
+        }),
+    )?;
+    let bad_solved_err = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": ckpt_id,
+                "kind": "result",
+                "decision": "reject",
+                "blocking_objections": ["already solved"],
+                "reviewer": {
+                    "id": "sub-o3b",
+                    "attestation_id": "isolated-same-family:o3b",
+                    "isolated_subagent": {
+                        "host": "antigravity",
+                        "model_family": "google",
+                        "subagent_id": "conv-o3b",
+                        "blind_packet_sha256": ckpt_sha,
+                        "artifact_path": "work/reviews/iso-bad-solved.json",
+                        "artifact_sha256": bad_solved_sha,
+                        "author_context_excluded": true
+                    }
+                },
+                "findings": {"openness": {"outcome": "already_solved", "minimum": valid_minimum}}
+            }),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-bad-solved"),
+            is_check: false,
+        },
+    )
+    .err()
+    .ok_or("already_solved without settling_work_id must fail")?;
+    assert!(
+        bad_solved_err
+            .to_string()
+            .contains("openness_settling_missing"),
+        "expected openness_settling_missing, got: {bad_solved_err}"
+    );
+
     // 4. Valid, store-bound, referee-attested openness.minimum succeeds on BOTH isolated and verified-assignment reviews!
     let valid_sha = write_isolated_review_artifact(
         ws.path(),
@@ -1556,13 +1648,15 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
     attest_workspace_review(
         ws.path(),
         &mut ws_rev,
-        "asg-ckpt-nmin",
-        "run-ckpt-nmin",
-        &ckpt_id,
-        "result",
-        &ckpt_pkt,
-        &contract_digest,
-        json!({"decision": "approve", "findings": {"openness": {"outcome": "supported_open"}}}),
+        WorkspaceAttestationInput {
+            asg_id: "asg-ckpt-nmin",
+            run_id: "run-ckpt-nmin",
+            target_id: &ckpt_id,
+            review_role: "result",
+            packet: &ckpt_pkt,
+            contract_digest: &contract_digest,
+            output: json!({"decision": "approve", "findings": {"openness": {"outcome": "supported_open"}}}),
+        },
     )?;
     assert!(
         execute_search_command(
@@ -1591,16 +1685,18 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
     attest_workspace_review(
         ws.path(),
         &mut ws_rev,
-        "asg-ckpt-vmin",
-        "run-ckpt-vmin",
-        &ckpt_id,
-        "result",
-        &ckpt_pkt,
-        &contract_digest,
-        json!({
-            "decision": "approve",
-            "findings": {"openness": {"outcome": "supported_open", "minimum": valid_minimum}}
-        }),
+        WorkspaceAttestationInput {
+            asg_id: "asg-ckpt-vmin",
+            run_id: "run-ckpt-vmin",
+            target_id: &ckpt_id,
+            review_role: "result",
+            packet: &ckpt_pkt,
+            contract_digest: &contract_digest,
+            output: json!({
+                "decision": "approve",
+                "findings": {"openness": {"outcome": "supported_open", "minimum": valid_minimum}}
+            }),
+        },
     )?;
     let ok_ext = execute_search_command(
         &attack_root,
@@ -1621,7 +1717,11 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
             is_check: false,
         },
     )?;
-    assert_eq!(ok_ext["result"]["decision"], json!("approve"));
+    assert!(ok_ext["result"]["review_id"].as_str().is_some());
+    assert_eq!(
+        ok_ext["result"]["independence_standing"],
+        json!("single_family_degraded")
+    );
     Ok(())
 }
 
@@ -2095,6 +2195,6 @@ fn journal_add_supports_optional_pivot_literature_check_while_preserving_legacy_
     let budget = compute_attack_budget(&root, "phase-pivot")?;
     assert_eq!(budget["moves_used"], json!(3));
     let status = compute_attack_status(&root, "phase-pivot")?;
-    assert_eq!(status["moves_used"], json!(3));
+    assert_eq!(status["budget"]["moves_used"], json!(3));
     Ok(())
 }
