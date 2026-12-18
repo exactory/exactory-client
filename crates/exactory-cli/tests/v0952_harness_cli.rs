@@ -61,7 +61,14 @@ fn cli_multiphase_replay_isolated_review_standing_and_pivot_literature_check() -
         }))?,
     )?;
     let run_search = |args: &[&str]| -> Result<Value, Box<dyn Error>> {
-        let mut full = vec!["math", "search", "--workspace-root", ws_str, "--attack-root", "attack"];
+        let mut full = vec![
+            "math",
+            "search",
+            "--workspace-root",
+            ws_str,
+            "--attack-root",
+            "attack",
+        ];
         full.extend_from_slice(args);
         let out = cargo_bin_cmd!("exactory").args(full).output()?;
         if !out.status.success() {

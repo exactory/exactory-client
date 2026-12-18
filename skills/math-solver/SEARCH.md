@@ -1062,6 +1062,49 @@ withholds a body of this packet by priority. It still omits binary originals,
 which a text route never carries. A problem record exports its openness packet
 with `exactory-research export --kind problem-openness` instead.
 
+### Isolated same-family subagent reviews
+
+When an external cross-family route is unavailable and workspace policy uses an
+isolated same-family subagent for native `math-solver` review, submit
+`search review` with `reviewer.attestation_id: "isolated-same-family:<id>"` and
+`reviewer.isolated_subagent`:
+
+```text
+reviewer.isolated_subagent = {
+  host: Text,
+  model_family: Text,
+  subagent_id: Text,
+  blind_packet_sha256: SHA256,
+  artifact_path: RelativeWorkspacePath,
+  artifact_sha256: SHA256,
+  author_context_excluded: true
+}
+```
+
+The controller verifies the confined workspace artifact bytes against
+`artifact_sha256`, checks the referee envelope against `target_id`,
+`blind_packet_sha256`, `decision`, `blocking_objections`, `findings.openness`,
+and (when present) `findings.openness.minimum` against both the referee output
+and the associated workspace store, refuses artifact reuse across reviews, and
+requires distinct `subagent_id` values on standalone proposals. Stored reviews
+carry `standing: "isolated_same_family_review"`,
+`independence_standing: "single_family_degraded"`,
+`performer_independence: "isolated_same_family"`, and no instrumented
+`isolation_assurance_tier`.
+
+`search status` exposes `review_standings` with counts by provenance
+(`verified_assignment`, `isolated_same_family_review`,
+`local_unattested_review`), per-independence counts, `closure_review_standing`,
+and `supporting_reviews_standing` separately. `SEARCH_TREE.md` and
+`final/math/SUMMARY.md` render `## Review Standing` and `## Acceptances` with
+explicit non-instrumented subagent provenance (`host`, `model_family`,
+`subagent_id`). Calling `search review-packet` without a positional target
+exports the objective closure packet with `target_id` and
+`subject_envelope.target_id` normalized to `objective_id`. Isolated same-family
+lineage is never conflated with observed external-route attestations and is
+refused by `search deliver-attempt` and `search deliver-closure`
+(`isolated_same_family_delivery_unsupported`).
+
 Before it writes the packet, `review-packet` checks the declaration against the
 records of that store, in this order: the minimum's schema (`invalid_record`);
 `statement` equal to the statement of the claim that `claim_digest` names
@@ -1963,6 +2006,30 @@ created. The existing event log derives the preference; no stored history is
 rewritten. Older records replay with no direct preference. Readers lacking this
 extension reject new records containing the field rather than silently selecting
 a different frontier, so retain a compatible installed reader once it is used.
+
+`search replan` and legacy `journal add` also accept an optional compact
+`literature_pivot_check` object recording a criticality-filtered phase-pivot
+literature check (`STUDY.md#phase-pivot-literature-checks`):
+
+```text
+LiteraturePivotCheck =
+  {status: "skipped", reason: Text (<= 240 bytes)}
+| {status: "executed",
+   trigger: "new_subfield" | "new_obstruction" | "post_stall_replan",
+   external_queries: [Text (<= 256 bytes)] (<= 4 items),
+   local_extracts: [Text (<= 256 bytes)] (<= 2 items),
+   citations: [Text (<= 256 bytes)] (<= 16 items),
+   summary: Text (<= 400 words and <= 2400 bytes),
+   note_path?: RelativeWorkspacePath (outside .exactory/ and .search/)}
+```
+
+An executed entry must include at least one external query or local extract and
+stay within 4,096 canonical bytes; a skipped entry permits only `status` and
+`reason`. Omitting `literature_pivot_check` preserves exact historical `replan`
+and 14-key `journal.jsonl` outputs. When recorded on `search replan`,
+`search strategy-context` projects `pivot_literature_checks_total` plus at most
+the latest 5 entries, and `SEARCH_TREE.md` / `final/math/SUMMARY.md` render
+`## Pivot Literature Checks`.
 
 The optional `deferred_node_ids: [NodeID]` field supplies the complete desired
 set excluded from new research selection. Omission retains the previous set;

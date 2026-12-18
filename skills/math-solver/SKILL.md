@@ -49,7 +49,22 @@ export. It applies only to a standalone proposal anchored to the objective, with
 new budget and no dependency on another node, evidence or assumption. Every other
 change, and every change of a strategy, result, recovery or closure packet, needs
 a fresh export and review (`SEARCH.md#observed-native-review-delivery`). A fresh
-agent or declared host name alone cannot establish independence. This applies to
+agent or declared host name alone cannot establish independence. When an
+observed external route is unavailable and workspace policy uses an isolated
+same-family subagent instead, submit `search review` with
+`reviewer.attestation_id: "isolated-same-family:<id>"` and a verified confined
+`reviewer.isolated_subagent` artifact (`host`, `model_family`, `subagent_id`,
+`blind_packet_sha256`, `artifact_path`, `artifact_sha256`, and
+`author_context_excluded: true`). The controller records that review distinctly
+as `isolated_same_family_review` with `independence_standing: "single_family_degraded"`
+and no instrumented isolation tier, surfaces it separately from
+`verified_assignment` reviews in `search status`, `SEARCH_TREE.md`, and
+`final/math/SUMMARY.md`, binds any submitted `findings.openness.minimum` to the
+referee artifact and workspace store, and refuses Option B common-store delivery
+of isolated same-family lineage (`isolated_same_family_delivery_unsupported`).
+Calling `search review-packet` with no target argument exports the objective
+closure packet with `target_id` and `subject_envelope.target_id` normalized to
+`objective_id`. This applies to
 admission, reassessment, amendments, verification inputs and policy, result
 acceptance, closure, adoption and reviewed recovery. Native mathematical
 objectives keep their existing proof and resource rules; no strategic intent,
@@ -456,7 +471,7 @@ The composition of the attack is its walk: the strategies it runs, in order, one
 
 1. Study first. Step 1 of every strategy's Plan is the study of prior methods for this strategy on this problem and its neighbours, under `STUDY.md` with the sources in `references/sources.md`, written to `study/<strategy>.md`: the queries, the hits worth reading, what was learned as constraints on the plan, and the stop reason, settling the two or three things the strategy's step 1 names. `journal add` refuses a move whose `study/<strategy>.md` is missing or empty (`harness/README.md`). A record that exists but cites no query or no primary source is not a study record; a move journalled on one is a red flag below.
 2. Follow the strategy's Plan from step 2 on. Each plan step names the entry it dispatches, except a final step that only hands the strategy's output on, which dispatches no entry and is no move; one application of a dispatched entry is one move under the move loop below. The study's constraints (a route already in print, a route that stopped, a settled range) decide which entry the plan dispatches first, as the plan states.
-3. Read the strategy's Failure signal after every move under it. When it fires, the strategy ends: run `fail <slug> <strategy>`, which sets its verdict to no with a note and re-runs `plan`, so the strategy takes no further move and no later step returns to it. Then step into the next strategy. The outputs of the strategies already run stand in the journal and feed the next one.
+3. Read the strategy's Failure signal after every move under it. When it fires, the strategy ends: run `fail <slug> <strategy>`, which sets its verdict to no with a note and re-runs `plan`, so the strategy takes no further move and no later step returns to it. Then step into the next strategy. Before entering a new strategy family, facing a new mathematical obstruction, or replanning after a stall, run a bounded criticality-filtered phase-pivot literature check under `STUDY.md#phase-pivot-literature-checks` (skip it during routine same-regime continuation). The outputs of the strategies already run stand in the journal and feed the next one.
 4. When the strategy's plan reaches its last step with its output, hand the output to the next strategy, as the strategy's Composes with section states, and step into it: the first move under it carries the walk extended by it and `step_cites`. When the output is the claim proved or refuted, the attack has closed: go to Closing below.
 
 ### A second record
@@ -473,7 +488,7 @@ Before the move: read the entry's Trigger against the `shape` fields of `problem
 
 During the move: carry out the entry's Action, reading the entry's Failure signal after each step. Before launching any process for a finite question, require the actual version 2 finite computation proposal and its independent review. The review must bind a legitimate basis (`root_finite_scope`, proved `finite_residue`, necessary `diagnostic`, independently significant `standalone`, or `counterexample`), exact finite domain, inspected saved evidence, information value, outcome/action map, stopping condition, and bounded producer/checker plan from `SEARCH.md#computation-admission-and-mandatory-interpretation`. Cheap, reproducible, already implemented, or independently checked work is not thereby necessary. A necessary bounded diagnostic remains admissible. A prefix/tail relabelling with an unresolved infinite or named tail is not a finite reduction. Tests may consume a saved certificate, but a test that secretly calls its producer is another run and needs its own admitted role.
 
-After the move: reconcile any pending receipt, then run `journal add <slug> --json '<move>'` with exactly the legacy fields below; the controller acknowledges its reserved prefix. The acknowledgment is recorded on its own, and the node's facts are observed in a separate event. When the command then fails with `recovery_required` and `node_ids`, the move is acknowledged and only its observation failed: run `search refresh` with those IDs rather than the move again. If a controlled run was used, interpret the terminal run before launching more mathematics. `search interpret` binds the recorded result and computation digests, declared or inconclusive outcome, classification, root-decision candidate, remaining obligations, and admitted next action. A run result, an interpretation candidate, or the legacy `closes` flag is evidence for review, not acceptance or root closure.
+After the move: reconcile any pending receipt, then run `journal add <slug> --json '<move>'` with the 14 legacy fields below plus an optional bounded `literature_pivot_check` when recording a phase pivot or explicit skip; the controller acknowledges its reserved prefix. The acknowledgment is recorded on its own, and the node's facts are observed in a separate event. When the command then fails with `recovery_required` and `node_ids`, the move is acknowledged and only its observation failed: run `search refresh` with those IDs rather than the move again. If a controlled run was used, interpret the terminal run before launching more mathematics. `search interpret` binds the recorded result and computation digests, declared or inconclusive outcome, classification, root-decision candidate, remaining obligations, and admitted next action. A run result, an interpretation candidate, or the legacy `closes` flag is evidence for review, not acceptance or root closure.
 
 Then read `search next` again. A changed research context requires the reviewed
 reassessment above even inside the same pass. Preserve every previous assessment
@@ -494,6 +509,7 @@ satisfy the requirement. Verification and cash-out follow their existing priorit
 - `failure_signal_fired`: true when the entry's failure signal fired during the move.
 - `problem_changed`: true when the move changed a quadruple field or a shape field. `journal add` writes the digest of `problem.json` on every line and refuses a flag that disagrees with the digest.
 - `closes`: true when the move's output is a proof of `claim` or a counterexample to it (Closing below). `journal add` refuses it while `quadruple.direction` or `quadruple.mode` is `undecided`, and refuses every move after it.
+- `literature_pivot_check` (optional): compact phase-pivot literature check metadata (`status: "skipped"` with `reason`, or `status: "executed"` with `trigger`, bounded `external_queries`, `local_extracts`, `citations`, `summary`, and optional `note_path`, defined in `STUDY.md#phase-pivot-literature-checks`). Routine same-regime moves may omit this field.
 
 When `problem_changed` is true, write the change to `problem.json` before running `journal add` (a statement move changes `quadruple.statement`, a stage move `quadruple.stage`, a direction move `quadruple.direction`, a mode move `quadruple.mode`, and any move the shape fields it settled); when the statement moved, write into `output` the deduction from the new statement back to `claim`. `journal add` validates `problem.json` as `check-problem` does and refuses the move while it fails. A quantity attacked in place of the claim with no such move is a red flag below.
 

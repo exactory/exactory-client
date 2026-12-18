@@ -819,12 +819,18 @@ The subscription-backed route uses this shape:
 }
 ```
 
-Its inspected startup contract is for Codex CLI 0.159.2 and 0.162.1 and, since
-the 0.85.1 release, for Codex CLI 0.167.0, with user configuration and rules
-disabled, at the reasoning effort of the route (`effort` in its configuration,
-`high` without the member). It accepts text evidence only. The adapter checks
-actual recorded input and rejects uninspected startup declarations, additional
-context and tool events. Codex CLI 0.167.0 records two startup inputs in the
+Its inspected startup contract is for Codex CLI 0.159.2 and 0.162.1, since the
+0.85.1 release for Codex CLI 0.167.0, since the 0.95.0 release for Codex CLI
+0.174.0 (audited 2026-12-09), and since the 0.95.2 release for Codex CLI 0.177.4
+(audited 2026-12-18 against the codesign-verified OpenAI `codex` binary SHA-256
+`6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53`), with user
+configuration and rules disabled, at the reasoning effort of the route (`effort`
+in its configuration, `high` without the member). It accepts text evidence only.
+The adapter checks actual recorded input and rejects uninspected startup
+declarations, additional context and tool events. All three Codex CLI adapters
+(`codex_cli_v1`, `codex_cli_framed_v1`, and `codex_cli_visual_v1`) share this
+single audited declaration table, and earlier 0.159.2, 0.162.1, 0.167.0, and
+0.174.0 rollouts remain verifiable offline. Codex CLI 0.167.0 records two startup inputs in the
 rollout that 0.162.1 does not record. The first is the model's tool list, an
 `additional_tools` item, and the adapter accepts it only when its digest is
 the audited digest. Since 0.93.0 the comparison leaves out the model listing
@@ -838,7 +844,17 @@ pinned. The evidence of a call records the digest of the list as the CLI
 delivered it. Codex CLI 0.167.0 gives the model `gpt-6.2-astra` one more tool,
 `send_message_to_user_async`, and another `<multi_agent_role>` text than the
 earlier models. The audit of 2026-11-22 read a rollout of `gpt-6.2-astra`; the
-model catalog gives `gpt-6.2-sol` the same tool and role text. The second is a
+model catalog gives `gpt-6.2-sol` the same tool and role text. In Codex CLI
+0.177.4, `spawn_agent` replaced its inline model listing with a pointer to
+`functions.list_agent_models` (so raw and listing-free tool digests are
+identical), added deferred tool namespaces (`mcp`, `web_search`, `plugins`,
+`apps`, `browser`, `computer_use`) while keeping MCP, plugins, apps, web search,
+browser, and computer use disabled under the harness isolation flags, and
+tightened the compact `<skills_instructions>` preamble. Two clean 5-tuples are
+pinned for 0.177.4: one for `gpt-6.3-astra`, `gpt-6.2-astra`, and `gpt-6.2-sol`,
+and one for `gpt-6-astra` and `gpt-6.1-sol`. Unisolated runs with user rules or
+MCP servers enabled produce distinct unpinned digests and continue to fail
+closed. The second is a
 developer message with the review instructions, and the adapter accepts it
 only when its text is exactly the instructions of the request. Other runtime
 contexts remain unverified until inspected and probed. The route starts the

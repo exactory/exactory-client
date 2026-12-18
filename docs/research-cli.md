@@ -5093,6 +5093,38 @@ a formulation that is the claim or a declared neighbour
 the same details); and every formulation bound (`openness_search_missing`,
 details `formulations`). When `claim_digest` names no claim of the subject or
 the native state, the export refuses with `claim_mismatch` before these checks.
+
+On native `exactory math search review` submissions (both observed external
+assignments `review-assignment:<id>` and non-instrumented isolated same-family
+subagent reviews `isolated-same-family:<id>`), any submitted
+`findings.openness.minimum` is validated against `OpennessMinimum`, checked for
+`settling_work_id` consistency against `findings.openness.outcome` and target
+claim statement equality, checked against the associated workspace store when
+`.exactory/store-v2.json` is present (`openness_gaps_unresolved`,
+`openness_search_missing`, `openness_statement_mismatch`), and bound by exact
+canonical JSON digest to the verified referee output artifact. Calling
+`exactory math search review-packet` with no positional target exports the
+objective closure review packet with `target_id` and
+`subject_envelope.target_id` normalized to `objective_id`.
+
+`exactory math search status` reports `review_standings` (counts across
+`verified_assignment`, `isolated_same_family_review`, and
+`local_unattested_review`, plus `by_independence_standing`,
+`closure_review_standing`, and `supporting_reviews_standing` kept distinct),
+while `exactory math search guard-status` stays minimal for lifecycle hooks.
+`SEARCH_TREE.md` and `final/math/SUMMARY.md` render `## Review Standing`,
+`## Acceptances`, and `## Pivot Literature Checks` (when recorded).
+
+`exactory math search replan` and `exactory math journal add` accept an optional
+bounded `literature_pivot_check` object (`status: "skipped"` with `reason`, or
+`status: "executed"` with `trigger` in `new_subfield` / `new_obstruction` /
+`post_stall_replan`, at most 4 `external_queries`, at most 2 `local_extracts`,
+at most 16 `citations`, a `summary` of at most 400 words and 2,400 bytes, and an
+optional workspace-relative `note_path` outside `.exactory/` and `.search/`,
+within 4,096 canonical bytes). Omitting the field preserves exact legacy
+`replan` and 14-key `journal.jsonl` outputs. When recorded on `search replan`,
+`exactory math search strategy-context` projects `pivot_literature_checks_total`
+and at most the latest 5 entries.
 A refused export writes no evidence object. `accept` and `complete` make the
 same checks again on the returned minimum, with the evidence checks. The
 exporter delivers records and captured source bytes from the associated common
