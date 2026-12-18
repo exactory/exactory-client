@@ -4049,6 +4049,63 @@ fn round3_openness_standing_conflicts_dates_open_audit_route_proposal_and_delive
             }),
         },
     )?;
+    // Round 4 P1: On verified-assignment route review whose referee attested outcome + minimum,
+    // stripping `outcome`, passing `outcome: null`, passing non-string `outcome`, or omitting both
+    // `outcome` and `minimum` MUST all fail closed.
+    for (idx, bad_openness) in [
+        json!({
+            "searched_at": "2026-12-18",
+            "evidence": [search_digest, reading_digest],
+            "minimum": valid_min
+        }),
+        json!({
+            "outcome": null,
+            "searched_at": "2026-12-18",
+            "evidence": [search_digest, reading_digest],
+            "minimum": valid_min
+        }),
+        json!({
+            "outcome": 42,
+            "searched_at": "2026-12-18",
+            "evidence": [search_digest, reading_digest],
+            "minimum": valid_min
+        }),
+        json!({}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let strip_ext_err = execute_search_command(
+            &attack_root,
+            &SearchCommandRequest {
+                command: "review",
+                target: None,
+                spec: json!({
+                    "target_id": route_id,
+                    "kind": "result",
+                    "decision": "approve",
+                    "blocking_objections": [],
+                    "reviewer": {"id": "rev-asg-r3-route", "attestation_id": "review-assignment:asg-r3-route"},
+                    "findings": {"openness": bad_openness}
+                }),
+                workspace_root: Some(ws.path()),
+                expected_revision: Some(rev),
+                request_id: Some(&format!("req-r4-ext-strip-{idx}")),
+                is_check: false,
+            },
+        )
+        .err()
+        .ok_or("stripping or corrupting attested outcome on verified-assignment route review must fail")?;
+        assert!(
+            strip_ext_err
+                .to_string()
+                .contains("openness_outcome_invalid")
+                || strip_ext_err.to_string().contains("findings_mismatch")
+                || strip_ext_err.to_string().contains("openness_invalid")
+                || strip_ext_err.to_string().contains("openness_mismatch"),
+            "unexpected error for verified-assignment stripped/invalid outcome case {idx}: {strip_ext_err}"
+        );
+    }
     rev = execute_search_command(
         &attack_root,
         &SearchCommandRequest {
@@ -4524,6 +4581,75 @@ fn round3_openness_standing_conflicts_dates_open_audit_route_proposal_and_delive
             "findings": {"openness": p_openness}
         }),
     )?;
+    // Round 4 P1: On isolated proposal review whose referee artifact attested outcome + minimum,
+    // stripping `outcome`, passing `outcome: null`, passing non-string `outcome`, or omitting both
+    // `outcome` and `minimum` MUST all fail closed.
+    for (idx, bad_openness) in [
+        json!({
+            "searched_at": "2026-12-18",
+            "evidence": [p_sdig, p_rdig],
+            "minimum": p_openness["minimum"]
+        }),
+        json!({
+            "outcome": null,
+            "searched_at": "2026-12-18",
+            "evidence": [p_sdig, p_rdig],
+            "minimum": p_openness["minimum"]
+        }),
+        json!({
+            "outcome": true,
+            "searched_at": "2026-12-18",
+            "evidence": [p_sdig, p_rdig],
+            "minimum": p_openness["minimum"]
+        }),
+        json!({}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let strip_iso_err = execute_search_command(
+            &p_atk,
+            &SearchCommandRequest {
+                command: "review",
+                target: None,
+                spec: json!({
+                    "target_id": p_prop_id,
+                    "kind": "proposal",
+                    "decision": "approve",
+                    "blocking_objections": [],
+                    "reviewer": {
+                        "id": "sub-pmin",
+                        "attestation_id": format!("isolated-same-family:pmin-strip-{idx}"),
+                        "isolated_subagent": {
+                            "host": "antigravity",
+                            "model_family": "google",
+                            "subagent_id": "conv-pmin",
+                            "blind_packet_sha256": p_prop_sha,
+                            "artifact_path": "work/reviews/prop-min.json",
+                            "artifact_sha256": p_prop_art,
+                            "author_context_excluded": true
+                        }
+                    },
+                    "findings": {"openness": bad_openness}
+                }),
+                workspace_root: Some(prop_ws.path()),
+                expected_revision: Some(p_rev),
+                request_id: Some(&format!("req-r4-iso-strip-{idx}")),
+                is_check: false,
+            },
+        )
+        .err()
+        .ok_or("stripping or corrupting attested outcome on isolated proposal review must fail")?;
+        assert!(
+            strip_iso_err
+                .to_string()
+                .contains("openness_outcome_invalid")
+                || strip_iso_err.to_string().contains("findings_mismatch")
+                || strip_iso_err.to_string().contains("openness_invalid")
+                || strip_iso_err.to_string().contains("openness_mismatch"),
+            "unexpected error for isolated stripped/invalid outcome case {idx}: {strip_iso_err}"
+        );
+    }
     p_rev = execute_search_command(
         &p_atk,
         &SearchCommandRequest {
@@ -4789,6 +4915,39 @@ fn round3_openness_standing_conflicts_dates_open_audit_route_proposal_and_delive
     assert!(
         p_comp_err.to_string().contains("reading_deferred"),
         "expected reading_deferred via proposal dependency, got: {p_comp_err}"
+    );
+    // Pure historical replay of a pre-0.95.2 proposal review carrying a legacy `minimum` without `outcome` must remain lossless.
+    let hist_tree_doc_no_out = fs::read_to_string(&hist_tree_path)?;
+    let mut hist_no_out: Value = serde_json::from_str(&hist_tree_doc_no_out)?;
+    if let Some(evs) = hist_no_out["events"].as_array_mut() {
+        for ev in evs.iter_mut() {
+            if ev["request_id"].as_str() == Some("req-h-rv-prop") {
+                ev["payload"]["spec"]["findings"]["openness"] = json!({
+                    "minimum": {"schema_version": 1, "statement": CLAIM_STATEMENT}
+                });
+                let new_dig =
+                    exactory_core::store::compute_canonical_digest(&ev["payload"]["spec"])?;
+                ev["payload"]["spec_digest"] = json!(new_dig);
+            }
+        }
+    }
+    fs::remove_file(&hist_tree_path)?;
+    fs::write(&hist_tree_path, serde_json::to_string_pretty(&hist_no_out)?)?;
+    let status_hist_no_out = execute_search_command(
+        &hist_attack,
+        &SearchCommandRequest {
+            command: "status",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(hist_td.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    assert_eq!(
+        status_hist_no_out["review_standings"]["closure_review_standing"]["openness_minimum_standing"],
+        json!("unvalidated_historical_minimum")
     );
     Ok(())
 }

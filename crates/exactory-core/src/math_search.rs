@@ -2905,13 +2905,23 @@ fn parse_referee_envelope_object(
             )));
         }
     };
-    let openness_outcome = openness_finding
-        .as_ref()
-        .and_then(|o| o.get("outcome"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let openness_outcome = match openness_finding.as_ref().and_then(|o| o.get("outcome")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Validation(format!(
+                    "{err_prefix}_invalid: {label} findings.openness.outcome must not be empty"
+                )));
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => {
+            return Err(CoreError::Validation(format!(
+                "{err_prefix}_invalid: {label} findings.openness.outcome must be a non-empty string"
+            )));
+        }
+    };
     let packet_sha256 = match (
         merge_envelope_str("packet_sha256")?,
         merge_envelope_str("blind_packet_sha256")?,
@@ -3224,11 +3234,23 @@ fn verify_review_semantic_claims(
             )));
         }
     };
-    let claimed_openness = claimed_openness_obj
-        .and_then(|o| o.get("outcome"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let claimed_openness = match claimed_openness_obj.and_then(|o| o.get("outcome")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Validation(format!(
+                    "{err_prefix}_openness_invalid: {label} submitted findings.openness.outcome must not be empty"
+                )));
+            }
+            Some(trimmed)
+        }
+        Some(_) => {
+            return Err(CoreError::Validation(format!(
+                "{err_prefix}_openness_invalid: {label} submitted findings.openness.outcome must be a non-empty string"
+            )));
+        }
+    };
     if let Some(claimed_openness_val) = claimed_openness {
         match output.openness_outcome {
             Some(actual_openness) if actual_openness == claimed_openness_val => {}
@@ -3260,6 +3282,55 @@ fn verify_review_semantic_claims(
         .filter(|v| !v.is_null());
     let has_minimum_binding = claimed_min.is_some() || (require_strict && actual_min.is_some());
     if has_minimum_binding {
+        if let Some(raw_actual_outcome) = output
+            .openness_finding
+            .and_then(|o| o.get("outcome"))
+            .filter(|v| !v.is_null())
+            && !raw_actual_outcome
+                .as_str()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+        {
+            return Err(CoreError::Validation(format!(
+                "{err_prefix}_openness_invalid: {label} verified referee output findings.openness.outcome must be a non-empty string"
+            )));
+        }
+        match (claimed_openness, output.openness_outcome) {
+            (Some(c_out), Some(a_out)) => {
+                if !OPENNESS_OUTCOMES.contains(&c_out) {
+                    return Err(CoreError::Validation(format!(
+                        "openness_outcome_invalid: {label} findings.openness.outcome '{c_out}' must be one of {OPENNESS_OUTCOMES:?}"
+                    )));
+                }
+                if c_out != a_out {
+                    return Err(CoreError::Validation(format!(
+                        "{err_prefix}_findings_mismatch: {label} submitted openness outcome '{c_out}' disagrees with verified referee output '{a_out}'"
+                    )));
+                }
+            }
+            (None, Some(a_out)) => {
+                return Err(CoreError::Validation(format!(
+                    "{err_prefix}_findings_mismatch: {label} omits findings.openness.outcome '{a_out}' attested in verified referee output"
+                )));
+            }
+            (Some(c_out), None) if require_strict => {
+                return Err(CoreError::Validation(format!(
+                    "{err_prefix}_findings_mismatch: {label} claims openness outcome '{c_out}' not attested in verified referee output"
+                )));
+            }
+            (Some(c_out), None) => {
+                if !OPENNESS_OUTCOMES.contains(&c_out) {
+                    return Err(CoreError::Validation(format!(
+                        "openness_outcome_invalid: {label} findings.openness.outcome '{c_out}' must be one of {OPENNESS_OUTCOMES:?}"
+                    )));
+                }
+            }
+            (None, None) => {
+                return Err(CoreError::Validation(format!(
+                    "openness_outcome_invalid: {label} binds findings.openness.minimum without a valid findings.openness.outcome"
+                )));
+            }
+        }
         match (claimed_min, actual_min) {
             (Some(c_min), Some(a_min)) => {
                 validate_openness_minimum_outcome_consistency(claimed_openness, c_min, label)?;
@@ -27469,13 +27540,25 @@ fn validate_review_openness_against_context(
             ));
         }
     };
-    let outcome = openness_obj
-        .get("outcome")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let outcome = match openness_obj.get("outcome") {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if OPENNESS_OUTCOMES.contains(&trimmed) {
+                trimmed
+            } else {
+                return Err(CoreError::Validation(format!(
+                    "openness_outcome_invalid: review target '{target_id}' findings.openness.outcome '{trimmed}' must be one of {OPENNESS_OUTCOMES:?}"
+                )));
+            }
+        }
+        _ => {
+            return Err(CoreError::Validation(format!(
+                "openness_outcome_invalid: review target '{target_id}' findings.openness.outcome is required alongside findings.openness.minimum and must be one of {OPENNESS_OUTCOMES:?}"
+            )));
+        }
+    };
     validate_openness_minimum_outcome_consistency(
-        outcome,
+        Some(outcome),
         minimum,
         &format!("review target '{target_id}'"),
     )?;

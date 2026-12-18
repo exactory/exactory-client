@@ -1782,7 +1782,23 @@ pub(crate) fn validate_openness_finding_against_store(
                     .into(),
             )
         })?;
-    let outcome = finding.get("outcome").and_then(Value::as_str).unwrap_or("");
+    let outcome = match finding.get("outcome") {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if OPENNESS_OUTCOMES.contains(&trimmed) {
+                trimmed
+            } else {
+                return Err(CoreError::Validation(format!(
+                    "openness_outcome_invalid: findings.openness.outcome '{trimmed}' must be one of {OPENNESS_OUTCOMES:?}"
+                )));
+            }
+        }
+        _ => {
+            return Err(CoreError::Validation(format!(
+                "openness_outcome_invalid: findings.openness.outcome is required alongside findings.openness.minimum and must be one of {OPENNESS_OUTCOMES:?}"
+            )));
+        }
+    };
     let gaps = list_minimum_gaps_inner(minimum, statement, snapshot, false)?;
     let bound: BTreeSet<String> = match finding.get("evidence") {
         None | Some(Value::Null) if delivered.is_some() => BTreeSet::new(),
