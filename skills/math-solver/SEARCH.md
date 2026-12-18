@@ -1071,7 +1071,7 @@ isolated same-family subagent for native `math-solver` review, submit
 
 ```text
 reviewer.isolated_subagent = {
-  host: Text,
+  host: "codex" | "claude" | "antigravity",
   model_family: Text,
   subagent_id: Text,
   blind_packet_sha256: SHA256,
@@ -1081,29 +1081,95 @@ reviewer.isolated_subagent = {
 }
 ```
 
+The JSON file at `artifact_path` (confined inside the workspace, with no
+symlinks, verified against `artifact_sha256`) must be a strict JSON object with
+these required bindings:
+
+```text
+IsolatedRefereeArtifact = {
+  decision: "approve" | "revise" | "reject",
+  target_id: TargetID,
+  packet_sha256: SHA256,
+  reviewer_id: ActorID,
+  subagent_id: Text,
+  blocking_objections: [Text],
+  objective_id?: ObjectiveID,      // required for checkpoint targets
+  contract_digest?: SHA256,        // required for checkpoint targets
+  classification?: "analytical" | "computational",
+  findings?: {openness?: {outcome: "supported_open"|"already_solved"|"unresolved",
+                          minimum?: OpennessMinimum, evidence?: [SHA256],
+                          searched_at?: Text, statement_digest?: SHA256,
+                          coverage?: Text, reason?: Text}}
+}
+```
+
+Example checkpoint artifact (`work/reviews/ckpt-01.json`) and submission:
+
+```json
+{
+  "decision": "approve",
+  "target_id": "checkpoint-000001",
+  "objective_id": "objective-000001",
+  "contract_digest": "<64-hex-contract-digest>",
+  "packet_sha256": "<64-hex-packet-sha256>",
+  "reviewer_id": "sub-ckpt-1",
+  "subagent_id": "conv-ckpt-1",
+  "blocking_objections": [],
+  "findings": {"openness": {"outcome": "supported_open"}}
+}
+```
+
+```json
+{
+  "target_id": "checkpoint-000001",
+  "kind": "result",
+  "decision": "approve",
+  "blocking_objections": [],
+  "reviewer": {
+    "id": "sub-ckpt-1",
+    "attestation_id": "isolated-same-family:ckpt-1",
+    "isolated_subagent": {
+      "host": "antigravity",
+      "model_family": "google",
+      "subagent_id": "conv-ckpt-1",
+      "blind_packet_sha256": "<64-hex-packet-sha256>",
+      "artifact_path": "work/reviews/ckpt-01.json",
+      "artifact_sha256": "<64-hex-artifact-sha256>",
+      "author_context_excluded": true
+    }
+  },
+  "findings": {"openness": {"outcome": "supported_open"}}
+}
+```
+
 The controller verifies the confined workspace artifact bytes against
 `artifact_sha256`, checks the referee envelope against `target_id`,
-`blind_packet_sha256`, `decision`, `blocking_objections`, `findings.openness`,
-and (when present) `findings.openness.minimum` against both the referee output
-and the associated workspace store, refuses artifact reuse across reviews, and
-requires distinct `subagent_id` values on standalone proposals. Stored reviews
-carry `standing: "isolated_same_family_review"`,
+`blind_packet_sha256`, `reviewer_id`, `subagent_id`, `decision`,
+`blocking_objections`, checkpoint `objective_id` and `contract_digest`,
+`findings.openness`, and (when `minimum` is present on either side)
+bidirectionally binds `findings.openness` (`minimum`, `evidence`,
+`searched_at`, `statement_digest`, `coverage`, `reason`) to the referee output
+and validates it against the associated workspace store (resolved via
+`spec.workspace` or ancestor discovery) at review, accept, complete, and audit.
+It refuses artifact reuse across reviews and requires distinct `subagent_id`
+values on standalone proposals. Stored reviews carry
+`standing: "isolated_same_family_review"`,
 `independence_standing: "single_family_degraded"`,
 `performer_independence: "isolated_same_family"`, and no instrumented
 `isolation_assurance_tier`.
 
 `search status` exposes `review_standings` with counts by provenance
 (`verified_assignment`, `isolated_same_family_review`,
-`local_unattested_review`), per-independence counts, `closure_review_standing`,
-and `supporting_reviews_standing` separately. `SEARCH_TREE.md` and
-`final/math/SUMMARY.md` render `## Review Standing` and `## Acceptances` with
-explicit non-instrumented subagent provenance (`host`, `model_family`,
-`subagent_id`). Calling `search review-packet` without a positional target
-exports the objective closure packet with `target_id` and
-`subject_envelope.target_id` normalized to `objective_id`. Isolated same-family
-lineage is never conflated with observed external-route attestations and is
-refused by `search deliver-attempt` and `search deliver-closure`
-(`isolated_same_family_delivery_unsupported`).
+`local_unattested_review`), per-independence counts, `closure_review_standing`
+(including `openness_minimum_verified`), and `supporting_reviews_standing`
+separately. `SEARCH_TREE.md` and `final/math/SUMMARY.md` render
+`## Review Standing` and `## Acceptances` with explicit non-instrumented
+subagent provenance (`host`, `model_family`, `subagent_id`). Calling
+`search review-packet` without a positional target exports the objective closure
+packet with `target_id` and `subject_envelope.target_id` normalized to
+`objective_id`. Isolated same-family lineage is never conflated with observed
+external-route attestations and is refused by `search deliver-attempt` and
+`search deliver-closure` (`isolated_same_family_delivery_unsupported`).
 
 Before it writes the packet, `review-packet` checks the declaration against the
 records of that store, in this order: the minimum's schema (`invalid_record`);

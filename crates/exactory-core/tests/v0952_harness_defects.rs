@@ -11,7 +11,7 @@ use exactory_core::math_search::{
     execute_search_command, format_search_command_help, init_attack, plan_attack, rank_attack,
 };
 use exactory_core::problem::{init_problem_workspace, record_problem_statement};
-use exactory_core::research::{record_literature_search, record_reading};
+use exactory_core::research::{defer_source, record_literature_search, record_reading};
 use exactory_core::review::{
     EXCLUDED_SOURCES, create_review_assignment, record_review_run, record_route_probe,
     register_review_route, set_review_budget,
@@ -1730,8 +1730,11 @@ fn search_help_documents_isolated_same_family_and_pivot_literature_check() -> Te
     let review_help = format_search_command_help(Some("review"))?;
     let review_text = serde_json::to_string(&review_help)?;
     assert!(
-        review_text.contains("isolated-same-family:") && review_text.contains("isolated_subagent"),
-        "search help review must document isolated-same-family:<id> and isolated_subagent: {review_help}"
+        review_text.contains("isolated-same-family:")
+            && review_text.contains("isolated_subagent")
+            && review_text.contains("codex|claude|antigravity")
+            && review_text.contains("SEARCH.md#isolated-same-family-subagent-reviews"),
+        "search help review must document isolated-same-family:<id>, host enum, and artifact contract: {review_help}"
     );
     let pkt_help = format_search_command_help(Some("review-packet"))?;
     let pkt_text = serde_json::to_string(&pkt_help)?;
@@ -2196,5 +2199,992 @@ fn journal_add_supports_optional_pivot_literature_check_while_preserving_legacy_
     assert_eq!(budget["moves_used"], json!(3));
     let status = compute_attack_status(&root, "phase-pivot")?;
     assert_eq!(status["budget"]["moves_used"], json!(3));
+    Ok(())
+}
+
+#[test]
+fn round2_openness_fixes_cover_route_statements_nested_stores_live_recheck_and_legacy_replay()
+-> TestResult {
+    // 1. Pre-0.95.2 policy_version=2 tree.json carrying a legacy incomplete schema-1 minimum
+    //    MUST still replay cleanly on status, next, and render (P1-2).
+    let legacy_ws = tempdir()?;
+    let legacy_attack = legacy_ws.path().join("attack");
+    let leg_init = execute_search_command(
+        &legacy_attack,
+        &SearchCommandRequest {
+            command: "init",
+            target: None,
+            spec: build_contract("main"),
+            workspace_root: Some(legacy_ws.path()),
+            expected_revision: Some(0),
+            request_id: Some("req-leg-init"),
+            is_check: false,
+        },
+    )?;
+    let leg_rev = leg_init["revision"].as_u64().ok_or("rev")?;
+    let leg_prop = execute_search_command(
+        &legacy_attack,
+        &SearchCommandRequest {
+            command: "propose",
+            target: None,
+            spec: build_proposal("spectral", "main"),
+            workspace_root: Some(legacy_ws.path()),
+            expected_revision: Some(leg_rev),
+            request_id: Some("req-leg-prop"),
+            is_check: false,
+        },
+    )?;
+    let leg_prop_id = leg_prop["result"]["proposal_id"]
+        .as_str()
+        .ok_or("prop_id")?
+        .to_string();
+    let leg_pkt = execute_search_command(
+        &legacy_attack,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some(&leg_prop_id),
+            spec: json!({}),
+            workspace_root: Some(legacy_ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let leg_pkt_sha = leg_pkt["packet_sha256"]
+        .as_str()
+        .ok_or("pkt_sha")?
+        .to_string();
+    // Simulate a pre-0.95.2 policy-v2 review event with an incomplete schema-1 minimum.
+    let leg_tree_path = legacy_attack.join(".search/tree.json");
+    let mut leg_tree: Value = serde_json::from_slice(&fs::read(&leg_tree_path)?)?;
+    let legacy_spec = json!({
+        "target_id": leg_prop_id,
+        "kind": "proposal",
+        "decision": "approve",
+        "blocking_objections": [],
+        "reviewer": {"id": "legacy-rev", "attestation_id": "local-test"},
+        "findings": {
+            "openness": {
+                "outcome": "supported_open",
+                "minimum": {"schema_version": 1, "statement": CLAIM_STATEMENT, "neighbours": [], "searches": []}
+            }
+        }
+    });
+    let leg_spec_digest = exactory_core::store::compute_canonical_digest(&legacy_spec)?;
+    leg_tree["events"]
+        .as_array_mut()
+        .ok_or("events")?
+        .push(json!({
+            "sequence": 3,
+            "request_id": "req-leg-rv",
+            "kind": "review",
+            "payload": {
+                "command": "review",
+                "target": null,
+                "spec": legacy_spec,
+                "spec_digest": leg_spec_digest,
+                "policy_version": 2,
+                "admission": {
+                    "standing": "local_unattested_review",
+                    "reviewed_packet_sha256": leg_pkt_sha
+                },
+                "result": {
+                    "review_id": "review-000001",
+                    "standing": "local_unattested_review"
+                }
+            }
+        }));
+    fs::remove_file(&leg_tree_path)?;
+    fs::write(&leg_tree_path, serde_json::to_vec(&leg_tree)?)?;
+    let leg_status = execute_search_command(
+        &legacy_attack,
+        &SearchCommandRequest {
+            command: "status",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(legacy_ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    assert_eq!(leg_status["revision"], json!(3));
+
+    // 2. Submitting openness.minimum in a workspace with NO store MUST fail with openness_store_missing.
+    let no_store_ws = tempdir()?;
+    let no_store_attack = no_store_ws.path().join("attack");
+    let ns_init = execute_search_command(
+        &no_store_attack,
+        &SearchCommandRequest {
+            command: "init",
+            target: None,
+            spec: build_contract("main"),
+            workspace_root: Some(no_store_ws.path()),
+            expected_revision: Some(0),
+            request_id: Some("req-ns-init"),
+            is_check: false,
+        },
+    )?;
+    let ns_rev = ns_init["revision"].as_u64().ok_or("rev")?;
+    let ns_pkt = execute_search_command(
+        &no_store_attack,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(no_store_ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let ns_sha = ns_pkt["packet_sha256"].as_str().ok_or("sha")?.to_string();
+    let ns_min = json!({
+        "schema_version": 2,
+        "statement": CLAIM_STATEMENT,
+        "neighbours": [],
+        "searches": [{"formulation": CLAIM_STATEMENT, "search_digest": "a".repeat(64)}],
+        "reading_digests": [],
+        "settling_work_id": null
+    });
+    let ns_art_sha = write_isolated_review_artifact(
+        no_store_ws.path(),
+        "work/reviews/ns.json",
+        &json!({
+            "decision": "approve",
+            "target_id": "objective-000001",
+            "packet_sha256": ns_sha,
+            "reviewer_id": "sub-ns",
+            "subagent_id": "conv-ns",
+            "blocking_objections": [],
+            "findings": {"openness": {"outcome": "supported_open", "minimum": ns_min}}
+        }),
+    )?;
+    let no_store_err = execute_search_command(
+        &no_store_attack,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": "objective-000001",
+                "kind": "result",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {
+                    "id": "sub-ns",
+                    "attestation_id": "isolated-same-family:ns-1",
+                    "isolated_subagent": {
+                        "host": "antigravity",
+                        "model_family": "google",
+                        "subagent_id": "conv-ns",
+                        "blind_packet_sha256": ns_sha,
+                        "artifact_path": "work/reviews/ns.json",
+                        "artifact_sha256": ns_art_sha,
+                        "author_context_excluded": true
+                    }
+                },
+                "findings": {"openness": {"outcome": "supported_open", "minimum": ns_min}}
+            }),
+            workspace_root: Some(no_store_ws.path()),
+            expected_revision: Some(ns_rev),
+            request_id: Some("req-ns-rv"),
+            is_check: false,
+        },
+    )
+    .err()
+    .ok_or("minimum without workspace store must fail")?;
+    assert!(
+        no_store_err.to_string().contains("openness_store_missing"),
+        "expected openness_store_missing, got: {no_store_err}"
+    );
+
+    // 3. Nested workspace (store at ws/, attack at ws/nested/deep/attack), route statement binding (P1-4),
+    //    ancestor store lookup for isolated reviews (P1-5), bidirectional finding binding + date/evidence
+    //    checks + live use-time recheck at accept/complete/audit after post-review source deferral (P1-3).
+    let ws = tempdir()?;
+    let mut ws_rev = init_workspace_with_verified_route(ws.path())?;
+    let paper_file = ws.path().join("work/paper.txt");
+    fs::create_dir_all(ws.path().join("work"))?;
+    fs::write(
+        &paper_file,
+        "Theorem 1: Prior work leaves Q(n) >= 2 open for all n >= 2.\n",
+    )?;
+    let imp = import_fulltext_file(
+        ws.path(),
+        "arxiv:2601.00002v1",
+        &paper_file,
+        &FulltextOrigin {
+            saved_by: "tester".to_string(),
+            obtained_from: "https://arxiv.org/abs/2601.00002v1".to_string(),
+            obtained_at: "2026-12-18T00:00:00Z".to_string(),
+            statement: "prior art text".to_string(),
+        },
+        "imp-r2",
+        ws_rev,
+    )?;
+    ws_rev = imp["revision"].as_u64().ok_or("rev")?;
+    let source_id = imp["result"]["id"].as_str().ok_or("sid")?.to_string();
+    let text_artifact = imp["result"]["text"].clone();
+    let seven_notes = json!({
+        "problem": {"status": "present", "text": "Spectral price lower bound."},
+        "claims": {"status": "present", "text": "Leaves Q(n) >= 2 open."},
+        "assumptions": {"status": "present", "text": "Real planar tensors."},
+        "methods": {"status": "present", "text": "Spectral comparison."},
+        "evidence": {"status": "present", "text": "Theorem 1."},
+        "limitations": {"status": "present", "text": "Does not settle n >= 2."},
+        "relevance": {"status": "present", "text": "Direct prior work."}
+    });
+    ws_rev = record_reading(
+        ws.path(),
+        json!({
+            "id": "read-r2",
+            "version_id": "arxiv:2601.00002v1",
+            "source_id": source_id,
+            "depth": "fulltext",
+            "note": "Read fulltext confirming Q(n) >= 2 remains open.",
+            "notes": seven_notes,
+            "inspections": [{
+                "kind": "fulltext",
+                "link": {
+                    "version_id": "arxiv:2601.00002v1",
+                    "source_id": source_id,
+                    "artifact": text_artifact
+                },
+                "excerpt": "Prior work leaves Q(n) >= 2 open"
+            }]
+        }),
+        ws_rev,
+        "rd-r2",
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    ws_rev = record_literature_search(
+        ws.path(),
+        json!({
+            "id": "search-r2",
+            "profile": "research",
+            "purpose": "direct",
+            "question": CLAIM_STATEMENT,
+            "queries": [CLAIM_STATEMENT],
+            "responses": [],
+            "captured_at": "2026-12-18T00:00:00Z",
+            "coverage": [{"query": CLAIM_STATEMENT, "kind": "complete", "inspected_count": 1}],
+            "found_work_ids": ["arxiv:2601.00002v1"],
+            "verdict": "novel-confirmed",
+            "cited_work_ids": ["arxiv:2601.00002v1"],
+            "impact": "Confirms open.",
+            "dispositions": {"arxiv:2601.00002v1": "relevant"},
+            "gaps": []
+        }),
+        ws_rev,
+        "srch-r2",
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+
+    let snap = ResearchStore::open(ws.path(), false)?.load_snapshot()?;
+    let search_digest = snap.records["literature_search"]["search-r2"]
+        .digest
+        .clone();
+    let reading_digest = snap.records["reading"]["read-r2"].digest.clone();
+    let valid_min = json!({
+        "schema_version": 2,
+        "statement": CLAIM_STATEMENT,
+        "neighbours": [],
+        "searches": [{"formulation": CLAIM_STATEMENT, "search_digest": search_digest}],
+        "reading_digests": [reading_digest],
+        "settling_work_id": null
+    });
+
+    let nested_ws = ws.path().join("nested/deep");
+    let attack_root = nested_ws.join("attack");
+    fs::create_dir_all(&nested_ws)?;
+    let init = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "init",
+            target: None,
+            spec: build_contract("main"),
+            workspace_root: Some(&nested_ws),
+            expected_revision: Some(0),
+            request_id: Some("req-r2-init"),
+            is_check: false,
+        },
+    )?;
+    let mut rev = init["revision"].as_u64().ok_or("rev")?;
+    let contract_digest = init["result"]["contract_digest"]
+        .as_str()
+        .ok_or("cd")?
+        .to_string();
+    rev = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "focus",
+            target: None,
+            spec: json!({"session_id": "antigravity:conv-r2", "focus_request_id": "foc-r2"}),
+            workspace_root: Some(&nested_ws),
+            expected_revision: Some(rev),
+            request_id: Some("req-r2-foc"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+
+    // Propose an auxiliary lemma to allocate obligation-000002, then propose main with a route
+    // whose conclusion is "obligation-000001".
+    let mut aux_prop_spec = build_proposal("analytic", "aux");
+    aux_prop_spec["claim"] = json!({
+        "statement": "Auxiliary lemma P holds for all n >= 2.",
+        "quantifiers": ["forall n >= 2"],
+        "assumption_ids": ["A1"],
+        "proof_policy": "reviewed",
+        "scope": {"kind": "named", "name": "aux_lemma"}
+    });
+    rev = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "propose",
+            target: None,
+            spec: aux_prop_spec,
+            workspace_root: Some(&nested_ws),
+            expected_revision: Some(rev),
+            request_id: Some("req-r2-aux-prop"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    let mut prop_spec = build_proposal("analytic", "main");
+    prop_spec["route"] = json!({
+        "conclusion": "obligation-000001",
+        "premises": ["obligation-000002"]
+    });
+    let prop = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "propose",
+            target: None,
+            spec: prop_spec,
+            workspace_root: Some(&nested_ws),
+            expected_revision: Some(rev),
+            request_id: Some("req-r2-prop"),
+            is_check: false,
+        },
+    )?;
+    rev = prop["revision"].as_u64().ok_or("rev")?;
+    let prop_id = prop["result"]["proposal_id"]
+        .as_str()
+        .ok_or("pid")?
+        .to_string();
+    let route_id = "route-000001";
+
+    // P1-4: Route review with mismatched statement in openness.minimum MUST fail with openness_statement_mismatch.
+    let route_pkt = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some(route_id),
+            spec: json!({}),
+            workspace_root: Some(&nested_ws),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let route_sha = route_pkt["packet_sha256"]
+        .as_str()
+        .ok_or("rsha")?
+        .to_string();
+    let wrong_stmt_min = json!({
+        "schema_version": 2,
+        "statement": "Unrelated statement that does not match obligation-000001.",
+        "neighbours": [],
+        "searches": [{"formulation": "Unrelated statement that does not match obligation-000001.", "search_digest": search_digest}],
+        "reading_digests": [reading_digest],
+        "settling_work_id": null
+    });
+    let route_art_sha = write_isolated_review_artifact(
+        &nested_ws,
+        "work/reviews/route-bad.json",
+        &json!({
+            "decision": "approve",
+            "target_id": route_id,
+            "packet_sha256": route_sha,
+            "reviewer_id": "sub-rt",
+            "subagent_id": "conv-rt",
+            "blocking_objections": [],
+            "findings": {"openness": {"outcome": "supported_open", "minimum": wrong_stmt_min}}
+        }),
+    )?;
+    let route_err = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": route_id,
+                "kind": "result",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {
+                    "id": "sub-rt",
+                    "attestation_id": "isolated-same-family:rt-1",
+                    "isolated_subagent": {
+                        "host": "antigravity",
+                        "model_family": "google",
+                        "subagent_id": "conv-rt",
+                        "blind_packet_sha256": route_sha,
+                        "artifact_path": "work/reviews/route-bad.json",
+                        "artifact_sha256": route_art_sha,
+                        "author_context_excluded": true
+                    }
+                },
+                "findings": {"openness": {"outcome": "supported_open", "minimum": wrong_stmt_min}}
+            }),
+            workspace_root: Some(&nested_ws),
+            expected_revision: Some(rev),
+            request_id: Some("req-r2-rt-bad"),
+            is_check: false,
+        },
+    )
+    .err()
+    .ok_or("route review with unrelated statement minimum must fail")?;
+    assert!(
+        route_err
+            .to_string()
+            .contains("openness_statement_mismatch"),
+        "expected openness_statement_mismatch on route review, got: {route_err}"
+    );
+
+    // P1-5: Nested isolated review with fake search_digest MUST still resolve ancestor store at ws/ and reject.
+    let fake_nested_min = json!({
+        "schema_version": 2,
+        "statement": CLAIM_STATEMENT,
+        "neighbours": [],
+        "searches": [{"formulation": CLAIM_STATEMENT, "search_digest": "e".repeat(64)}],
+        "reading_digests": [reading_digest],
+        "settling_work_id": null
+    });
+    let fake_rt_sha = write_isolated_review_artifact(
+        &nested_ws,
+        "work/reviews/route-fake.json",
+        &json!({
+            "decision": "approve",
+            "target_id": route_id,
+            "packet_sha256": route_sha,
+            "reviewer_id": "sub-rt2",
+            "subagent_id": "conv-rt2",
+            "blocking_objections": [],
+            "findings": {"openness": {"outcome": "supported_open", "minimum": fake_nested_min}}
+        }),
+    )?;
+    let nested_err = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": route_id,
+                "kind": "result",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {
+                    "id": "sub-rt2",
+                    "attestation_id": "isolated-same-family:rt-2",
+                    "isolated_subagent": {
+                        "host": "antigravity",
+                        "model_family": "google",
+                        "subagent_id": "conv-rt2",
+                        "blind_packet_sha256": route_sha,
+                        "artifact_path": "work/reviews/route-fake.json",
+                        "artifact_sha256": fake_rt_sha,
+                        "author_context_excluded": true
+                    }
+                },
+                "findings": {"openness": {"outcome": "supported_open", "minimum": fake_nested_min}}
+            }),
+            workspace_root: Some(&nested_ws),
+            expected_revision: Some(rev),
+            request_id: Some("req-r2-rt-fake"),
+            is_check: false,
+        },
+    )
+    .err()
+    .ok_or("nested isolated review must validate against ancestor store")?;
+    assert!(
+        nested_err.to_string().contains("openness_search_missing"),
+        "expected openness_search_missing from ancestor store, got: {nested_err}"
+    );
+
+    // P1-3: Early searched_at date, missing evidence digest, and bidirectional stripping of referee minimum MUST fail.
+    let prop_pkt = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some(&prop_id),
+            spec: json!({}),
+            workspace_root: Some(&nested_ws),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let prop_sha = prop_pkt["packet_sha256"]
+        .as_str()
+        .ok_or("psha")?
+        .to_string();
+    let prop_art_sha = write_isolated_review_artifact(
+        &nested_ws,
+        "work/reviews/prop-r2.json",
+        &json!({
+            "decision": "approve",
+            "target_id": prop_id,
+            "packet_sha256": prop_sha,
+            "reviewer_id": "sub-p-r2",
+            "subagent_id": "conv-p-r2",
+            "blocking_objections": []
+        }),
+    )?;
+    rev = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": prop_id,
+                "kind": "proposal",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {
+                    "id": "sub-p-r2",
+                    "attestation_id": "isolated-same-family:p-r2",
+                    "isolated_subagent": {
+                        "host": "antigravity",
+                        "model_family": "google",
+                        "subagent_id": "conv-p-r2",
+                        "blind_packet_sha256": prop_sha,
+                        "artifact_path": "work/reviews/prop-r2.json",
+                        "artifact_sha256": prop_art_sha,
+                        "author_context_excluded": true
+                    }
+                },
+                "findings": {"statement": "ok"}
+            }),
+            workspace_root: Some(&nested_ws),
+            expected_revision: Some(rev),
+            request_id: Some("req-r2-rv-prop"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    let adm = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "admit",
+            target: Some(&prop_id),
+            spec: json!({}),
+            workspace_root: Some(&nested_ws),
+            expected_revision: Some(rev),
+            request_id: Some("req-r2-admit"),
+            is_check: false,
+        },
+    )?;
+    rev = adm["revision"].as_u64().ok_or("rev")?;
+    let node_id = adm["result"]["node_id"].as_str().ok_or("nid")?.to_string();
+    let step_sha = write_reviewed_step_evidence(&attack_root, "main", "step-1")?;
+    let ckpt = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "checkpoint",
+            target: Some(&node_id),
+            spec: json!({
+                "kind": "proof",
+                "origin": {"kind": "external_result"},
+                "obligation_id": "obligation-000001",
+                "evidence_digests": [step_sha],
+                "intended_outcome": "proof",
+                "classification": "analytical",
+                "standard": "reviewed",
+                "claim": build_contract("main")["original_claim"]
+            }),
+            workspace_root: Some(&nested_ws),
+            expected_revision: Some(rev),
+            request_id: Some("req-r2-ckpt"),
+            is_check: false,
+        },
+    )?;
+    rev = ckpt["revision"].as_u64().ok_or("rev")?;
+    let ckpt_id = ckpt["result"]["checkpoint_id"]
+        .as_str()
+        .ok_or("cid")?
+        .to_string();
+    let ckpt_pkt = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some(&ckpt_id),
+            spec: json!({}),
+            workspace_root: Some(&nested_ws),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let ckpt_sha = ckpt_pkt["packet_sha256"]
+        .as_str()
+        .ok_or("csha")?
+        .to_string();
+
+    // Early searched_at date (2026-12-01 < captured_at 2026-12-18) MUST fail with openness_search_date.
+    let early_art_sha = write_isolated_review_artifact(
+        &nested_ws,
+        "work/reviews/ckpt-early.json",
+        &json!({
+            "decision": "approve",
+            "target_id": ckpt_id,
+            "objective_id": "objective-000001",
+            "contract_digest": contract_digest,
+            "packet_sha256": ckpt_sha,
+            "reviewer_id": "sub-early",
+            "subagent_id": "conv-early",
+            "blocking_objections": [],
+            "findings": {
+                "openness": {
+                    "outcome": "supported_open",
+                    "searched_at": "2026-12-01",
+                    "evidence": [search_digest, reading_digest],
+                    "minimum": valid_min
+                }
+            }
+        }),
+    )?;
+    let early_err = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": ckpt_id,
+                "kind": "result",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {
+                    "id": "sub-early",
+                    "attestation_id": "isolated-same-family:early-1",
+                    "isolated_subagent": {
+                        "host": "antigravity",
+                        "model_family": "google",
+                        "subagent_id": "conv-early",
+                        "blind_packet_sha256": ckpt_sha,
+                        "artifact_path": "work/reviews/ckpt-early.json",
+                        "artifact_sha256": early_art_sha,
+                        "author_context_excluded": true
+                    }
+                },
+                "findings": {
+                    "openness": {
+                        "outcome": "supported_open",
+                        "searched_at": "2026-12-01",
+                        "evidence": [search_digest, reading_digest],
+                        "minimum": valid_min
+                    }
+                }
+            }),
+            workspace_root: Some(&nested_ws),
+            expected_revision: Some(rev),
+            request_id: Some("req-r2-early"),
+            is_check: false,
+        },
+    )
+    .err()
+    .ok_or("early searched_at must fail")?;
+    assert!(
+        early_err.to_string().contains("openness_search_date"),
+        "expected openness_search_date, got: {early_err}"
+    );
+
+    // Stripping referee-attested minimum on submission MUST fail bidirectionally.
+    let strip_err = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": ckpt_id,
+                "kind": "result",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {
+                    "id": "sub-early",
+                    "attestation_id": "isolated-same-family:strip-1",
+                    "isolated_subagent": {
+                        "host": "antigravity",
+                        "model_family": "google",
+                        "subagent_id": "conv-early",
+                        "blind_packet_sha256": ckpt_sha,
+                        "artifact_path": "work/reviews/ckpt-early.json",
+                        "artifact_sha256": early_art_sha,
+                        "author_context_excluded": true
+                    }
+                },
+                "findings": {"openness": {"outcome": "supported_open"}}
+            }),
+            workspace_root: Some(&nested_ws),
+            expected_revision: Some(rev),
+            request_id: Some("req-r2-strip"),
+            is_check: false,
+        },
+    )
+    .err()
+    .ok_or("stripping referee minimum must fail")?;
+    assert!(
+        strip_err.to_string().contains("openness_mismatch"),
+        "expected openness_mismatch when stripping referee minimum, got: {strip_err}"
+    );
+
+    // Record valid checkpoint review with full bound finding (minimum + evidence + searched_at).
+    let good_openness = json!({
+        "outcome": "supported_open",
+        "searched_at": "2026-12-18",
+        "evidence": [search_digest, reading_digest],
+        "minimum": valid_min
+    });
+    let good_art_sha = write_isolated_review_artifact(
+        &nested_ws,
+        "work/reviews/ckpt-good.json",
+        &json!({
+            "decision": "approve",
+            "target_id": ckpt_id,
+            "objective_id": "objective-000001",
+            "contract_digest": contract_digest,
+            "packet_sha256": ckpt_sha,
+            "reviewer_id": "sub-good",
+            "subagent_id": "conv-good",
+            "blocking_objections": [],
+            "findings": {"openness": good_openness}
+        }),
+    )?;
+    rev = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": ckpt_id,
+                "kind": "result",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {
+                    "id": "sub-good",
+                    "attestation_id": "isolated-same-family:good-1",
+                    "isolated_subagent": {
+                        "host": "antigravity",
+                        "model_family": "google",
+                        "subagent_id": "conv-good",
+                        "blind_packet_sha256": ckpt_sha,
+                        "artifact_path": "work/reviews/ckpt-good.json",
+                        "artifact_sha256": good_art_sha,
+                        "author_context_excluded": true
+                    }
+                },
+                "findings": {"openness": good_openness}
+            }),
+            workspace_root: Some(&nested_ws),
+            expected_revision: Some(rev),
+            request_id: Some("req-r2-good"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+
+    // Accept and complete cleanly with verified OpennessMinimum (checking openness_minimum_verified == true).
+    let acc = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "accept",
+            target: Some(&ckpt_id),
+            spec: json!({
+                "outcome": "proof",
+                "classification": "analytical",
+                "standard": "reviewed",
+                "dependency_ids": []
+            }),
+            workspace_root: Some(&nested_ws),
+            expected_revision: Some(rev),
+            request_id: Some("req-r2-acc"),
+            is_check: false,
+        },
+    )?;
+    rev = acc["revision"].as_u64().ok_or("rev")?;
+    let acc_id = acc["result"]["acceptance_id"]
+        .as_str()
+        .ok_or("aid")?
+        .to_string();
+
+    let cls_pkt = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(&nested_ws),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let cls_sha = cls_pkt["packet_sha256"]
+        .as_str()
+        .ok_or("clssha")?
+        .to_string();
+    let cls_art_sha = write_isolated_review_artifact(
+        &nested_ws,
+        "work/reviews/cls-good.json",
+        &json!({
+            "decision": "approve",
+            "target_id": "objective-000001",
+            "objective_id": "objective-000001",
+            "contract_digest": contract_digest,
+            "packet_sha256": cls_sha,
+            "reviewer_id": "sub-cls-good",
+            "subagent_id": "conv-cls-good",
+            "blocking_objections": [],
+            "findings": {"openness": good_openness}
+        }),
+    )?;
+    rev = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": "objective-000001",
+                "kind": "result",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {
+                    "id": "sub-cls-good",
+                    "attestation_id": "isolated-same-family:cls-good-1",
+                    "isolated_subagent": {
+                        "host": "antigravity",
+                        "model_family": "google",
+                        "subagent_id": "conv-cls-good",
+                        "blind_packet_sha256": cls_sha,
+                        "artifact_path": "work/reviews/cls-good.json",
+                        "artifact_sha256": cls_art_sha,
+                        "author_context_excluded": true
+                    }
+                },
+                "findings": {"openness": good_openness}
+            }),
+            workspace_root: Some(&nested_ws),
+            expected_revision: Some(rev),
+            request_id: Some("req-r2-cls-rv"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    rev = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "complete",
+            target: None,
+            spec: json!({
+                "outcome": "proof",
+                "acceptance_ids": [acc_id],
+                "deliverables": ["proof.tex"]
+            }),
+            workspace_root: Some(&nested_ws),
+            expected_revision: Some(rev),
+            request_id: Some("req-r2-comp"),
+            is_check: false,
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    let status_good = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "status",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(&nested_ws),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    assert_eq!(
+        status_good["review_standings"]["closure_review_standing"]["openness_minimum_verified"],
+        json!(true)
+    );
+
+    // Now defer the bound source in the ancestor store AFTER completion and verify live audit catches openness_minimum_stale!
+    let store_for_defer = ResearchStore::open(ws.path(), false)?;
+    let defer_arts = store_for_defer.build_artifact_store();
+    let auth_ref = defer_arts.put_bytes(b"owner authorized deferral", "text/plain")?;
+    let ev_ref = defer_arts.put_bytes(b"mirror unavailable", "text/plain")?;
+    let _ = defer_source(
+        ws.path(),
+        json!({
+            "id": "defer-r2",
+            "profile": "research",
+            "version_id": "arxiv:2601.00002v1",
+            "reason": "paywall_or_recheck",
+            "authorization": auth_ref,
+            "acquisition_evidence": [ev_ref],
+            "dependent_claims": ["c1"],
+            "continuing_work": ["c2"]
+        }),
+        ws_rev,
+        "req-defer-r2",
+    )?;
+    let audit_after_defer = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "audit",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(&nested_ws),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let audit_findings = audit_after_defer["findings"]
+        .as_array()
+        .ok_or("audit findings")?;
+    assert!(
+        audit_findings
+            .iter()
+            .any(|f| f["code"].as_str() == Some("openness_minimum_stale")),
+        "audit must flag openness_minimum_stale after post-review source deferral: {audit_after_defer}"
+    );
+    // And attempting a fresh accept on the checkpoint after deferral MUST fail closed at use time!
+    assert!(
+        execute_search_command(
+            &attack_root,
+            &SearchCommandRequest {
+                command: "accept",
+                target: Some(&ckpt_id),
+                spec: json!({
+                    "outcome": "proof",
+                    "classification": "analytical",
+                    "standard": "reviewed",
+                    "dependency_ids": []
+                }),
+                workspace_root: Some(&nested_ws),
+                expected_revision: Some(rev),
+                request_id: Some("req-r2-acc-stale"),
+                is_check: false,
+            },
+        )
+        .is_err(),
+        "accept must fail closed after post-review source deferral invalidates bound openness.minimum"
+    );
     Ok(())
 }

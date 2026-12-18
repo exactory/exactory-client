@@ -5096,22 +5096,34 @@ the native state, the export refuses with `claim_mismatch` before these checks.
 
 On native `exactory math search review` submissions (both observed external
 assignments `review-assignment:<id>` and non-instrumented isolated same-family
-subagent reviews `isolated-same-family:<id>`), any submitted
-`findings.openness.minimum` is validated against `OpennessMinimum`, checked for
-`settling_work_id` consistency against `findings.openness.outcome` and target
-claim statement equality, checked against the associated workspace store when
-`.exactory/store-v2.json` is present (`openness_gaps_unresolved`,
-`openness_search_missing`, `openness_statement_mismatch`), and bound by exact
-canonical JSON digest to the verified referee output artifact. Calling
-`exactory math search review-packet` with no positional target exports the
-objective closure review packet with `target_id` and
-`subject_envelope.target_id` normalized to `objective_id`.
+subagent reviews `isolated-same-family:<id>`), whenever `findings.openness.minimum`
+is present on either the submission or the verified referee output, the entire
+`findings.openness` binding (`outcome`, `minimum`, `evidence`, `searched_at`,
+`statement_digest`, `coverage`, `reason`) is bound bidirectionally by canonical
+JSON digest to the verified referee output and validated through the shared
+`openness` store validator (`validate_openness_minimum`, `settling_work_id`
+consistency, authoritative target claim statement match across checkpoints,
+proposals, routes via `route.conclusion`, nodes, and objectives, ancestor-aware
+associated store lookup via `spec.workspace` or parent discovery, gap checks,
+`evidence` digest binding, `searched_at` date ordering, and
+`openness_beta_venue_deferred` checks). The same live store check runs again at
+`search accept`, `search complete` (for both closure and contributing acceptance
+reviews), and `search audit` (emitting `openness_minimum_stale` findings if
+later store deferrals or gaps invalidate a bound minimum), while replay of
+pre-0.95.2 `tree.json` events stays backward compatible. Problem-store
+`exactory problem openness` records continue to require a schema-2 or schema-3
+`OpennessMinimum` unconditionally; native `math-solver` objectives without a
+bound `minimum` remain supported and report `openness_minimum_verified: false`
+on `closure_review_standing`. Calling `exactory math search review-packet` with
+no positional target exports the objective closure review packet with
+`target_id` and `subject_envelope.target_id` normalized to `objective_id`.
 
 `exactory math search status` reports `review_standings` (counts across
 `verified_assignment`, `isolated_same_family_review`, and
 `local_unattested_review`, plus `by_independence_standing`,
-`closure_review_standing`, and `supporting_reviews_standing` kept distinct),
-while `exactory math search guard-status` stays minimal for lifecycle hooks.
+`closure_review_standing` with `openness_minimum_verified`, and
+`supporting_reviews_standing` kept distinct), while
+`exactory math search guard-status` stays minimal for lifecycle hooks.
 `SEARCH_TREE.md` and `final/math/SUMMARY.md` render `## Review Standing`,
 `## Acceptances`, and `## Pivot Literature Checks` (when recorded).
 

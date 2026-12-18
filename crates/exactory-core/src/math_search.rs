@@ -401,7 +401,7 @@ pub struct VerifiedReviewAttestation {
     #[serde(default)]
     pub output_openness_outcome: Option<String>,
     #[serde(default)]
-    pub output_openness_minimum: Option<Value>,
+    pub output_openness_finding: Option<Value>,
     #[serde(default)]
     pub output_target_id: Option<String>,
     #[serde(default)]
@@ -2502,7 +2502,7 @@ pub(crate) fn resolve_review_attestation_in_snapshot_typed(
             output_decision: parsed_output.output_decision,
             output_blocking_objections: parsed_output.output_blocking_objections,
             output_openness_outcome: parsed_output.output_openness_outcome,
-            output_openness_minimum: parsed_output.output_openness_minimum,
+            output_openness_finding: parsed_output.output_openness_finding,
             output_target_id: parsed_output.output_target_id,
             output_packet_sha256: parsed_output.output_packet_sha256,
             output_objective_id: parsed_output.output_objective_id,
@@ -2704,7 +2704,7 @@ struct ParsedAttemptOutput {
     output_decision: Option<String>,
     output_blocking_objections: Option<Vec<String>>,
     output_openness_outcome: Option<String>,
-    output_openness_minimum: Option<Value>,
+    output_openness_finding: Option<Value>,
     output_target_id: Option<String>,
     output_packet_sha256: Option<String>,
     output_objective_id: Option<String>,
@@ -2747,7 +2747,7 @@ struct ParsedRefereeEnvelope {
     decision: Option<String>,
     blocking_objections: Vec<String>,
     openness_outcome: Option<String>,
-    openness_minimum: Option<Value>,
+    openness_finding: Option<Value>,
     target_id: Option<String>,
     packet_sha256: Option<String>,
     objective_id: Option<String>,
@@ -2876,21 +2876,32 @@ fn parse_referee_envelope_object(
         }
     };
     let blocking_objections = extract_normalized_blocking_objections(parsed_obj, label)?;
-    let openness_outcome = parsed
-        .pointer("/findings/openness/outcome")
+    let openness_finding = match parsed.pointer("/findings/openness") {
+        None | Some(Value::Null) => None,
+        Some(val @ Value::Object(map)) => {
+            if let Some(min_val) = map.get("minimum")
+                && !min_val.is_null()
+                && !min_val.is_object()
+            {
+                return Err(CoreError::Validation(format!(
+                    "{err_prefix}_invalid: {label} findings.openness.minimum must be a JSON object"
+                )));
+            }
+            Some(val.clone())
+        }
+        Some(_) => {
+            return Err(CoreError::Validation(format!(
+                "{err_prefix}_invalid: {label} findings.openness must be a JSON object"
+            )));
+        }
+    };
+    let openness_outcome = openness_finding
+        .as_ref()
+        .and_then(|o| o.get("outcome"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let openness_minimum = match parsed.pointer("/findings/openness/minimum") {
-        None | Some(Value::Null) => None,
-        Some(val @ Value::Object(_)) => Some(val.clone()),
-        Some(_) => {
-            return Err(CoreError::Validation(format!(
-                "{err_prefix}_invalid: {label} findings.openness.minimum must be a JSON object"
-            )));
-        }
-    };
     let packet_sha256 = match (
         merge_envelope_str("packet_sha256")?,
         merge_envelope_str("blind_packet_sha256")?,
@@ -2920,7 +2931,7 @@ fn parse_referee_envelope_object(
         decision,
         blocking_objections,
         openness_outcome,
-        openness_minimum,
+        openness_finding,
         target_id: merge_envelope_str("target_id")?,
         packet_sha256,
         objective_id: merge_envelope_str("objective_id")?,
@@ -3010,7 +3021,7 @@ fn read_and_parse_attempt_output(
             output_decision: None,
             output_blocking_objections: None,
             output_openness_outcome: None,
-            output_openness_minimum: None,
+            output_openness_finding: None,
             output_target_id: None,
             output_packet_sha256: None,
             output_objective_id: None,
@@ -3046,7 +3057,7 @@ fn read_and_parse_attempt_output(
                 output_decision: env.decision,
                 output_blocking_objections: Some(env.blocking_objections),
                 output_openness_outcome: env.openness_outcome,
-                output_openness_minimum: env.openness_minimum,
+                output_openness_finding: env.openness_finding,
                 output_target_id: env.target_id,
                 output_packet_sha256: env.packet_sha256,
                 output_objective_id: env.objective_id,
@@ -3105,9 +3116,17 @@ struct ReviewSemanticOutput<'a> {
     decision: Option<&'a str>,
     blocking_objections: Option<&'a [String]>,
     openness_outcome: Option<&'a str>,
-    openness_minimum: Option<&'a Value>,
+    openness_finding: Option<&'a Value>,
     classification: Option<&'a str>,
 }
+
+const OPENNESS_BOUND_METADATA_KEYS: &[&str] = &[
+    "evidence",
+    "searched_at",
+    "statement_digest",
+    "coverage",
+    "reason",
+];
 
 fn validate_openness_minimum_outcome_consistency(
     outcome: Option<&str>,
@@ -3186,8 +3205,17 @@ fn verify_review_semantic_claims(
             )));
         }
     }
-    let claimed_openness = review
-        .pointer("/findings/openness/outcome")
+    let claimed_openness_obj = match review.pointer("/findings/openness") {
+        None | Some(Value::Null) => None,
+        Some(val @ Value::Object(_)) => Some(val),
+        Some(_) => {
+            return Err(CoreError::Validation(format!(
+                "{err_prefix}_openness_invalid: {label} submitted findings.openness must be a JSON object"
+            )));
+        }
+    };
+    let claimed_openness = claimed_openness_obj
+        .and_then(|o| o.get("outcome"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -3207,32 +3235,87 @@ fn verify_review_semantic_claims(
             None => {}
         }
     }
-    match review.pointer("/findings/openness/minimum") {
-        None | Some(Value::Null) => {}
-        Some(claimed_min @ Value::Object(_)) => {
-            validate_openness_minimum_outcome_consistency(claimed_openness, claimed_min, label)?;
-            match output.openness_minimum {
-                Some(actual_min) => {
-                    let claimed_digest = compute_canonical_digest(claimed_min)?;
-                    let actual_digest = compute_canonical_digest(actual_min)?;
-                    if claimed_digest != actual_digest {
-                        return Err(CoreError::Validation(format!(
-                            "{err_prefix}_openness_mismatch: {label} submitted findings.openness.minimum disagrees with verified referee output"
-                        )));
-                    }
-                }
-                None if require_strict => {
-                    return Err(CoreError::Validation(format!(
-                        "{err_prefix}_openness_mismatch: {label} claims findings.openness.minimum not attested in verified referee output"
-                    )));
-                }
-                None => {}
-            }
-        }
+    let claimed_min = match claimed_openness_obj.and_then(|o| o.get("minimum")) {
+        None | Some(Value::Null) => None,
+        Some(val @ Value::Object(_)) => Some(val),
         Some(_) => {
             return Err(CoreError::Validation(format!(
                 "{err_prefix}_openness_invalid: {label} submitted findings.openness.minimum must be a JSON object"
             )));
+        }
+    };
+    let actual_min = output
+        .openness_finding
+        .and_then(|o| o.get("minimum"))
+        .filter(|v| !v.is_null());
+    let has_minimum_binding = claimed_min.is_some() || (require_strict && actual_min.is_some());
+    if has_minimum_binding {
+        match (claimed_min, actual_min) {
+            (Some(c_min), Some(a_min)) => {
+                validate_openness_minimum_outcome_consistency(claimed_openness, c_min, label)?;
+                let claimed_digest = compute_canonical_digest(c_min)?;
+                let actual_digest = compute_canonical_digest(a_min)?;
+                if claimed_digest != actual_digest {
+                    return Err(CoreError::Validation(format!(
+                        "{err_prefix}_openness_mismatch: {label} submitted findings.openness.minimum disagrees with verified referee output"
+                    )));
+                }
+            }
+            (Some(_), None) if require_strict => {
+                return Err(CoreError::Validation(format!(
+                    "{err_prefix}_openness_mismatch: {label} claims findings.openness.minimum not attested in verified referee output"
+                )));
+            }
+            (Some(c_min), None) => {
+                validate_openness_minimum_outcome_consistency(claimed_openness, c_min, label)?;
+            }
+            (None, Some(_)) => {
+                return Err(CoreError::Validation(format!(
+                    "{err_prefix}_openness_mismatch: {label} omits findings.openness.minimum attested in verified referee output"
+                )));
+            }
+            (None, None) => {}
+        }
+        for key in OPENNESS_BOUND_METADATA_KEYS {
+            let c_val = claimed_openness_obj
+                .and_then(|o| o.get(*key))
+                .filter(|v| !v.is_null());
+            let a_val = output
+                .openness_finding
+                .and_then(|o| o.get(*key))
+                .filter(|v| !v.is_null());
+            match (c_val, a_val) {
+                (Some(cv), Some(av)) => {
+                    if compute_canonical_digest(cv)? != compute_canonical_digest(av)? {
+                        return Err(CoreError::Validation(format!(
+                            "{err_prefix}_openness_mismatch: {label} submitted findings.openness.{key} disagrees with verified referee output"
+                        )));
+                    }
+                }
+                (Some(_), None) if require_strict => {
+                    return Err(CoreError::Validation(format!(
+                        "{err_prefix}_openness_mismatch: {label} claims findings.openness.{key} not attested in verified referee output"
+                    )));
+                }
+                (None, Some(_)) if require_strict => {
+                    return Err(CoreError::Validation(format!(
+                        "{err_prefix}_openness_mismatch: {label} omits findings.openness.{key} attested in verified referee output"
+                    )));
+                }
+                _ => {}
+            }
+        }
+    } else if let (Some(c_obj), Some(a_obj)) = (claimed_openness_obj, output.openness_finding) {
+        for key in OPENNESS_BOUND_METADATA_KEYS {
+            if let (Some(cv), Some(av)) = (
+                c_obj.get(*key).filter(|v| !v.is_null()),
+                a_obj.get(*key).filter(|v| !v.is_null()),
+            ) && compute_canonical_digest(cv)? != compute_canonical_digest(av)?
+            {
+                return Err(CoreError::Validation(format!(
+                    "{err_prefix}_openness_mismatch: {label} submitted findings.openness.{key} disagrees with verified referee output"
+                )));
+            }
         }
     }
     if let Some(actual_class) = output.classification
@@ -3389,7 +3472,7 @@ pub(crate) fn verify_review_against_attestation_output(
             decision: verified.output_decision.as_deref(),
             blocking_objections: verified.output_blocking_objections.as_deref(),
             openness_outcome: verified.output_openness_outcome.as_deref(),
-            openness_minimum: verified.output_openness_minimum.as_ref(),
+            openness_finding: verified.output_openness_finding.as_ref(),
             classification: verified.output_classification.as_deref(),
         },
         lookup.require_strict_envelope,
@@ -3432,7 +3515,7 @@ pub(crate) fn verify_adverse_review_against_attestation_output(
             decision: verified.output_decision.as_deref(),
             blocking_objections: verified.output_blocking_objections.as_deref(),
             openness_outcome: verified.output_openness_outcome.as_deref(),
-            openness_minimum: verified.output_openness_minimum.as_ref(),
+            openness_finding: verified.output_openness_finding.as_ref(),
             classification: verified.output_classification.as_deref(),
         },
         lookup.require_strict_envelope,
@@ -7660,7 +7743,7 @@ fn verify_isolated_same_family_review_evidence_with_packet(
             decision: Some(art_decision),
             blocking_objections: Some(&env.blocking_objections),
             openness_outcome: env.openness_outcome.as_deref(),
-            openness_minimum: env.openness_minimum.as_ref(),
+            openness_finding: env.openness_finding.as_ref(),
             classification: env.classification.as_deref(),
         },
         true,
@@ -20341,40 +20424,16 @@ fn apply_operation(
             if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
                 validate_review_target_exists(state, kind, target_id)?;
             }
-            let openness_outcome = obj
+            if let Some(out) = obj
                 .get("findings")
                 .and_then(|f| f.get("openness"))
                 .and_then(|o| o.get("outcome"))
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some(out) = openness_outcome
                 && !OPENNESS_OUTCOMES.contains(&out)
             {
                 return Err(CoreError::Validation(format!(
                     "invalid openness outcome '{out}'"
                 )));
-            }
-            if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
-                match obj
-                    .get("findings")
-                    .and_then(|f| f.pointer("/openness/minimum"))
-                {
-                    None | Some(Value::Null) => {}
-                    Some(min_val @ Value::Object(_)) => {
-                        validate_openness_minimum_outcome_consistency(
-                            openness_outcome,
-                            min_val,
-                            &format!("review target '{target_id}'"),
-                        )?;
-                    }
-                    Some(_) => {
-                        return Err(CoreError::Validation(
-                            "openness_minimum_invalid: findings.openness.minimum must be a JSON object"
-                                .into(),
-                        ));
-                    }
-                }
             }
             let rev_id = alloc_id(state, "review");
             let mut rec = obj.clone();
@@ -23305,12 +23364,17 @@ fn summarize_review_standings(state: &ControllerState) -> Value {
         let iso_summary = review_val
             .and_then(|rv| extract_isolated_subagent_summary(rv, Some(closure)))
             .or_else(|| extract_isolated_subagent_summary(closure, None));
+        let has_openness_minimum = review_val
+            .and_then(|rv| rv.pointer("/findings/openness/minimum"))
+            .or_else(|| closure.pointer("/openness/minimum"))
+            .is_some_and(Value::is_object);
         closure_review_id = rid.clone();
         let mut obj = json!({
             "review_id": rid,
             "standing": standing,
             "independence_standing": independence,
             "isolation_assurance_tier": isolation_tier,
+            "openness_minimum_verified": has_openness_minimum,
         });
         if let (Some(iso), Some(map)) = (iso_summary, obj.as_object_mut()) {
             map.insert("isolated_subagent".into(), iso);
@@ -23461,8 +23525,17 @@ fn append_review_standing_and_pivot_markdown(md: &mut String, state: &Controller
         {
             suffix = format!(" (isolation_tier: `{tier}`)");
         }
+        let min_label = if cls
+            .get("openness_minimum_verified")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            "verified"
+        } else {
+            "omitted"
+        };
         md.push_str(&format!(
-            "- Closure review standing: `{cls_standing}` (independence: `{cls_ind}`, review: `{cls_rid}`){suffix}\n"
+            "- Closure review standing: `{cls_standing}` (independence: `{cls_ind}`, review: `{cls_rid}`, openness_minimum: `{min_label}`){suffix}\n"
         ));
     }
     let sup = &standings["supporting_reviews_standing"];
@@ -26286,6 +26359,7 @@ fn build_audit_report(
     workspace_root: &Path,
     state: &ControllerState,
     resolver: Option<&dyn AttestationResolver>,
+    associated_store_snap: Option<&StoreSnapshot>,
     verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<Value> {
     let mut findings = Vec::new();
@@ -26562,6 +26636,20 @@ fn build_audit_report(
 
     if let Some(closure) = resolve_active_closure(state) {
         let is_v2_cls = state.closure_policy_version.unwrap_or(1) >= SEARCH_EVENT_POLICY_VERSION_V2;
+        if let Some(cls_rev) = closure.get("review")
+            && let Err(err) = validate_review_openness_against_context(
+                state,
+                cls_rev,
+                state.objective_id.as_str(),
+                associated_store_snap,
+            )
+        {
+            findings.push(json!({
+                "code": "openness_minimum_stale",
+                "record_id": state.objective_id,
+                "detail": err.to_string(),
+            }));
+        }
         append_attestation_audit_findings(
             &mut findings,
             AuditAttestationTarget {
@@ -26606,6 +26694,22 @@ fn build_audit_report(
                     {
                         findings.push(json!({
                             "code": "evidence_policy_violation",
+                            "record_id": acc_id,
+                            "detail": err.to_string(),
+                        }));
+                    }
+                    if let Some(acc) = state.acceptances.get(acc_id)
+                        && let Some(ckpt_id) = acc.get("checkpoint_id").and_then(Value::as_str)
+                        && let Some(acc_rev) = acc.get("review")
+                        && let Err(err) = validate_review_openness_against_context(
+                            state,
+                            acc_rev,
+                            ckpt_id,
+                            associated_store_snap,
+                        )
+                    {
+                        findings.push(json!({
+                            "code": "openness_minimum_stale",
                             "record_id": acc_id,
                             "detail": err.to_string(),
                         }));
@@ -27075,6 +27179,51 @@ fn verify_reduction_route_chronology(
     )
 }
 
+struct LiveAdmissionContext<'a> {
+    attack_root: &'a Path,
+    workspace_root: &'a Path,
+    resolver: Option<&'a dyn AttestationResolver>,
+    associated_store_snap: Option<&'a StoreSnapshot>,
+    verifier_dir: Option<&'a Path>,
+}
+
+fn resolve_associated_research_store_snapshot(
+    attack_root: &Path,
+    request_workspace_root: Option<&Path>,
+    spec: &Value,
+) -> CoreResult<Option<StoreSnapshot>> {
+    let spec_ws = spec
+        .get("workspace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let store_root = if let Some(raw_spec_ws) = spec_ws {
+        let resolved = if raw_spec_ws.is_absolute() {
+            raw_spec_ws
+        } else if let Some(flag_ws) = request_workspace_root {
+            flag_ws.join(raw_spec_ws)
+        } else {
+            raw_spec_ws
+        };
+        let Some(found) = resolve_parent_research_store_root(attack_root, Some(&resolved)) else {
+            return Err(CoreError::Validation(format!(
+                "workspace_store_missing: explicit workspace '{}' does not contain {STORE_FILE_REL_PATH}",
+                resolved.display()
+            )));
+        };
+        Some(found)
+    } else if let Some(flag_ws) = request_workspace_root {
+        resolve_parent_research_store_root(attack_root, Some(flag_ws))
+            .or_else(|| resolve_parent_research_store_root(attack_root, None))
+    } else {
+        resolve_parent_research_store_root(attack_root, None)
+    };
+    store_root
+        .map(|root| ResearchStore::open(&root, false)?.load_snapshot())
+        .transpose()
+}
+
 fn resolve_review_target_claim_statement<'a>(
     state: &'a ControllerState,
     target_id: &str,
@@ -27089,13 +27238,26 @@ fn resolve_review_target_claim_statement<'a>(
     } else if let Some(prop) = state.proposals.get(target_id) {
         prop.pointer("/claim/statement")
     } else if let Some(route) = state.routes.get(target_id) {
-        route.pointer("/conclusion/statement").or_else(|| {
-            route
-                .get("conclusion_obligation_id")
-                .and_then(Value::as_str)
-                .and_then(|oid| state.obligations.get(oid))
-                .and_then(|ob| ob.pointer("/claim/statement"))
-        })
+        route
+            .get("conclusion")
+            .and_then(Value::as_str)
+            .and_then(|oid| state.obligations.get(oid))
+            .and_then(|ob| ob.pointer("/claim/statement"))
+            .or_else(|| route.pointer("/conclusion/statement"))
+    } else if let Some(node) = state.nodes.get(target_id) {
+        node.pointer("/claim/statement")
+            .or_else(|| {
+                node.get("proposal_id")
+                    .and_then(Value::as_str)
+                    .and_then(|pid| state.proposals.get(pid))
+                    .and_then(|prop| prop.pointer("/claim/statement"))
+            })
+            .or_else(|| {
+                node.get("obligation_id")
+                    .and_then(Value::as_str)
+                    .and_then(|oid| state.obligations.get(oid))
+                    .and_then(|ob| ob.pointer("/claim/statement"))
+            })
     } else if target_id == state.objective_id {
         state
             .obligations
@@ -27110,13 +27272,22 @@ fn resolve_review_target_claim_statement<'a>(
         .filter(|s| !s.is_empty())
 }
 
-fn validate_review_openness_minimum_against_context(
-    workspace_root: &Path,
+fn validate_review_openness_against_context(
     state: &ControllerState,
-    raw_spec: &Value,
+    review_spec: &Value,
     target_id: &str,
+    associated_store_snap: Option<&StoreSnapshot>,
 ) -> CoreResult<()> {
-    let minimum = match raw_spec.pointer("/findings/openness/minimum") {
+    let openness_obj = match review_spec.pointer("/findings/openness") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(val @ Value::Object(_)) => val,
+        Some(_) => {
+            return Err(CoreError::Validation(
+                "openness_minimum_invalid: findings.openness must be a JSON object".into(),
+            ));
+        }
+    };
+    let minimum = match openness_obj.get("minimum") {
         None | Some(Value::Null) => return Ok(()),
         Some(val @ Value::Object(_)) => val,
         Some(_) => {
@@ -27125,8 +27296,8 @@ fn validate_review_openness_minimum_against_context(
             ));
         }
     };
-    let outcome = raw_spec
-        .pointer("/findings/openness/outcome")
+    let outcome = openness_obj
+        .get("outcome")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -27135,44 +27306,53 @@ fn validate_review_openness_minimum_against_context(
         minimum,
         &format!("review target '{target_id}'"),
     )?;
-    let expected_stmt = resolve_review_target_claim_statement(state, target_id);
+    let expected_stmt = resolve_review_target_claim_statement(state, target_id).ok_or_else(|| {
+        CoreError::Validation(format!(
+            "openness_target_statement_missing: review target '{target_id}' has no resolvable claim statement to bind findings.openness.minimum"
+        ))
+    })?;
     let min_stmt = minimum
         .get("statement")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    if let Some(exp) = expected_stmt
-        && min_stmt != exp
-    {
+    if min_stmt != expected_stmt {
         return Err(CoreError::Validation(format!(
             "openness_statement_mismatch: findings.openness.minimum.statement disagrees with review target '{target_id}' claim statement"
         )));
     }
-    if workspace_root.join(STORE_FILE_REL_PATH).is_file() {
-        let store = ResearchStore::open(workspace_root, false)?;
-        let snap = store.load_snapshot()?;
-        let stmt_for_check = expected_stmt.unwrap_or(min_stmt);
-        let gaps = crate::openness::list_minimum_gaps(minimum, stmt_for_check, &snap)?;
-        let forecast = crate::openness::forecast_openness_outcomes(&gaps);
-        if let Some(out) = outcome
-            && matches!(out, "supported_open" | "already_solved")
-            && forecast.get(out).and_then(Value::as_str) == Some("blocked")
-        {
-            return Err(CoreError::Validation(format!(
-                "openness_gaps_unresolved: findings.openness.minimum blocks outcome '{out}' against workspace store ({} gap(s))",
-                gaps.len()
-            )));
-        }
+    if let Some(stmt_dig) = openness_obj
+        .get("statement_digest")
+        .filter(|v| !v.is_null())
+    {
+        let dig_str = stmt_dig.as_str().map(str::trim).ok_or_else(|| {
+            CoreError::Validation(
+                "openness_minimum_invalid: findings.openness.statement_digest must be a 64-hex string"
+                    .into(),
+            )
+        })?;
+        validate_sha256_hex(dig_str)?;
     }
-    Ok(())
+    let snap = associated_store_snap.ok_or_else(|| {
+        CoreError::Validation(format!(
+            "openness_store_missing: review target '{target_id}' submits findings.openness.minimum but no associated workspace store ({STORE_FILE_REL_PATH}) was resolved"
+        ))
+    })?;
+    crate::openness::validate_openness_finding_against_store(
+        openness_obj,
+        expected_stmt,
+        snap,
+        None,
+    )
 }
 
 fn prepare_review_admission(
-    workspace_root: &Path,
+    ctx: &LiveAdmissionContext<'_>,
     state: &ControllerState,
     raw_spec: &Value,
-    resolver: Option<&dyn AttestationResolver>,
 ) -> CoreResult<Option<Value>> {
+    let workspace_root = ctx.workspace_root;
+    let resolver = ctx.resolver;
     let Some(obj) = raw_spec.as_object() else {
         return Ok(None);
     };
@@ -27193,7 +27373,12 @@ fn prepare_review_admission(
         return Ok(None);
     };
     validate_review_target_exists(state, kind, target_id)?;
-    validate_review_openness_minimum_against_context(workspace_root, state, raw_spec, target_id)?;
+    validate_review_openness_against_context(
+        state,
+        raw_spec,
+        target_id,
+        ctx.associated_store_snap,
+    )?;
     let Some(reviewer) = obj.get("reviewer").and_then(Value::as_object) else {
         return Ok(None);
     };
@@ -27584,14 +27769,15 @@ fn prepare_handoff_admission(workspace_root: &Path, raw_spec: &Value) -> CoreRes
 }
 
 fn prepare_accept_admission(
-    attack_root: &Path,
-    workspace_root: &Path,
+    ctx: &LiveAdmissionContext<'_>,
     state: &ControllerState,
     target: Option<&str>,
     raw_spec: &Value,
-    resolver: Option<&dyn AttestationResolver>,
-    verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<Option<Value>> {
+    let attack_root = ctx.attack_root;
+    let workspace_root = ctx.workspace_root;
+    let resolver = ctx.resolver;
+    let verifier_dir_opt = ctx.verifier_dir;
     let Some(spec_obj) = raw_spec.as_object() else {
         return Ok(None);
     };
@@ -27641,6 +27827,7 @@ fn prepare_accept_admission(
     let Some(review) = find_approving_result_review(state, ckpt_id) else {
         return Ok(None);
     };
+    validate_review_openness_against_context(state, review, ckpt_id, ctx.associated_store_snap)?;
 
     let requires_formal_target = standard == "lean-kernel" || req_policy == "lean-kernel";
     let expected_formal_target = resolve_expected_formal_target_for_obligation(
@@ -27889,12 +28076,13 @@ fn revalidate_review_dependency(
 }
 
 fn prepare_complete_admission(
-    attack_root: &Path,
-    workspace_root: &Path,
+    ctx: &LiveAdmissionContext<'_>,
     state: &ControllerState,
-    resolver: Option<&dyn AttestationResolver>,
-    verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<Option<Value>> {
+    let attack_root = ctx.attack_root;
+    let workspace_root = ctx.workspace_root;
+    let resolver = ctx.resolver;
+    let verifier_dir_opt = ctx.verifier_dir;
     if state.focus != "focused" || state.execution_status == "paused" {
         return Ok(None);
     }
@@ -27954,6 +28142,12 @@ fn prepare_complete_admission(
         })?;
         let ckpt_sha = compute_checkpoint_canonical_digest(ckpt)?;
         let acc_review = acc.get("review").unwrap_or(&Value::Null);
+        validate_review_openness_against_context(
+            state,
+            acc_review,
+            ckpt_id,
+            ctx.associated_store_snap,
+        )?;
         let acc_label = format!("acceptance '{acc_id}'");
         let is_v2_acc = state
             .acceptance_policy_versions
@@ -28123,6 +28317,12 @@ fn prepare_complete_admission(
             "closure_review_stale: objective closure review '{selected_rev_id}' predates the current proof witness (reviewed packet {reviewed_cls_pkt:?} != current '{cls_pkt_sha}'); record a fresh objective review before completing"
         )));
     }
+    validate_review_openness_against_context(
+        state,
+        review,
+        state.objective_id.as_str(),
+        ctx.associated_store_snap,
+    )?;
     let provenance = classify_persisted_review_provenance(review, None, resolver.is_some())?;
     match provenance {
         MathReviewProvenance::IsolatedSameFamily => {
@@ -28512,10 +28712,10 @@ pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value>
                 "blocking_objections",
                 "findings.openness.outcome",
                 "findings.openness.minimum",
-                "reviewer.isolated_subagent ({host, model_family, subagent_id, blind_packet_sha256, artifact_path, artifact_sha256, author_context_excluded: true})",
+                "reviewer.isolated_subagent ({host: codex|claude|antigravity, model_family, subagent_id, blind_packet_sha256, artifact_path, artifact_sha256, author_context_excluded: true})",
                 "workspace",
             ],
-            "Pass a flat Review object (not wrapped in {proposal_id, review, inputs}). Use reviewer.attestation_id='review-assignment:<id>' for observed external-route attestations, or 'isolated-same-family:<id>' with reviewer.isolated_subagent for non-instrumented isolated same-family subagent reviews (recorded as isolated_same_family_review / single_family_degraded and refused by Option B store delivery).",
+            "Pass a flat Review object (not wrapped in {proposal_id, review, inputs}). Use reviewer.attestation_id='review-assignment:<id>' for observed external-route attestations, or 'isolated-same-family:<id>' with reviewer.isolated_subagent for non-instrumented isolated same-family subagent reviews (host in codex|claude|antigravity; the referenced JSON artifact must bind decision, target_id, packet_sha256, reviewer_id, subagent_id, blocking_objections, plus objective_id and contract_digest on checkpoint targets; see skills/math-solver/SEARCH.md#isolated-same-family-subagent-reviews; recorded as isolated_same_family_review / single_family_degraded and refused by Option B store delivery).",
         ),
         entry(
             "admit",
@@ -28989,13 +29189,21 @@ pub fn execute_search_command_with_delivery_hook_in_verifier_dir(
                 }
                 Ok(packet)
             }
-            "audit" => build_audit_report(
-                attack_root,
-                &effective_ws_root,
-                &state,
-                resolver,
-                verifier_dir,
-            ),
+            "audit" => {
+                let associated_store_snap = resolve_associated_research_store_snapshot(
+                    attack_root,
+                    request.workspace_root,
+                    &request.spec,
+                )?;
+                build_audit_report(
+                    attack_root,
+                    &effective_ws_root,
+                    &state,
+                    resolver,
+                    associated_store_snap.as_ref(),
+                    verifier_dir,
+                )
+            }
             _ => {
                 let mut ctx = json!({
                     "objective_id": state.objective_id,
@@ -29322,25 +29530,27 @@ pub fn execute_search_command_with_delivery_hook_in_verifier_dir(
         }
     }
 
+    let associated_store_snap = if matches!(request.command, "review" | "accept" | "complete") {
+        resolve_associated_research_store_snapshot(
+            attack_root,
+            request.workspace_root,
+            &request.spec,
+        )?
+    } else {
+        None
+    };
+    let live_ctx = LiveAdmissionContext {
+        attack_root,
+        workspace_root: &effective_ws_root,
+        resolver,
+        associated_store_snap: associated_store_snap.as_ref(),
+        verifier_dir,
+    };
     let admission = match request.command {
         "admit" => prepare_admit_admission(attack_root, &state, request.target)?,
-        "review" => prepare_review_admission(&effective_ws_root, &state, &request.spec, resolver)?,
-        "accept" => prepare_accept_admission(
-            attack_root,
-            &effective_ws_root,
-            &state,
-            request.target,
-            &request.spec,
-            resolver,
-            verifier_dir,
-        )?,
-        "complete" => prepare_complete_admission(
-            attack_root,
-            &effective_ws_root,
-            &state,
-            resolver,
-            verifier_dir,
-        )?,
+        "review" => prepare_review_admission(&live_ctx, &state, &request.spec)?,
+        "accept" => prepare_accept_admission(&live_ctx, &state, request.target, &request.spec)?,
+        "complete" => prepare_complete_admission(&live_ctx, &state)?,
         "handoff" => prepare_handoff_admission(&effective_ws_root, &request.spec)?,
         "reconcile" => prepare_reconcile_admission(attack_root, &state)?,
         _ => None,
