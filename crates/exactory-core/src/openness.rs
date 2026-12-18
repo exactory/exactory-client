@@ -1752,34 +1752,97 @@ pub fn forecast_openness_outcomes(gaps: &[Value]) -> Value {
     })
 }
 
-fn audit_openness_minimum(
+fn parse_strict_iso_calendar_date(raw: &str, label: &str) -> CoreResult<chrono::NaiveDate> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 10 || !trimmed.is_ascii() || bytes[4] != b'-' || bytes[7] != b'-' {
+        return Err(CoreError::Validation(format!(
+            "openness_search_date: {label} '{trimmed}' must be a valid YYYY-MM-DD calendar date"
+        )));
+    }
+    chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|_| {
+        CoreError::Validation(format!(
+            "openness_search_date: {label} '{trimmed}' is not a valid YYYY-MM-DD calendar date"
+        ))
+    })
+}
+
+pub(crate) fn validate_openness_finding_against_store(
     finding: &Value,
     statement: &str,
     snapshot: &StoreSnapshot,
-    delivered: &BTreeSet<String>,
+    delivered: Option<&BTreeSet<String>>,
 ) -> CoreResult<()> {
-    let minimum = finding.get("minimum").ok_or_else(|| {
-        CoreError::Validation(
-            "openness_minimum_required: resolved openness requires its pinned schema-2 or schema-3 minimum"
-                .into(),
-        )
-    })?;
-    let outcome = finding.get("outcome").and_then(Value::as_str).unwrap_or("");
+    let minimum = finding
+        .get("minimum")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "openness_minimum_required: resolved openness requires its pinned schema-2 or schema-3 minimum"
+                    .into(),
+            )
+        })?;
+    let outcome = match finding.get("outcome") {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if OPENNESS_OUTCOMES.contains(&trimmed) {
+                trimmed
+            } else {
+                return Err(CoreError::Validation(format!(
+                    "openness_outcome_invalid: findings.openness.outcome '{trimmed}' must be one of {OPENNESS_OUTCOMES:?}"
+                )));
+            }
+        }
+        _ => {
+            return Err(CoreError::Validation(format!(
+                "openness_outcome_invalid: findings.openness.outcome is required alongside findings.openness.minimum and must be one of {OPENNESS_OUTCOMES:?}"
+            )));
+        }
+    };
     let gaps = list_minimum_gaps_inner(minimum, statement, snapshot, false)?;
-    let bound: BTreeSet<String> = finding
-        .get("evidence")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let searched_at = finding
-        .get("searched_at")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let bound: BTreeSet<String> = match finding.get("evidence") {
+        None | Some(Value::Null) if delivered.is_some() => BTreeSet::new(),
+        None | Some(Value::Null) => {
+            return Err(CoreError::Validation(
+                "openness_evidence_mismatch: findings.openness.evidence is required alongside findings.openness.minimum"
+                    .into(),
+            ));
+        }
+        Some(Value::Array(arr)) => {
+            let mut set = BTreeSet::new();
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(
+                            "openness_evidence_mismatch: findings.openness.evidence entries must be non-empty strings"
+                                .into(),
+                        )
+                    })?;
+                set.insert(s.to_string());
+            }
+            set
+        }
+        Some(_) => {
+            return Err(CoreError::Validation(
+                "openness_evidence_mismatch: findings.openness.evidence must be an array of digest strings"
+                    .into(),
+            ));
+        }
+    };
+    let searched_at_raw = match finding.get("searched_at") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim(),
+        _ => {
+            return Err(CoreError::Validation(
+                "openness_search_date: findings.openness.searched_at must be a valid YYYY-MM-DD calendar date"
+                    .into(),
+            ));
+        }
+    };
+    let searched_at_date =
+        parse_strict_iso_calendar_date(searched_at_raw, "findings.openness.searched_at")?;
     let searches_by_digest = index_searches_by_digest(snapshot);
 
     if let Some(items) = minimum.get("searches").and_then(Value::as_array) {
@@ -1788,30 +1851,47 @@ fn audit_openness_minimum(
                 .get("search_digest")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if !bound.contains(sd) || !delivered.contains(sd) {
+            if !bound.contains(sd) || delivered.is_some_and(|d| !d.contains(sd)) {
+                let reason = if delivered.is_some() {
+                    "not delivered and bound"
+                } else {
+                    "not bound in findings.openness.evidence"
+                };
                 return Err(CoreError::Validation(format!(
-                    "openness_evidence_mismatch: search digest '{sd}' not delivered and bound"
+                    "openness_evidence_mismatch: search digest '{sd}' {reason}"
                 )));
             }
             if let Some(s) = searches_by_digest.get(sd) {
-                let cap_date = s
+                let cap_date_raw = s
                     .get("captured_at")
                     .and_then(Value::as_str)
+                    .map(str::trim)
                     .map(|ts| ts.get(..10).unwrap_or(ts))
                     .unwrap_or("");
-                if !cap_date.is_empty() && cap_date > searched_at {
-                    return Err(CoreError::Validation(format!(
-                        "openness_search_date: finding date '{searched_at}' predates search capture '{cap_date}'"
-                    )));
+                if !cap_date_raw.is_empty() {
+                    let cap_date = parse_strict_iso_calendar_date(
+                        cap_date_raw,
+                        "literature_search.captured_at",
+                    )?;
+                    if cap_date > searched_at_date {
+                        return Err(CoreError::Validation(format!(
+                            "openness_search_date: finding date '{searched_at_raw}' predates search capture '{cap_date_raw}'"
+                        )));
+                    }
                 }
             }
         }
     }
     if let Some(rds) = minimum.get("reading_digests").and_then(Value::as_array) {
         for rd in rds.iter().filter_map(Value::as_str) {
-            if !bound.contains(rd) || !delivered.contains(rd) {
+            if !bound.contains(rd) || delivered.is_some_and(|d| !d.contains(rd)) {
+                let reason = if delivered.is_some() {
+                    "not delivered and bound"
+                } else {
+                    "not bound in findings.openness.evidence"
+                };
                 return Err(CoreError::Validation(format!(
-                    "openness_evidence_mismatch: reading digest '{rd}' not delivered and bound"
+                    "openness_evidence_mismatch: reading digest '{rd}' {reason}"
                 )));
             }
         }
@@ -1850,6 +1930,15 @@ fn audit_openness_minimum(
         }
     }
     Ok(())
+}
+
+fn audit_openness_minimum(
+    finding: &Value,
+    statement: &str,
+    snapshot: &StoreSnapshot,
+    delivered: &BTreeSet<String>,
+) -> CoreResult<()> {
+    validate_openness_finding_against_store(finding, statement, snapshot, Some(delivered))
 }
 
 pub fn export_openness_packet(

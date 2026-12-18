@@ -67,6 +67,23 @@ fn admits_audited_tuples_and_rejects_unverified_or_mixed_tuples() {
     let mut mixed = to_vec(LISTING_FREE_DECLARATION_SETS[0].as_slice());
     mixed[2] = LISTING_FREE_DECLARATION_SETS[2][2].to_string();
     assert!(!is_admitted_developer_tuple(&[], &mixed));
+    // Codex 0.177.4 audited tuples (index 3: gpt-6.3-astra / gpt-6.2-astra / gpt-6.2-sol,
+    // index 4: gpt-6-astra / gpt-6.1-sol) must be present and reject Cartesian cross-mixes.
+    assert!(
+        LISTING_FREE_DECLARATION_SETS.len() >= 5,
+        "expected audited Codex 0.177.4 tuples in LISTING_FREE_DECLARATION_SETS"
+    );
+    let mut mixed_174_177 = to_vec(LISTING_FREE_DECLARATION_SETS[2].as_slice());
+    mixed_174_177[2] = LISTING_FREE_DECLARATION_SETS[3][2].to_string();
+    assert!(!is_admitted_developer_tuple(&[], &mixed_174_177));
+    let mut mixed_177_models = to_vec(LISTING_FREE_DECLARATION_SETS[3].as_slice());
+    mixed_177_models[3] = LISTING_FREE_DECLARATION_SETS[4][3].to_string();
+    assert!(!is_admitted_developer_tuple(&[], &mixed_177_models));
+    // Unisolated Codex 0.177.4 rollout leaking user rules/MCP config (8d59fe83...) must fail closed.
+    let mut leaked_user_config_177 = to_vec(LISTING_FREE_DECLARATION_SETS[3].as_slice());
+    leaked_user_config_177[2] =
+        "8d59fe83fa333d2abcc20df46b5c495ff6d08a1f1fe7b4e0831399adb375c65d".to_string();
+    assert!(!is_admitted_developer_tuple(&[], &leaked_user_config_177));
 }
 
 #[test]
@@ -226,7 +243,7 @@ async fn subprocess_codex_fails_closed_when_rollout_is_missing() -> Result<(), B
 }
 
 #[test]
-fn authenticates_real_codex_0174_and_0167_fixture_rollouts() -> Result<(), Box<dyn Error>> {
+fn authenticates_real_codex_0177_0174_and_0167_fixture_rollouts() -> Result<(), Box<dyn Error>> {
     let fixture_raw = include_str!("fixtures/codex_native_inputs.json");
     let fixture: serde_json::Value = serde_json::from_str(fixture_raw)?;
     let ws = tempfile::tempdir()?;
@@ -236,10 +253,34 @@ fn authenticates_real_codex_0174_and_0167_fixture_rollouts() -> Result<(), Box<d
     let env_text = fixture["environment_text"]
         .as_str()
         .ok_or("missing environment_text")?;
+    let decl_0177 = fixture["declaration_text_0177"]
+        .as_str()
+        .ok_or("missing declaration_text_0177")?;
 
     let cases = [
         (
+            "0.177.4-gpt63",
+            "gpt-6.3-astra",
+            &fixture["tool_declarations_0177_gpt63"],
+            decl_0177,
+            fixture["multi_agent_role_0167_gpt62"]
+                .as_str()
+                .ok_or("missing multi_agent_role_0167_gpt62")?,
+            decl_0162[2].as_str().ok_or("missing decl_0162[2]")?,
+            "bc64d32260603f089d008ebd9ff735ab455d1566822f533f743813bbbfbbef71",
+        ),
+        (
+            "0.177.4-gpt6",
+            "gpt-6-astra",
+            &fixture["tool_declarations_0177_gpt6"],
+            decl_0177,
+            decl_0162[1].as_str().ok_or("missing decl_0162[1]")?,
+            decl_0162[2].as_str().ok_or("missing decl_0162[2]")?,
+            "edb033006a633e50a076e3e4ffb9c06e089f78ea843c0a9e607c8044301bebbb",
+        ),
+        (
             "0.174.0-gpt6",
+            "gpt-6-astra",
             &fixture["tool_declarations_0174_gpt6"],
             fixture["declaration_text_0174_gpt6"]
                 .as_str()
@@ -250,6 +291,7 @@ fn authenticates_real_codex_0174_and_0167_fixture_rollouts() -> Result<(), Box<d
         ),
         (
             "0.167.0-gpt62",
+            "gpt-6.2-astra",
             &fixture["tool_declarations_0167_gpt62"],
             decl_0162[0].as_str().ok_or("missing decl_0162[0]")?,
             fixture["multi_agent_role_0167_gpt62"]
@@ -260,6 +302,7 @@ fn authenticates_real_codex_0174_and_0167_fixture_rollouts() -> Result<(), Box<d
         ),
         (
             "0.167.0-base",
+            "gpt-6-astra",
             &fixture["tool_declarations_0167"],
             decl_0162[0].as_str().ok_or("missing decl_0162[0]")?,
             decl_0162[1].as_str().ok_or("missing decl_0162[1]")?,
@@ -268,7 +311,7 @@ fn authenticates_real_codex_0174_and_0167_fixture_rollouts() -> Result<(), Box<d
         ),
     ];
 
-    for (label, tools, d2, d3, d4, want_listing_free_0) in cases {
+    for (label, model, tools, d2, d3, d4, want_listing_free_0) in cases {
         let events = vec![
             json!({
                 "type": "session_meta",
@@ -278,6 +321,10 @@ fn authenticates_real_codex_0174_and_0167_fixture_rollouts() -> Result<(), Box<d
                     "base_instructions": {"text": "isolated instructions"},
                     "forked_from_id": null
                 }
+            }),
+            json!({
+                "type": "turn_context",
+                "payload": {"model": model}
             }),
             json!({
                 "type": "response_item",
@@ -316,7 +363,7 @@ fn authenticates_real_codex_0174_and_0167_fixture_rollouts() -> Result<(), Box<d
             events: &events,
             expected_instructions: "isolated instructions",
             expected_user_packet: "review packet body",
-            expected_model: Some("gpt-6-astra"),
+            expected_model: Some(model),
             thread_id: "th-ok",
             workspace_dir: ws.path(),
             home_dir: None,

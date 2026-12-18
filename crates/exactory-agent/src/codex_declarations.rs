@@ -135,6 +135,32 @@ pub const LISTING_FREE_DECLARATION_SETS: &[&[&str; 5]] = &[
         "3edd51083129388f52e881435e93e4b981e00c5ee3d62ab5d32e22c428fd504b",
         "6ded806e3cdbb35599ecaf8742574bc5274908472b1729090010c404c2151e8e",
     ],
+    // Codex 0.177.4 with gpt-6.3-astra / gpt-6.2-astra / gpt-6.2-sol (audited 2026-12-18 against
+    // codesign-verified OpenAI OpCo, LLC (2DC432GLL2) binary SHA-256
+    // 6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53, rollout digests
+    // 5eb96a8817d9b5a7313ce543e41fe9d342bf4b8aa144154421f07f4358b96792,
+    // bc54ae5926d729e91c9e3a4f85e348b65588da0412e6b94a1be03725d7063f1c,
+    // 2977814876cbc0436abebdc7df88636247380df2dc748ff7375111df7ae37c25,
+    // 5b4631b3238a3d1d4a27cccbcba667ee2dd74bacf3a4b14c4c52ed43422848f5)
+    &[
+        "bc64d32260603f089d008ebd9ff735ab455d1566822f533f743813bbbfbbef71",
+        DELIVERED_INSTRUCTIONS_ID,
+        "0012549658c200578e5c90b7abe861386022b4b4182738cd04f59ae9545e6d99",
+        "7069a9f039694cd8325c7e2e3dc61f6da1eead8f92d0d42b606edda70ad42515",
+        "6ded806e3cdbb35599ecaf8742574bc5274908472b1729090010c404c2151e8e",
+    ],
+    // Codex 0.177.4 with gpt-6-astra / gpt-6.1-sol (audited 2026-12-18 against codesign-verified
+    // OpenAI OpCo, LLC (2DC432GLL2) binary SHA-256
+    // 6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53, rollout digests
+    // 6a02f748e1100f323d8d31a1c9ea985cd831d9919e393912c7545ecbe4beff3c,
+    // fb27fb214cd1c07a65524487437bb7c09cbec2c4cd3c570d28aed3149fd8ec14)
+    &[
+        "edb033006a633e50a076e3e4ffb9c06e089f78ea843c0a9e607c8044301bebbb",
+        DELIVERED_INSTRUCTIONS_ID,
+        "0012549658c200578e5c90b7abe861386022b4b4182738cd04f59ae9545e6d99",
+        "3edd51083129388f52e881435e93e4b981e00c5ee3d62ab5d32e22c428fd504b",
+        "6ded806e3cdbb35599ecaf8742574bc5274908472b1729090010c404c2151e8e",
+    ],
 ];
 
 pub struct RolloutCheckInput<'a> {

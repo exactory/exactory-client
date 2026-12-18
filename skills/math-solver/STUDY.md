@@ -23,6 +23,7 @@ the baseline failure this skill exists to correct.
 |---|---|---|
 | problem | stage 3 collects evidence for the problem fields, admission and openness review; planning validates its actual inputs directly | `study/problem.md` |
 | strategy | the first step of every strategy's plan, before its first entry is dispatched | `study/<strategy>.md` |
+| pivot | optional bounded check when entering a new subfield, meeting a new obstruction, or replanning after a stall; skipped during routine same-regime continuation | optional `literature_pivot_check` on `search replan` or `journal add` (plus optional brief in `work/`) |
 | unit | before any unit is declared (the novelty check of the cash-out stage) | `novelty.md` |
 
 The problem-level study answers what the literature knows about this
@@ -150,6 +151,56 @@ search, used when the first tier misses or when the problem's community
 records its state outside the journals. For a problem that has a formal
 statement in a formalisation repository, that statement is the canonical
 one and the study records it.
+
+## Phase-pivot literature checks
+
+Long proofs often cross into a mathematical regime, object family, or obstruction
+that was not visible during the initial Stage 3 study. A phase-pivot literature
+check gives the solver a targeted, low-cost lookup at those boundaries without
+bloating active context or interrupting routine work.
+
+### When it triggers and when to skip
+
+Run a phase-pivot literature check only when one of three triggers occurs:
+
+- `new_subfield`: the active attempt switches to a new mathematical area, method
+  family, or formulation (for example moving from spectral bounds to stabilizer
+  rank or algebraic geometry).
+- `new_obstruction`: a move discovers a structural barrier, counterexample
+  mechanism, or parity obstruction that might already have a known theorem or
+  barrier result.
+- `post_stall_replan`: a strategy failed or stalled and the solver is replanning
+  the next branch.
+
+Skip the check by default during routine same-regime continuation, minor
+parameter tweaks, or algebraic cleanup inside an already-studied strategy. A
+skipped step may omit `literature_pivot_check` completely, or record
+`{"status": "skipped", "reason": "same_regime"}` on `search replan` or
+`journal add`.
+
+### Budgets, criticality filter, and source separation
+
+Keep every executed phase-pivot check strictly bounded so resumed context stays
+compact:
+
+- External lookup (`external_queries`): at most 4 targeted queries (2 to 4
+  recommended), each at most 256 bytes, separated from local source inspection.
+- Local source inspection (`local_extracts`): at most 2 targeted section
+  extracts (for example `Adelic-comparison.pdf#sec-B`), each at most 256 bytes,
+  used when inspecting already downloaded papers or workspace notes.
+- Citations (`citations`): at most 16 identifiers, each at most 256 bytes.
+- Criticality filter (`summary`): at most 400 words and 2,400 bytes (about 300
+  to 500 tokens), keeping only direct theorems, known barriers, or exact
+  prior-work matches that constrain the next move. Drop background surveys,
+  tangential analogies, and speculative lists.
+- Optional detail note (`note_path`): workspace-relative path (outside
+  `.exactory/` and `.search/`) when a longer derivation belongs on disk under
+  `work/`. The entire `literature_pivot_check` JSON object must stay within
+  4,096 canonical bytes and include at least one external query or local extract.
+
+A phase-pivot check is lightweight navigation provenance. It never replaces
+`study/problem.md`, `study/<strategy>.md`, `novelty.md`, or `OpennessMinimum`,
+and it grants no openness or proof credit on its own.
 
 ## What the study is not
 

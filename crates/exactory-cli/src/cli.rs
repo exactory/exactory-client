@@ -1830,7 +1830,7 @@ pub enum PluginCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum MathJournalCommand {
-    /// Append an exact 14-key JSON move entry to journal.jsonl
+    /// Append a 14-key JSON move entry (plus optional literature_pivot_check) to journal.jsonl
     Add {
         slug: String,
         #[arg(long = "json")]
