@@ -40,13 +40,6 @@ impl LineagePublicationPlan {
     }
 }
 
-// Check the integration signatures while render planning and publication are
-// compiled separately from the controller wiring.
-type PlanLineage =
-    fn(&Path, &str, &str, &[u8], Option<&Value>) -> CoreResult<LineagePublicationPlan>;
-const _: PlanLineage = plan_node_lineage_publication;
-const _: fn(&LineagePublicationPlan) -> CoreResult<Value> = publish_node_lineage_plan;
-
 fn resolve_lineage_root(root: &Path) -> CoreResult<PathBuf> {
     let absolute = std::path::absolute(root).map_err(|err| CoreError::format_io(root, err))?;
     // Use the controller's ancestor policy, including system-owned macOS

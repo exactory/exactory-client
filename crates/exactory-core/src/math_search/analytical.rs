@@ -115,7 +115,10 @@ fn is_reserved_component(part: &str) -> bool {
     .any(|name| part.eq_ignore_ascii_case(name))
 }
 
-fn validate_analytical_refs(refs: &[AnalyticalArtifactRef], digests: &[String]) -> CoreResult<()> {
+pub(super) fn validate_analytical_refs(
+    refs: &[AnalyticalArtifactRef],
+    digests: &[String],
+) -> CoreResult<()> {
     let mut remaining = MAX_REVIEW_ARTIFACT_BYTES;
     for entry in refs {
         // Path::components would silently discard empty and "." segments.
@@ -225,7 +228,9 @@ pub(crate) fn parse_checkpoint_evidence_spec(
     }
     let evidence = match field {
         None => {
-            validate_digest_set(&digests)?;
+            if !digests.is_empty() || spec["kind"] != "hypothesis" {
+                validate_digest_set(&digests)?;
+            }
             CheckpointEvidence::LegacyDigestOnly(digests.clone())
         }
         Some((key, raw)) if key == "analytical_artifacts" || raw.pointer("/0/path").is_some() => {
@@ -280,6 +285,23 @@ mod confined {
     pub(super) fn open_node(attack_root: &Path, slug: &str) -> io::Result<OwnedFd> {
         // Opening the whole root with NOFOLLOW would only protect its last component.
         let absolute = std::path::absolute(attack_root)?;
+        // Resolve only the system-owned macOS aliases. Every workspace
+        // component still goes through descriptor-relative NOFOLLOW opens.
+        #[cfg(target_os = "macos")]
+        let absolute = {
+            use std::os::unix::fs::MetadataExt;
+            let mut physical = absolute.clone();
+            for alias in ["var", "tmp", "etc"] {
+                let link = Path::new("/").join(alias);
+                if let Ok(tail) = absolute.strip_prefix(&link)
+                    && std::fs::symlink_metadata(&link)?.uid() == 0
+                    && std::fs::read_link(&link)? == Path::new("private").join(alias)
+                {
+                    physical = Path::new("/private").join(alias).join(tail);
+                }
+            }
+            physical
+        };
         let mut dir = open_directory(CWD, OsStr::new("/"))?;
         for part in absolute.components() {
             match part {
@@ -489,17 +511,6 @@ pub(crate) fn verify_legacy_digest_only_analytical_locator(
     verify_analytical_artifacts_confined(attack_root, slug, &refs, &digests)?;
     Ok(refs)
 }
-
-// Check the cross-module signatures while the controller integration is built separately.
-type ParsedEvidence = (CheckpointEvidence, Vec<String>);
-type VerifiedArtifacts = Vec<(AnalyticalArtifactRef, Vec<u8>)>;
-const _: fn(&Value) -> CoreResult<ParsedEvidence> = parse_checkpoint_evidence_spec;
-const _: fn(&Path, &str, &[AnalyticalArtifactRef], &[String]) -> CoreResult<VerifiedArtifacts> =
-    verify_analytical_artifacts_confined;
-const _: fn(&Path, &str, &[AnalyticalArtifactRef]) -> CoreResult<Value> =
-    export_analytical_evidence_attachments;
-const _: fn(&Path, &str, &Value, &Value) -> CoreResult<Vec<AnalyticalArtifactRef>> =
-    verify_legacy_digest_only_analytical_locator;
 
 #[cfg(test)]
 mod tests {

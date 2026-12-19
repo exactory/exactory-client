@@ -386,6 +386,11 @@ fn parse_string_list<'a>(value: &'a Value, field: &str) -> CoreResult<Vec<&'a st
         .collect()
 }
 
+pub(super) fn canonical_problem_digest(problem: &Value) -> CoreResult<String> {
+    let ascii = format_canonical_json(problem)?.replace('\u{7f}', "\\u007f");
+    Ok(compute_sha256_hex(ascii.as_bytes()))
+}
+
 fn build_openings(dir: &Path, preconditions: &Preconditions) -> CoreResult<Value> {
     let raw = read_regular_file(&dir.join("problem.json"))?;
     let problem = parse_document(&raw, "problem.json")?;
@@ -395,10 +400,7 @@ fn build_openings(dir: &Path, preconditions: &Preconditions) -> CoreResult<Value
     // Python bound problem documents as sorted compact ASCII JSON. Native
     // array plans bind the bytes on disk, including the final newline.
     let digest = match preconditions.encoding {
-        PreconditionsEncoding::StrategyMap => {
-            let ascii = format_canonical_json(&problem)?.replace('\u{7f}', "\\u007f");
-            compute_sha256_hex(ascii.as_bytes())
-        }
+        PreconditionsEncoding::StrategyMap => canonical_problem_digest(&problem)?,
         PreconditionsEncoding::NamedStrategyArray => compute_sha256_hex(&raw),
     };
     let mut doc = json!({"generated_from":"preconditions.json", "problem_digest":digest});
@@ -548,6 +550,13 @@ pub fn validate_ranking_for_attack(attack_dir: &Path) -> CoreResult<Value> {
         for cite in cites {
             let valid = match cite.strip_prefix("cost:") {
                 Some(cost) => costs.contains(&cost),
+                // Legacy synthetic strategies cite the old skeleton size field.
+                None if cite == "shape.size"
+                    && !catalogue.contains_key(name)
+                    && problem["quadruple"]["stage"] == "" =>
+                {
+                    true
+                }
                 None => resolve_problem_dotted_path(&problem, cite).is_some(),
             };
             if !valid {

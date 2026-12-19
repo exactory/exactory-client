@@ -12,8 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::CLI_VERSION_STR;
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{
-    compute_sha256_hex, read_confined_regular_file, read_regular_file, write_atomic_bytes,
-    write_atomic_executable_bytes,
+    compute_sha256_hex, read_regular_file, write_atomic_bytes, write_atomic_executable_bytes,
 };
 use crate::gates::{
     CANNOT_CHECK_GUIDANCE_MSG, GateDecision, StopDecision, ToolAction, discover_registries_strict,
@@ -918,39 +917,28 @@ fn check_unit_patch_sequence(
             return Err(conflict);
         }
         let invalid = HookIssue::PolicyDenial("unverifiable_unit_evidence");
-        let bytes = read_confined_regular_file(&workspace, &format!("units/{number}/unit.json"))
-            .ok()
-            .flatten()
-            .ok_or(invalid)?;
-        let unit = parse_strict_json(
-            std::str::from_utf8(&bytes).map_err(|_| invalid)?,
-            DEFAULT_JSON_MAX_DEPTH,
+        let num = number.parse().map_err(|_| invalid)?;
+        let mut paths = crate::math_search::unit_evidence::collect_unit_bound_evidence_rel_paths(
+            &workspace, num,
         )
         .map_err(|_| invalid)?;
-        let Some(evidence) = unit.get("evidence") else {
-            // Historical metadata-only stamps need not have an evidence list.
-            continue;
-        };
-        for item in evidence.as_array().ok_or(invalid)? {
-            let entry = item.as_str().ok_or(invalid)?.trim();
-            let rel = entry.trim_end_matches('/');
-            if rel.contains(['\0', '\\'])
-                || rel.split('/').any(|part| matches!(part, "" | "." | ".."))
-            {
-                return Err(invalid);
-            }
-            if resolved.contains(&workspace.join(rel)) {
+        if paths.len() == 1 {
+            paths.extend(
+                crate::math_search::unit_evidence::collect_legacy_patch_paths(&workspace, num)
+                    .map_err(|_| invalid)?,
+            );
+        }
+        for rel in paths {
+            if resolved.contains(&workspace.join(&rel)) {
                 return Err(conflict);
             }
-            let step = rel.strip_prefix("deterministic/").unwrap_or(rel);
-            if !step.contains('/') {
-                let dir = workspace.join("deterministic").join(step);
-                if ["result.json", "inspection.log", "verification-receipt.json"]
+            if let Some(step) = rel.strip_suffix("/result.json")
+                && step.starts_with("deterministic/")
+                && ["inspection.log", "verification-receipt.json"]
                     .iter()
-                    .any(|name| resolved.contains(&dir.join(name)))
-                {
-                    return Err(conflict);
-                }
+                    .any(|name| resolved.contains(&workspace.join(step).join(name)))
+            {
+                return Err(conflict);
             }
         }
     }

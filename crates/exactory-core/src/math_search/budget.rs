@@ -19,10 +19,6 @@ use crate::store::{FileLockGuard, encode_canonical_json};
 use crate::validation::{DEFAULT_JSON_MAX_DEPTH, parse_strict_json};
 
 const _: () = assert!(MOVE_HARD_CAP == MOVES_PER_PASS * PASS_COUNT);
-// Keep the two writer entry points crate-private and check their integration signatures.
-const _: fn(&Path, &JournalSnapshot, &Value) -> CoreResult<String> =
-    append_journal_row_preserving_prefix;
-const _: fn(&Path, &str) -> CoreResult<Value> = write_or_upgrade_stall_inventory;
 
 const JOURNAL_PATH: &str = "journal.jsonl";
 const INVENTORY_PATH: &str = "units/INVENTORY.md";
@@ -33,6 +29,38 @@ pub(crate) struct JournalSnapshot {
     pub raw: Vec<u8>,
     pub rows: Vec<Value>,
     pub sha256: String,
+}
+
+impl JournalSnapshot {
+    // Locate the original record boundary without reserializing any row.
+    pub(super) fn prefix(&self, count: usize) -> Option<&[u8]> {
+        if count == 0 {
+            return Some(&[]);
+        }
+        let mut rows = 0;
+        let mut offset = 0;
+        for line in self.raw.split_inclusive(|b| *b == b'\n') {
+            offset += line.len();
+            if !line.trim_ascii().is_empty() {
+                rows += 1;
+            }
+            if rows == count {
+                return Some(&self.raw[..offset]);
+            }
+        }
+        None
+    }
+
+    pub(super) fn matches_prefix(&self, count: usize, digest: &Value) -> bool {
+        self.prefix(count).is_some_and(|bytes| {
+            // Appending to a legacy unterminated line inserts a separator.
+            digest == &compute_sha256_hex(bytes)
+                || (count < self.rows.len()
+                    && bytes
+                        .strip_suffix(b"\n")
+                        .is_some_and(|before| digest == &compute_sha256_hex(before)))
+        })
+    }
 }
 
 fn validate_move_number(row: &Value, expected: usize) -> CoreResult<()> {
@@ -115,26 +143,7 @@ pub(crate) fn append_journal_row_preserving_prefix(
     let has_inventory = read_confined_regular_file(attack_dir, INVENTORY_PATH)?.is_some();
     let finished = read_confined_regular_file(attack_dir, "units/FINISHED.json")?.is_some();
     let (budget, _, _) = read_local_budget(attack_dir, &snapshot.rows, has_inventory, finished)?;
-    if budget.next_move.is_none() {
-        let code = if finished {
-            "attack_finished"
-        } else if budget.moves_used >= MOVE_HARD_CAP {
-            "move_hard_cap"
-        } else {
-            "cashout_due"
-        };
-        return Err(CoreError::Validation(format!(
-            "{code}: no further moves are admissible"
-        )));
-    }
-    if new_row["pass"].as_u64() != Some(budget.current_pass as u64) {
-        return Err(CoreError::Validation(format!(
-            "move_pass_mismatch: move {} requires pass {}, got {}",
-            snapshot.rows.len() + 1,
-            budget.current_pass,
-            new_row["pass"]
-        )));
-    }
+    budget.validate_append(new_row, finished)?;
     let mut bytes = current;
     if !bytes.is_empty() && !bytes.ends_with(b"\n") {
         bytes.push(b'\n');
@@ -158,6 +167,32 @@ pub(crate) struct DerivedMoveBudget {
     pub diagnostics: Vec<Value>,
 }
 
+impl DerivedMoveBudget {
+    pub(super) fn validate_append(&self, new_row: &Value, finished: bool) -> CoreResult<()> {
+        if self.next_move.is_none() {
+            let code = if finished {
+                "attack_finished"
+            } else if self.moves_used >= MOVE_HARD_CAP {
+                "move_hard_cap"
+            } else {
+                "cashout_due"
+            };
+            return Err(CoreError::Validation(format!(
+                "{code}: no further moves are admissible"
+            )));
+        }
+        if new_row["pass"].as_u64() != Some(self.current_pass as u64) {
+            return Err(CoreError::Validation(format!(
+                "move_pass_mismatch: move {} requires pass {}, got {}",
+                self.moves_used + 1,
+                self.current_pass,
+                new_row["pass"]
+            )));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn extract_latest_failure_reset_from_preconditions_value(val: &Value) -> usize {
     let records = val.get("strategies").unwrap_or(val);
     let stamp = |v: &Value| usize::try_from(v.get("failed_after_move")?.as_u64()?).ok();
@@ -168,57 +203,6 @@ pub(crate) fn extract_latest_failure_reset_from_preconditions_value(val: &Value)
     }
     .unwrap_or_default()
 }
-
-// Pinned v0.95.2 entry names for standalone observation. The catalogue predicate
-// below can also account for caller-declared entries without changing history.
-const KNOWN_ENTRIES: &[&str] = &[
-    "adjoin-the-wanted-object-by-generic-approximation",
-    "attach-an-auxiliary-object-to-each-solution",
-    "average-a-local-inequality-over-neighbourhoods",
-    "axiomatise-the-method-and-build-a-near-miss",
-    "bound-failure-by-random-restriction-and-encoding",
-    "carry-the-model-argument-back",
-    "certify-the-finite-residue-by-computation",
-    "change-the-ambient-space",
-    "choose-the-auxiliary-weight-or-certificate",
-    "condition-on-the-one-missing-input",
-    "consolidate-the-proof",
-    "decide-the-direction-from-construction-cost",
-    "declare-the-stall-and-inventory-what-stands",
-    "diagonalise-against-every-candidate-under-a-guessing-principle",
-    "embed-the-object-in-a-family-and-move-along-it",
-    "enumerate-small-cases-to-locate-the-threshold",
-    "export-the-lemma-to-sibling-problems",
-    "extract-structure-from-a-hypothetical-counterexample",
-    "formalise-while-fresh",
-    "import-the-engine-from-an-adjacent-problem",
-    "isolate-a-model-problem",
-    "iterate-a-structure-versus-randomness-increment",
-    "iterate-the-construction-and-bookkeep-every-candidate",
-    "make-the-bound-explicit-then-attack-the-lossiest-step",
-    "measure-size-by-entropy",
-    "modify-the-problem-inside-the-methods-invariance",
-    "optimise-the-certificate-family-numerically",
-    "pin-the-extremal-candidate-first",
-    "predict-the-value-and-test-it-numerically",
-    "prove-the-special-case-where-the-method-is-stronger",
-    "prove-the-subcritical-or-asymptotic-version-first",
-    "reduce-dependent-events-to-pairwise-overlaps",
-    "reduce-existence-to-one-algebraic-obstruction",
-    "reduce-the-counterexample-to-a-combinatorial-principle",
-    "reduce-to-finite-witnesses",
-    "reduce-to-one-generating-instance",
-    "relax-to-the-averaged-or-fractional-version",
-    "replace-counting-by-an-algebraic-invariant",
-    "revive-the-abandoned-route",
-    "seed-and-amplify",
-    "split-into-components-with-explicit-interfaces",
-    "strengthen-the-inductive-hypothesis",
-    "strengthen-the-target",
-    "test-independence-under-two-opposite-axioms",
-    "test-strengthenings-by-counterexample",
-    "vary-the-side-parameter-the-construction-fixed",
-];
 
 fn has_trigger_path(problem: &Value, feature: &str) -> bool {
     let mut value = problem;
@@ -279,7 +263,7 @@ pub(crate) fn derive_move_budget(
         zero_openings,
         has_inventory,
         is_finished,
-        Some(&|entry| KNOWN_ENTRIES.binary_search(&entry).is_ok()),
+        Some(&super::catalogue::is_known_catalogue_entry),
     )
 }
 
@@ -379,7 +363,7 @@ fn read_optional_json(dir: &Path, rel: &str) -> CoreResult<Option<Value>> {
         .map_err(|e| CoreError::Validation(format!("{rel}: {e}")))
 }
 
-fn read_local_budget(
+pub(super) fn read_local_budget(
     dir: &Path,
     rows: &[Value],
     has_inventory: bool,
@@ -514,13 +498,7 @@ fn select_writing_action(dir: &Path, slug: &str) -> CoreResult<&'static str> {
     let mut needs_evaluation = false;
     for number in units {
         let unit = dir.join("units").join(number.to_string());
-        let Some(raw) = read_confined_regular_file(&unit, "unit.json")? else {
-            return Ok("unit_checks");
-        };
-        let Some(stamp) = read_optional_json(&unit, "check-unit.json")? else {
-            return Ok("unit_checks");
-        };
-        if stamp["unit_sha256"] != compute_sha256_hex(&raw) {
+        if super::unit_evidence::verify_unit_stamp_read_only(dir, number, false).is_err() {
             return Ok("unit_checks");
         }
         needs_draft |= !has_content(&unit, "draft.md")?;

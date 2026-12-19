@@ -677,6 +677,35 @@ pub fn collect_unit_bound_evidence_rel_paths(
     Ok(paths.into_iter().collect())
 }
 
+pub(crate) fn collect_legacy_patch_paths(
+    attack_dir: &Path,
+    unit_num: u64,
+) -> CoreResult<Vec<String>> {
+    let mut verified = verify_unit_stamp_read_only(attack_dir, unit_num, false)?;
+    // Legacy stamps do not store a manifest, but a combined patch must still
+    // protect any evidence declared in the matching metadata.
+    if verified.standing == UnitStampStanding::LegacyMetadataOnly {
+        let dirs = UnitDirs::open(attack_dir, unit_num)?;
+        let raw = dirs
+            .unit
+            .read_file("unit.json")
+            .map_err(|e| CoreError::Validation(e.to_string()))?;
+        let unit = parse_unit(&raw)?;
+        if compute_sha256_hex(&raw) != verified.unit_sha256 {
+            return Err(CoreError::Validation("stale_unit_metadata".into()));
+        }
+        if unit.get("evidence").is_some() {
+            verified.evidence_manifest =
+                hash_declared_evidence(&dirs, verified.unit_sha256, &unit)?.evidence_manifest;
+        }
+    }
+    Ok(verified
+        .evidence_manifest
+        .into_iter()
+        .map(|e| e.path)
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

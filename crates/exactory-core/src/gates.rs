@@ -12,12 +12,9 @@ use serde_json::{Value, json};
 use crate::check::{
     BibEntry, extract_entry_arxiv_id, extract_entry_doi, extract_entry_hexagon_id, parse_bibtex,
 };
-use crate::fs_atomic::{
-    compute_sha256_hex, read_confined_regular_file, read_regular_file, write_atomic_bytes,
-};
+use crate::fs_atomic::{read_regular_file, write_atomic_bytes};
 use crate::math_search::{SearchCommandRequest, execute_search_command};
 use crate::sources::{find_scholarly_source, find_scholarly_source_by_prefix};
-use crate::store::compute_canonical_digest;
 use crate::validation::{
     DEFAULT_JSON_MAX_DEPTH, is_valid_persistent_bare_id, parse_persistent_source_abs_url,
     parse_prefixed_scholarly_work_id, parse_strict_json,
@@ -797,102 +794,24 @@ fn parse_gate_json(bytes: &[u8]) -> Option<Value> {
     parse_strict_json(std::str::from_utf8(bytes).ok()?, DEFAULT_JSON_MAX_DEPTH).ok()
 }
 
-// Keep the hook read-only. Legacy checks bind only the exact metadata bytes.
-// Wave 2 can delegate this boundary to unit_evidence::verify_unit_stamp_read_only.
 fn verify_unit_stamp_for_gate(attack: &Path, number: &str) -> Result<(), &'static str> {
-    let read = |name| {
-        read_confined_regular_file(attack, &format!("units/{number}/{name}"))
-            .ok()
-            .flatten()
-            .ok_or("invalid_unit_stamp")
-    };
-    let stamp = parse_gate_json(&read("check-unit.json")?).ok_or("invalid_unit_stamp")?;
-    let fields = stamp.as_object().ok_or("invalid_unit_stamp")?;
-    let unit = read("unit.json")?;
-    if stamp.get("unit_sha256").and_then(Value::as_str) != Some(&compute_sha256_hex(&unit)) {
-        return Err("stale_unit_metadata");
-    }
-    if fields.len() == 1 {
-        return Ok(());
-    }
-    let manifest = stamp
-        .get("evidence_manifest")
-        .filter(|v| v.is_array())
-        .ok_or("invalid_unit_stamp")?;
-    let digest = stamp
-        .get("evidence_sha256")
-        .and_then(Value::as_str)
-        .ok_or("invalid_unit_stamp")?;
-    if fields.len() != 3
-        || compute_canonical_digest(manifest).map_err(|_| "invalid_unit_stamp")? != digest
-    {
+    let num = number.parse::<u64>().map_err(|_| "invalid_unit_stamp")?;
+    if num.to_string() != number {
         return Err("invalid_unit_stamp");
     }
-    let doc = parse_gate_json(&unit).ok_or("invalid_unit_metadata")?;
-    if *manifest != build_live_evidence_manifest(attack, &doc).ok_or("stale_unit_evidence")? {
-        return Err("stale_unit_evidence");
-    }
-    Ok(())
-}
-
-// Resolve only unit.json entries. A stored manifest must never authorize a file read.
-fn build_live_evidence_manifest(attack: &Path, unit: &Value) -> Option<Value> {
-    let mut files = BTreeMap::new();
-    let mut add = |path: String, raw: &[u8]| {
-        let entry = json!({"path":path, "size_bytes":raw.len(), "sha256":compute_sha256_hex(raw)});
-        files.insert(path, entry);
-    };
-    for entry in unit.get("evidence")?.as_array()? {
-        let path = entry.as_str()?.trim();
-        if path.is_empty() || path.contains(['\0', '\\']) || path == "deterministic" {
-            return None;
-        }
-        let step = if let Some(step) = path.strip_prefix("deterministic/") {
-            Some(step.trim_end_matches('/'))
-        } else if !path.contains('/') && !matches!(path, "." | "..") {
-            // Bare identifiers prefer an existing step to an ordinary file.
-            let dir = attack.join("deterministic");
-            let exists = match fs::symlink_metadata(&dir) {
-                Ok(meta) if meta.is_dir() => match fs::symlink_metadata(dir.join(path)) {
-                    Ok(_) => true,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-                    Err(_) => return None,
-                },
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-                _ => return None,
-            };
-            exists.then_some(path)
-        } else {
-            None
-        };
-        let Some(step) = step else {
-            let raw = read_confined_regular_file(attack, path).ok()??;
-            add(path.into(), &raw);
-            continue;
-        };
-        if step.contains('/') || matches!(step, "" | "." | "..") {
-            return None;
-        }
-        let base = format!("deterministic/{step}");
-        let result = format!("{base}/result.json");
-        let raw = read_confined_regular_file(attack, &result).ok()??;
-        let doc = parse_gate_json(&raw)?;
-        let status = doc.get("status")?.as_str()?.trim();
-        if status.is_empty()
-            || (status != "pass"
-                && unit.get("form")?.as_str()? != "counterexample-or-computational-evidence")
-        {
-            return None;
-        }
-        add(result, &raw);
-        for name in ["inspection.log", "verification-receipt.json"] {
-            let path = format!("{base}/{name}");
-            if let Some(raw) = read_confined_regular_file(attack, &path).ok()? {
-                add(path, &raw);
-            }
-        }
-    }
-    Some(Value::Array(files.into_values().collect()))
+    crate::math_search::unit_evidence::verify_unit_stamp_read_only(attack, num, false)
+        .map(|_| ())
+        .map_err(|err| {
+            let message = err.to_string();
+            [
+                "stale_unit_metadata",
+                "stale_unit_evidence",
+                "invalid_unit_metadata",
+            ]
+            .into_iter()
+            .find(|code| message.contains(code))
+            .unwrap_or("invalid_unit_stamp")
+        })
 }
 
 fn is_verifier_state_path(abs_path: &Path) -> bool {
@@ -2722,6 +2641,13 @@ fn resolve_inspection_archive(cwd: &Path, archive: &str) -> Option<Vec<PathBuf>>
     // Inspect the original components before normalizing any '..'. A link
     // followed by '..' need not name the lexical parent.
     for ancestor in raw.ancestors().skip(1) {
+        // macOS exposes the system temporary directory through this fixed alias.
+        #[cfg(target_os = "macos")]
+        if ancestor == Path::new("/tmp")
+            && fs::read_link(ancestor).ok().as_deref() == Some(Path::new("private/tmp"))
+        {
+            continue;
+        }
         if !fs::symlink_metadata(ancestor).ok()?.is_dir() {
             return None;
         }

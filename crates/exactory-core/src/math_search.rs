@@ -1,8 +1,3 @@
-pub mod catalogue;
-pub mod computation;
-pub mod planning;
-pub mod reassessment;
-
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
@@ -47,9 +42,18 @@ use crate::validation::{DEFAULT_JSON_MAX_DEPTH, parse_strict_json};
 
 pub mod analytical;
 pub mod budget;
+pub mod catalogue;
+pub mod computation;
+mod controller_v3;
 pub mod lineage;
 pub mod native_audit;
+pub mod planning;
+pub mod reassessment;
 pub mod unit_evidence;
+
+pub use native_audit::{
+    NativeAuditReport, NativeAuditRequest, audit_native_attacks, format_native_audit_human,
+};
 
 pub const MOVES_PER_PASS: usize = 8;
 pub const PASS_COUNT: usize = 3;
@@ -109,7 +113,11 @@ pub const HANDOFF_PROOF_STATUSES: &[&str] = &[
     "conjecture",
 ];
 const SEARCH_EVENT_POLICY_VERSION_V2: u64 = 2;
+const SEARCH_EVENT_POLICY_VERSION_V3: u64 = 3;
 const RESERVED_EXTERNAL_SPEC_KEYS: &[&str] = &[
+    "verified_analytical_evidence",
+    "_verified_analytical_evidence",
+    "verified_step_evidence",
     "_verified_step_evidence",
     "_isolation_assurance_tier",
     "_independence_standing",
@@ -224,6 +232,7 @@ const LEGACY_ADMISSION_SPEC_PAIRS: &[(&str, &str)] = &[
     ("_standing", "standing"),
 ];
 const ACCEPT_ADMISSION_FIELD_KEYS: &[&str] = &[
+    "verified_analytical_evidence",
     "verified_step_evidence",
     "isolation_assurance_tier",
     "independence_standing",
@@ -311,17 +320,6 @@ pub const RELATIONSHIPS: &[&str] = &[
 pub const CHECKPOINT_KINDS: &[&str] = &["proof", "reduction", "obstruction", "hypothesis"];
 pub const ACCEPTANCE_OUTCOMES: &[&str] = &["proof", "counterexample", "reduction", "obstruction"];
 pub const ACCEPTANCE_CLASSIFICATIONS: &[&str] = &["analytical", "computational"];
-pub const CHECK_ALLOWED_SEARCH_COMMANDS: &[&str] = &[
-    "pause",
-    "side-interval",
-    "retreat",
-    "interpret",
-    "render",
-    "reconcile",
-    "set-aside",
-    "end-objective",
-    "handoff",
-];
 pub const UNIT_FORMS: &[&str] = &[
     "conditional-or-special-case",
     "quantitative-improvement",
@@ -353,24 +351,6 @@ const JOURNAL_MOVE_KEYS: &[&str] = &[
     "problem_changed",
     "closes",
 ];
-const SHAPE_KEYS: &[&str] = &[
-    "size",
-    "structure",
-    "symmetry",
-    "regularity",
-    "extremality",
-    "parity",
-    "positivity",
-    "monotonicity",
-    "asymptotics",
-    "algebraic",
-    "topological",
-    "probabilistic",
-    "spectral",
-    "computational",
-    "obstruction",
-];
-
 #[derive(Debug, Clone)]
 pub enum TaskAction {
     Add(String),
@@ -660,6 +640,7 @@ struct TreeDocument {
 
 #[derive(Debug, Clone)]
 struct ControllerState {
+    v3: controller_v3::PolicyState,
     objective_id: String,
     contract: Value,
     contract_digest: String,
@@ -7224,15 +7205,35 @@ fn classify_persisted_review_provenance(
     classify_review_provenance_inner(review, parent_record, has_resolver, true)
 }
 
-fn reject_reserved_external_spec_fields(spec: &Value, command: &str) -> CoreResult<()> {
+fn validate_no_reserved_external_spec_keys(spec: &Value, command: &str) -> CoreResult<()> {
     let Some(obj) = spec.as_object() else {
         return Ok(());
     };
     for key in RESERVED_EXTERNAL_SPEC_KEYS {
+        if *key == "provenance" && controller_v3::is_control(command) {
+            continue;
+        }
         if obj.contains_key(*key) {
             return Err(CoreError::Validation(format!(
                 "reserved_field_forbidden: external spec for '{command}' must not set derived field '{key}'"
             )));
+        }
+    }
+    if !controller_v3::is_control(command) {
+        let mut nested: Vec<_> = obj.values().collect();
+        while let Some(value) = nested.pop() {
+            match value {
+                Value::Object(child) => {
+                    if child.contains_key("provenance") || child.contains_key("_provenance") {
+                        return Err(CoreError::Validation(format!(
+                            "reserved_field_forbidden: nested provenance in '{command}'"
+                        )));
+                    }
+                    nested.extend(child.values());
+                }
+                Value::Array(items) => nested.extend(items),
+                _ => {}
+            }
         }
     }
     if let Some(reviewer) = obj.get("reviewer").and_then(Value::as_object) {
@@ -11694,26 +11695,7 @@ fn policy_allows(required_policy: &str, classification: &str, standard: &str) ->
 }
 
 fn read_journal_lines(attack_dir: &Path) -> CoreResult<Vec<Value>> {
-    let path = attack_dir.join("journal.jsonl");
-    match read_regular_file(&path) {
-        Ok(bytes) => {
-            let text = String::from_utf8(bytes)
-                .map_err(|e| CoreError::Validation(format!("journal.jsonl invalid UTF-8: {e}")))?;
-            let mut out = Vec::new();
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                out.push(parse_strict_json(trimmed, DEFAULT_JSON_MAX_DEPTH)?);
-            }
-            Ok(out)
-        }
-        Err(CoreError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(Vec::new())
-        }
-        Err(err) => Err(err),
-    }
+    Ok(budget::read_journal_snapshot(attack_dir)?.rows)
 }
 
 fn write_skeleton_attack_dir(attack_dir: &Path, initial_claim: &str) -> CoreResult<()> {
@@ -11722,7 +11704,7 @@ fn write_skeleton_attack_dir(attack_dir: &Path, initial_claim: &str) -> CoreResu
             .map_err(|e| CoreError::format_io(&attack_dir.join(sub), e))?;
     }
     let mut shape = Map::new();
-    for key in SHAPE_KEYS {
+    for key in catalogue::CANONICAL_SHAPE_KEYS {
         shape.insert((*key).to_string(), Value::String("unknown".into()));
     }
     let problem = json!({
@@ -11930,134 +11912,41 @@ pub fn check_problem(attack_root: &Path, slug: &str) -> CoreResult<Value> {
     let path = attack_root.join(slug).join("problem.json");
     let raw = read_regular_file(&path)?;
     let digest = compute_sha256_hex(&raw);
-    let doc = read_strict_json_file(&path)?;
-    let obj = require_obj(&doc, "problem.json")?;
-    let quad = require_obj(
-        obj.get("quadruple")
-            .ok_or_else(|| CoreError::Validation("problem.json missing 'quadruple'".into()))?,
-        "quadruple",
+    let doc = parse_strict_json(
+        std::str::from_utf8(&raw).map_err(|e| CoreError::Json(e.to_string()))?,
+        DEFAULT_JSON_MAX_DEPTH,
     )?;
-    let dir = quad
-        .get("direction")
-        .and_then(Value::as_str)
-        .unwrap_or("undecided");
-    let mode = quad
-        .get("mode")
-        .and_then(Value::as_str)
-        .unwrap_or("undecided");
-    if !DIRECTIONS.contains(&dir) {
-        return Err(CoreError::Validation(format!("invalid direction '{dir}'")));
-    }
-    if !MODES.contains(&mode) {
-        return Err(CoreError::Validation(format!("invalid mode '{mode}'")));
-    }
-    if !obj.get("shape").is_some_and(Value::is_object) {
+    let shape = require_obj(&doc["shape"], "problem.json shape")?;
+    if shape.is_empty() {
         return Err(CoreError::Validation(
-            "problem.json missing 'shape' object".into(),
+            "problem.json requires nonempty shape".into(),
         ));
     }
-    if !obj.get("known").is_some_and(Value::is_array) {
+    // Pre-catalogue problems used a different, often sparse feature set.
+    let canonical = shape.keys().any(|key| {
+        key != "monotonicity" && catalogue::CANONICAL_SHAPE_KEYS.contains(&key.as_str())
+    });
+    catalogue::validate_problem_document(&doc, canonical && doc["quadruple"]["stage"] != "")?;
+    if canonical
+        && !catalogue::CANONICAL_SHAPE_KEYS
+            .iter()
+            .all(|key| shape.contains_key(*key))
+    {
         return Err(CoreError::Validation(
-            "problem.json missing 'known' array".into(),
+            "incomplete canonical problem shape".into(),
         ));
     }
-    let claim_set = obj
-        .get("claim")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    Ok(json!({
-        "slug": slug,
-        "valid": true,
-        "claim_set": claim_set,
-        "problem_digest": digest,
-    }))
+    Ok(json!({"slug":slug,"valid":true,"claim_set":true,"problem_digest":digest}))
 }
 
 pub fn plan_attack(attack_root: &Path, slug: &str) -> CoreResult<Value> {
-    let check = check_problem(attack_root, slug)?;
-    let problem_digest = check["problem_digest"].as_str().unwrap_or("").to_string();
-    let dir = attack_root.join(slug);
-    let pre = read_strict_json_file(&dir.join("preconditions.json"))?;
-    let strategies = pre
-        .get("strategies")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            CoreError::Validation("preconditions.json missing 'strategies' array".into())
-        })?;
-
-    let mut openings: Vec<(u8, String, Value)> = Vec::new();
-    for strat in strategies {
-        let sobj = require_obj(strat, "preconditions.strategies[]")?;
-        let name = require_str(sobj, "name")?.to_string();
-        let verdict = require_enum(sobj, "verdict", VERDICTS)?;
-        if verdict == "no" {
-            continue;
-        }
-        let rank_key = if verdict == "yes" { 0u8 } else { 1u8 };
-        openings.push((rank_key, name, strat.clone()));
-    }
-    openings.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    let ordered: Vec<Value> = openings.into_iter().map(|(_, _, v)| v).collect();
-
-    let doc = json!({
-        "problem_digest": problem_digest,
-        "openings": ordered,
-    });
-    let _ = write_canonical_file(&dir.join("openings.json"), &doc, false)?;
-    Ok(doc)
+    validate_slug(slug)?;
+    planning::plan_openings_for_attack(&attack_root.join(slug))
 }
 
 pub fn rank_attack(attack_root: &Path, slug: &str) -> CoreResult<Value> {
     validate_slug(slug)?;
-    let dir = attack_root.join(slug);
-    let openings_doc = read_strict_json_file(&dir.join("openings.json"))?;
-    let expected: BTreeSet<String> = openings_doc
-        .get("openings")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|s| s.get("name").and_then(Value::as_str).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let ranking_doc = read_strict_json_file(&dir.join("ranking.json"))?;
-    let order = ranking_doc
-        .get("order")
-        .and_then(Value::as_array)
-        .ok_or_else(|| CoreError::Validation("ranking.json missing 'order' array".into()))?;
-
-    let mut seen = BTreeSet::new();
-    let mut names = Vec::with_capacity(order.len());
-    for entry in order {
-        let eobj = require_obj(entry, "ranking.order[]")?;
-        let strategy = require_str(eobj, "strategy")?.to_string();
-        let cites_ok = eobj
-            .get("cites")
-            .and_then(Value::as_array)
-            .is_some_and(|c| !c.is_empty());
-        if !cites_ok {
-            return Err(CoreError::Validation(format!(
-                "ranking entry '{strategy}' requires non-empty 'cites'"
-            )));
-        }
-        if !seen.insert(strategy.clone()) {
-            return Err(CoreError::Validation(format!(
-                "duplicate strategy '{strategy}' in ranking.json"
-            )));
-        }
-        names.push(strategy);
-    }
-    if seen != expected {
-        return Err(CoreError::Validation(
-            "ranking.json.order must be a bijection on openings.json".into(),
-        ));
-    }
-    Ok(json!({
-        "slug": slug,
-        "valid": true,
-        "order": names,
-    }))
+    planning::validate_ranking_for_attack(&attack_root.join(slug))
 }
 
 fn validate_bounded_pivot_string_list(
@@ -12215,38 +12104,14 @@ fn validate_pivot_literature_check(raw: &Value) -> CoreResult<Value> {
     Ok(normalized)
 }
 
-pub fn add_journal_move(attack_root: &Path, slug: &str, move_obj: Value) -> CoreResult<Value> {
-    let check = check_problem(attack_root, slug)?;
-    let prob_digest = check["problem_digest"].as_str().unwrap_or("").to_string();
-    let dir = attack_root.join(slug);
-    let obj = require_obj(&move_obj, "journal move")?;
-    let actual_keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
-    let expected_keys: BTreeSet<&str> = JOURNAL_MOVE_KEYS.iter().copied().collect();
-    let missing_required = expected_keys.iter().any(|k| !actual_keys.contains(k));
-    let has_unexpected_key = actual_keys
-        .iter()
-        .any(|k| !expected_keys.contains(k) && *k != PIVOT_LITERATURE_CHECK_FIELD_NAME);
-    if missing_required || has_unexpected_key {
-        return Err(CoreError::Validation(
-            "journal move must contain the exact 14 required keys plus optional 'literature_pivot_check'"
-                .into(),
-        ));
-    }
-    let validated_pivot_check = match obj.get(PIVOT_LITERATURE_CHECK_FIELD_NAME) {
-        None => None,
-        Some(raw_pivot) => Some(validate_pivot_literature_check(raw_pivot)?),
-    };
-
-    let move_num = obj
-        .get("move")
-        .and_then(Value::as_u64)
-        .filter(|n| *n >= 1)
-        .ok_or_else(|| CoreError::Validation("move must be a positive integer".into()))?;
-    let _pass = obj
-        .get("pass")
-        .and_then(Value::as_u64)
-        .filter(|n| *n >= 1)
-        .ok_or_else(|| CoreError::Validation("pass must be a positive integer".into()))?;
+// Begin and append must agree on the exact entry, triggers and strategy walk.
+fn validate_move_plan(
+    dir: &Path,
+    problem: &Value,
+    existing: &[Value],
+    move_num: u64,
+    obj: &Map<String, Value>,
+) -> CoreResult<String> {
     let strategy = require_str(obj, "strategy")?;
     let walk = require_str(obj, "walk")?;
     let entry = require_str(obj, "entry")?;
@@ -12254,62 +12119,38 @@ pub fn add_journal_move(attack_root: &Path, slug: &str, move_obj: Value) -> Core
         .get("step_cites")
         .and_then(Value::as_array)
         .ok_or_else(|| CoreError::Validation("step_cites must be an array".into()))?;
-    let costs_paid = obj
-        .get("costs_paid")
-        .and_then(Value::as_array)
-        .ok_or_else(|| CoreError::Validation("costs_paid must be an array".into()))?;
-    for c in costs_paid {
-        let cs = c
-            .as_str()
-            .ok_or_else(|| CoreError::Validation("cost must be string".into()))?;
-        if !COSTS.contains(&cs) {
-            return Err(CoreError::Validation(format!("unknown cost '{cs}'")));
-        }
-    }
-    let trigger_ok = obj
-        .get("trigger_features")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty());
-    if !trigger_ok {
-        return Err(CoreError::Validation(
-            "trigger_features must be a non-empty array".into(),
-        ));
-    }
-    let steps = obj
-        .get("steps")
-        .and_then(Value::as_array)
-        .ok_or_else(|| CoreError::Validation("steps must be an array".into()))?;
-    for s in steps {
-        let sname = s
-            .as_str()
-            .filter(|x| !x.is_empty() && !x.contains('/') && !x.contains(".."))
-            .ok_or_else(|| CoreError::Validation("invalid step directory name".into()))?;
-        if !dir
-            .join("deterministic")
-            .join(sname)
-            .join("result.json")
-            .is_file()
+    let features = obj["trigger_features"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation("trigger_features must be a non-empty array".into())
+        })?;
+    for feature in features {
+        let key = feature.as_str().unwrap_or_default();
+        // Old custom walks used opaque feature labels on untouched skeletons.
+        if problem["quadruple"]["stage"] == ""
+            && !catalogue::load_bundled_catalogue()?.contains_key(strategy)
+            && !key.is_empty()
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         {
-            return Err(CoreError::Validation(format!(
-                "step '{sname}' is missing deterministic/{sname}/result.json"
-            )));
+            continue;
         }
+        catalogue::validate_trigger_feature(problem, key)?;
     }
-
-    let study_path = dir.join("study").join(format!("{strategy}.md"));
-    if !is_file_non_empty(&study_path) {
-        return Err(CoreError::Validation(format!(
-            "missing or empty strategy study: {}",
-            study_path.display()
-        )));
-    }
-
     let openings_doc = read_strict_json_file(&dir.join("openings.json"))?;
     let opening_map: BTreeMap<String, &Value> = openings_doc["openings"]
         .as_array()
         .map(|a| {
             a.iter()
-                .filter_map(|v| Some((v.get("name")?.as_str()?.to_string(), v)))
+                .filter_map(|v| {
+                    Some((
+                        v.get("name")
+                            .or_else(|| v.get("strategy"))?
+                            .as_str()?
+                            .to_string(),
+                        v,
+                    ))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -12318,11 +12159,17 @@ pub fn add_journal_move(attack_root: &Path, slug: &str, move_obj: Value) -> Core
             "strategy '{strategy}' is not admitted in openings.json"
         ))
     })?;
-    if let Some(entries) = strat_meta.get("entries").and_then(Value::as_array)
-        && !entries.iter().any(|e| e.as_str() == Some(entry))
-    {
+    let entries = strat_meta
+        .get("entries")
+        .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
+        .transpose()
+        .map_err(|e| CoreError::Validation(format!("invalid opening entries: {e}")))?;
+    catalogue::validate_strategy_entry_dispatch(strategy, entry, entries.as_deref())?;
+    let study_path = dir.join("study").join(format!("{strategy}.md"));
+    if !is_file_non_empty(&study_path) {
         return Err(CoreError::Validation(format!(
-            "entry '{entry}' is not declared for strategy '{strategy}'"
+            "missing or empty strategy study: {}",
+            study_path.display()
         )));
     }
 
@@ -12334,7 +12181,6 @@ pub fn add_journal_move(attack_root: &Path, slug: &str, move_obj: Value) -> Core
         .and_then(Value::as_str)
         .unwrap_or("");
 
-    let existing = read_journal_lines(&dir)?;
     if move_num != (existing.len() as u64) + 1 {
         return Err(CoreError::Validation(format!(
             "expected sequential move {}, got {move_num}",
@@ -12392,11 +12238,93 @@ pub fn add_journal_move(attack_root: &Path, slug: &str, move_obj: Value) -> Core
         ));
     }
 
+    Ok(prev_digest)
+}
+
+pub fn add_journal_move(attack_root: &Path, slug: &str, move_obj: Value) -> CoreResult<Value> {
+    let check = check_problem(attack_root, slug)?;
+    let prob_digest = check["problem_digest"].as_str().unwrap_or("").to_string();
+    let dir = attack_root.join(slug);
+    let obj = require_obj(&move_obj, "journal move")?;
+    let actual_keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+    let expected_keys: BTreeSet<&str> = JOURNAL_MOVE_KEYS.iter().copied().collect();
+    let missing_required = expected_keys.iter().any(|k| !actual_keys.contains(k));
+    let has_unexpected_key = actual_keys
+        .iter()
+        .any(|k| !expected_keys.contains(k) && *k != PIVOT_LITERATURE_CHECK_FIELD_NAME);
+    if missing_required || has_unexpected_key {
+        return Err(CoreError::Validation(
+            "journal move must contain the exact 14 required keys plus optional 'literature_pivot_check'"
+                .into(),
+        ));
+    }
+    let validated_pivot_check = match obj.get(PIVOT_LITERATURE_CHECK_FIELD_NAME) {
+        None => None,
+        Some(raw_pivot) => Some(validate_pivot_literature_check(raw_pivot)?),
+    };
+
+    let move_num = obj
+        .get("move")
+        .and_then(Value::as_u64)
+        .filter(|n| *n >= 1)
+        .ok_or_else(|| CoreError::Validation("move must be a positive integer".into()))?;
+    let snapshot = budget::read_journal_snapshot(&dir)?;
+    let existing = &snapshot.rows;
+    let finished = read_validated_native_finish_receipt(attack_root, slug, None)?.is_some();
+    let inventory =
+        crate::fs_atomic::read_confined_regular_file(&dir, "units/INVENTORY.md")?.is_some();
+    let (current, _, _) = budget::read_local_budget(&dir, existing, inventory, finished)?;
+    current.validate_append(&move_obj, finished)?;
+    if !obj["failure_signal_fired"].is_boolean() {
+        return Err(CoreError::Validation(
+            "failure_signal_fired must be boolean".into(),
+        ));
+    }
+    let costs_paid = obj
+        .get("costs_paid")
+        .and_then(Value::as_array)
+        .ok_or_else(|| CoreError::Validation("costs_paid must be an array".into()))?;
+    for c in costs_paid {
+        let cs = c
+            .as_str()
+            .ok_or_else(|| CoreError::Validation("cost must be string".into()))?;
+        if !COSTS.contains(&cs) {
+            return Err(CoreError::Validation(format!("unknown cost '{cs}'")));
+        }
+    }
+    let problem = read_strict_json_file(&dir.join("problem.json"))?;
+    let steps = obj
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| CoreError::Validation("steps must be an array".into()))?;
+    for s in steps {
+        let sname = s
+            .as_str()
+            .filter(|x| !x.is_empty() && !x.contains('/') && !x.contains(".."))
+            .ok_or_else(|| CoreError::Validation("invalid step directory name".into()))?;
+        if !dir
+            .join("deterministic")
+            .join(sname)
+            .join("result.json")
+            .is_file()
+        {
+            return Err(CoreError::Validation(format!(
+                "step '{sname}' is missing deterministic/{sname}/result.json"
+            )));
+        }
+    }
+
+    let prev_digest = validate_move_plan(&dir, &problem, existing, move_num, obj)?;
     let problem_changed = obj
         .get("problem_changed")
         .and_then(Value::as_bool)
         .ok_or_else(|| CoreError::Validation("problem_changed must be boolean".into()))?;
-    if problem_changed != (prob_digest != prev_digest) {
+    // Python strategy maps pin the canonical document. New journal rows
+    // pin the original bytes, so a format-only difference is not a change
+    // when comparing to a historical canonical pin.
+    let changed =
+        prob_digest != prev_digest && planning::canonical_problem_digest(&problem)? != prev_digest;
+    if problem_changed != changed {
         return Err(CoreError::Validation(
             "problem_changed does not match problem.json SHA-256 comparison".into(),
         ));
@@ -12406,7 +12334,7 @@ pub fn add_journal_move(attack_root: &Path, slug: &str, move_obj: Value) -> Core
         .and_then(Value::as_bool)
         .ok_or_else(|| CoreError::Validation("closes must be boolean".into()))?;
     if closes {
-        let prob = read_strict_json_file(&dir.join("problem.json"))?;
+        let prob = &problem;
         let d = prob["quadruple"]
             .get("direction")
             .and_then(Value::as_str)
@@ -12429,132 +12357,40 @@ pub fn add_journal_move(attack_root: &Path, slug: &str, move_obj: Value) -> Core
     stored.insert("problem_digest".into(), Value::String(prob_digest));
     let stored_val = Value::Object(stored);
 
-    let mut lines = String::new();
-    for row in &existing {
-        lines.push_str(&encode_canonical_json(row)?);
-        lines.push('\n');
-    }
-    lines.push_str(&encode_canonical_json(&stored_val)?);
-    lines.push('\n');
-    write_atomic_bytes(&dir.join("journal.jsonl"), lines.as_bytes(), false)?;
-    Ok(stored_val)
+    let mut rows = existing.clone();
+    rows.push(stored_val.clone());
+    let (after, _, _) = budget::read_local_budget(&dir, &rows, false, false)?;
+    budget::append_journal_row_preserving_prefix(&dir, &snapshot, &stored_val)?;
+    let mut response = stored_val;
+    response["budget"] = json!(after);
+    Ok(response)
 }
 
 pub fn mark_strategy_failed(attack_root: &Path, slug: &str, strategy: &str) -> CoreResult<Value> {
+    fail_strategy(attack_root, slug, strategy, "Marked failed by math fail")
+}
+
+pub fn fail_strategy(
+    attack_root: &Path,
+    slug: &str,
+    strategy: &str,
+    note: &str,
+) -> CoreResult<Value> {
     validate_slug(slug)?;
     let dir = attack_root.join(slug);
+    let _lock = budget::lock_attack_directory(&dir)?;
     let move_count = read_journal_lines(&dir)?.len();
-    let pre_path = dir.join("preconditions.json");
-    let mut pre = read_strict_json_file(&pre_path)?;
-    let strategies = pre
-        .get_mut("strategies")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| CoreError::Validation("preconditions.json missing 'strategies'".into()))?;
-    let mut found = false;
-    for s in strategies.iter_mut() {
-        if s.get("name").and_then(Value::as_str) == Some(strategy)
-            && let Some(m) = s.as_object_mut()
-        {
-            m.insert("verdict".into(), Value::String("no".into()));
-            m.insert("failed_after_move".into(), json!(move_count));
-            found = true;
-        }
-    }
-    if !found {
-        return Err(CoreError::Validation(format!(
-            "strategy '{strategy}' not found in preconditions.json"
-        )));
-    }
-    let _ = write_canonical_file(&pre_path, &pre, true)?;
-    Ok(json!({
-        "slug": slug,
-        "strategy": strategy,
-        "failed_after_move": move_count,
-    }))
+    planning::record_strategy_failure(&dir, strategy, note, move_count)
 }
 
 pub fn compute_attack_budget(attack_root: &Path, slug: &str) -> CoreResult<Value> {
-    validate_slug(slug)?;
-    let dir = attack_root.join(slug);
-    let moves = read_journal_lines(&dir)?;
-    let window_start = read_strict_json_file(&dir.join("preconditions.json"))
-        .ok()
-        .and_then(|p| {
-            p.get("strategies")?
-                .as_array()?
-                .iter()
-                .filter_map(|s| s.get("failed_after_move").and_then(Value::as_u64))
-                .max()
-        })
-        .unwrap_or(0) as usize;
-    let mut consecutive_failures = 0usize;
-    for mv in moves.iter().skip(window_start) {
-        if mv.get("failure_signal_fired").and_then(Value::as_bool) == Some(true) {
-            consecutive_failures += 1;
-        } else {
-            consecutive_failures = 0;
-        }
-    }
-    let current_pass = moves
-        .last()
-        .and_then(|m| m.get("pass").and_then(Value::as_u64))
-        .unwrap_or(1) as usize;
-    let moves_in_pass = moves
-        .iter()
-        .filter(|m| m.get("pass").and_then(Value::as_u64) == Some(current_pass as u64))
-        .count();
-    let zero_openings = read_strict_json_file(&dir.join("openings.json"))
-        .ok()
-        .and_then(|o| o.get("openings")?.as_array().map(Vec::is_empty))
-        .unwrap_or(false);
-    let last_closed = moves
-        .last()
-        .and_then(|m| m.get("closes").and_then(Value::as_bool))
-        .unwrap_or(false);
-
-    let mut triggers = Vec::new();
-    if last_closed {
-        triggers.push("move_closed");
-    }
-    if moves.len() >= MOVE_HARD_CAP {
-        triggers.push("move_hard_cap");
-    }
-    if current_pass >= PASS_COUNT && moves_in_pass >= MOVES_PER_PASS {
-        triggers.push("pass_budget_exhausted");
-    }
-    if consecutive_failures >= STALL_AFTER_CONSECUTIVE_FAILURES {
-        triggers.push("consecutive_failures");
-    }
-    if zero_openings {
-        triggers.push("zero_openings");
-    }
-
-    Ok(json!({
-        "slug": slug,
-        "moves_used": moves.len(),
-        "moves_remaining": MOVE_HARD_CAP.saturating_sub(moves.len()),
-        "current_pass": current_pass,
-        "moves_in_pass": moves_in_pass,
-        "consecutive_failures": consecutive_failures,
-        "cashout_due": !triggers.is_empty(),
-        "cashout_triggers": triggers,
-    }))
+    Ok(json!(
+        budget::observe_local_attack(attack_root, slug)?.budget
+    ))
 }
 
 pub fn stall_attack(attack_root: &Path, slug: &str) -> CoreResult<Value> {
-    validate_slug(slug)?;
-    let units_dir = attack_root.join(slug).join("units");
-    fs::create_dir_all(&units_dir).map_err(|e| CoreError::format_io(&units_dir, e))?;
-    let inv_path = units_dir.join("INVENTORY.md");
-    if !inv_path.exists() {
-        let content =
-            format!("# Unit Inventory for {slug}\n\nList each numbered unit under `units/<n>/`.\n");
-        write_atomic_bytes(&inv_path, content.as_bytes(), true)?;
-    }
-    Ok(json!({
-        "slug": slug,
-        "inventory": inv_path.display().to_string(),
-    }))
+    budget::write_or_upgrade_stall_inventory(attack_root, slug)
 }
 
 fn is_confined_non_empty_regular_file(path: &Path) -> CoreResult<bool> {
@@ -12632,185 +12468,6 @@ fn validate_confined_relative_path_components(
     Ok(cur)
 }
 
-fn validate_unit_json_semantics(attack_dir: &Path, unit_dir: &Path) -> CoreResult<String> {
-    ensure_confined_real_dir(&attack_dir.join("units"), "units directory")?;
-    if !is_confined_non_empty_regular_file(&attack_dir.join("units").join("INVENTORY.md"))? {
-        return Err(CoreError::Validation(
-            "units/INVENTORY.md must exist and be non-empty before check-unit".into(),
-        ));
-    }
-    let unit_path = unit_dir.join("unit.json");
-    let raw_bytes = read_regular_file(&unit_path)?;
-    let unit_sha = compute_sha256_hex(&raw_bytes);
-    // Parse directly from the exact hashed bytes to eliminate read-then-parse TOCTOU (P1-H).
-    let unit_text = std::str::from_utf8(&raw_bytes)
-        .map_err(|err| CoreError::Validation(format!("unit.json is not valid UTF-8: {err}")))?;
-    let unit = parse_strict_json(unit_text, DEFAULT_JSON_MAX_DEPTH)
-        .map_err(|err| CoreError::Validation(format!("unit.json failed strict parsing: {err}")))?;
-    let obj = require_obj(&unit, "unit.json")?;
-    let _ = require_str(obj, "statement")?;
-    let form = require_enum(obj, "form", UNIT_FORMS)?;
-    let _ = require_str(obj, "novelty")?;
-    let evidence_entries: Vec<String> = obj
-        .get("evidence")
-        .and_then(Value::as_array)
-        .ok_or_else(|| CoreError::Validation("unit.json missing 'evidence' array".into()))?
-        .iter()
-        .map(|v| {
-            v.as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .ok_or_else(|| {
-                    CoreError::Validation(
-                        "unit.json 'evidence' entries must be non-empty strings".into(),
-                    )
-                })
-        })
-        .collect::<CoreResult<Vec<String>>>()?;
-    let moves_refs: Vec<u64> = obj
-        .get("moves")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty())
-        .ok_or_else(|| CoreError::Validation("unit.json 'moves' must be non-empty".into()))?
-        .iter()
-        .map(|v| {
-            v.as_u64()
-                .ok_or_else(|| CoreError::Validation("unit.json 'moves' expects integers".into()))
-        })
-        .collect::<CoreResult<Vec<u64>>>()?;
-    let unit_costs: Vec<String> = obj
-        .get("costs")
-        .and_then(Value::as_array)
-        .ok_or_else(|| CoreError::Validation("unit.json missing 'costs' array".into()))?
-        .iter()
-        .map(|v| {
-            v.as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .ok_or_else(|| {
-                    CoreError::Validation(
-                        "unit.json 'costs' entries must be non-empty strings".into(),
-                    )
-                })
-        })
-        .collect::<CoreResult<Vec<String>>>()?;
-
-    let journal = read_journal_lines(attack_dir)?;
-    let mut expected_costs = BTreeSet::new();
-    for mnum in &moves_refs {
-        let mv = journal
-            .iter()
-            .find(|r| r.get("move").and_then(Value::as_u64) == Some(*mnum))
-            .ok_or_else(|| CoreError::Validation(format!("unit references unknown move {mnum}")))?;
-        if let Some(cp) = mv.get("costs_paid").and_then(Value::as_array) {
-            for c in cp.iter().filter_map(Value::as_str) {
-                expected_costs.insert(c.to_string());
-            }
-        }
-    }
-    let expected_vec: Vec<String> = expected_costs.iter().cloned().collect();
-    if unit_costs != expected_vec {
-        return Err(CoreError::Validation(format!(
-            "unit.json costs {unit_costs:?} do not match sorted unique move costs {expected_vec:?}"
-        )));
-    }
-
-    for ev in &evidence_entries {
-        if ev.contains('\0') || ev.contains('\\') || ev.starts_with('/') {
-            return Err(CoreError::Validation(format!(
-                "invalid_evidence_path: unit.json evidence entry '{ev}' must be a confined relative path or deterministic step identifier"
-            )));
-        }
-        let det_step_opt: Option<&str> = if ev == "deterministic" || ev == "deterministic/" {
-            return Err(CoreError::Validation(format!(
-                "invalid_evidence_path: unit.json evidence '{ev}' must name a deterministic step"
-            )));
-        } else if let Some(rest) = ev.strip_prefix("deterministic/") {
-            let trimmed = rest.trim_end_matches('/');
-            if !is_valid_step_dir_name(trimmed) {
-                return Err(CoreError::Validation(format!(
-                    "invalid_evidence_path: deterministic evidence step '{ev}' has invalid step identifier"
-                )));
-            }
-            Some(trimmed)
-        } else if is_valid_step_dir_name(ev) {
-            let det_candidate = attack_dir.join("deterministic").join(ev);
-            let direct_candidate = attack_dir.join(ev);
-            let det_exists = fs::symlink_metadata(&det_candidate).is_ok();
-            let direct_exists = fs::symlink_metadata(&direct_candidate).is_ok();
-            if det_exists || !direct_exists {
-                Some(ev.as_str())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        if let Some(step_name) = det_step_opt {
-            ensure_confined_real_dir(&attack_dir.join("deterministic"), "deterministic directory")?;
-            let step_dir = attack_dir.join("deterministic").join(step_name);
-            ensure_confined_real_dir(&step_dir, "deterministic step directory")?;
-            let res_path = step_dir.join("result.json");
-            let res_bytes = read_regular_file(&res_path).map_err(|err| {
-                CoreError::Validation(format!(
-                    "invalid_deterministic_evidence: deterministic step '{step_name}' is missing readable regular result.json: {err}"
-                ))
-            })?;
-            let res_text = std::str::from_utf8(&res_bytes).map_err(|err| {
-                CoreError::Validation(format!(
-                    "invalid_deterministic_evidence: deterministic step '{step_name}' result.json is not valid UTF-8: {err}"
-                ))
-            })?;
-            let res = parse_strict_json(res_text, DEFAULT_JSON_MAX_DEPTH).map_err(|err| {
-                CoreError::Validation(format!(
-                    "invalid_deterministic_evidence: deterministic step '{step_name}' result.json failed strict parsing: {err}"
-                ))
-            })?;
-            let status = res
-                .get("status")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CoreError::Validation(format!(
-                        "invalid_deterministic_evidence: deterministic step '{step_name}' result.json missing string 'status'"
-                    ))
-                })?;
-            if status != "pass" && form != "counterexample-or-computational-evidence" {
-                return Err(CoreError::Validation(
-                    "non-pass deterministic step requires form 'counterexample-or-computational-evidence'".into(),
-                ));
-            }
-        } else {
-            let resolved =
-                validate_confined_relative_path_components(attack_dir, ev, "unit.json evidence")?;
-            let meta = fs::symlink_metadata(&resolved)
-                .map_err(|err| CoreError::format_io(&resolved, err))?;
-            if !meta.is_file() {
-                return Err(CoreError::Validation(format!(
-                    "invalid_evidence_path: unit.json evidence '{ev}' must resolve to a confined regular file or deterministic step"
-                )));
-            }
-        }
-    }
-    if matches!(form, "full-proof" | "second-proof")
-        && (expected_costs.contains("object") || expected_costs.contains("obligations"))
-    {
-        return Err(CoreError::Validation(format!(
-            "form '{form}' forbids 'object' and 'obligations' costs"
-        )));
-    }
-    if matches!(form, "algorithm" | "counterexample") && expected_costs.contains("constructivity") {
-        return Err(CoreError::Validation(format!(
-            "form '{form}' forbids 'constructivity' cost"
-        )));
-    }
-    Ok(unit_sha)
-}
-
 pub fn check_attack_unit(attack_root: &Path, slug: &str, unit_num: u64) -> CoreResult<Value> {
     validate_slug(slug)?;
     if unit_num == 0 {
@@ -12822,11 +12479,20 @@ pub fn check_attack_unit(attack_root: &Path, slug: &str, unit_num: u64) -> CoreR
     let unit_dir = dir.join("units").join(unit_num.to_string());
     ensure_confined_real_dir(&unit_dir, "unit directory")?;
     let stamp_path = unit_dir.join("check-unit.json");
-    if stamp_path.exists() {
-        let _ = fs::remove_file(&stamp_path);
-    }
-    let unit_sha = validate_unit_json_semantics(&dir, &unit_dir)?;
-    let stamp = json!({"unit_sha256": unit_sha});
+    let _lock = budget::lock_attack_directory(&dir)?;
+    let raw = read_regular_file(&unit_dir.join("unit.json"))?;
+    let doc = parse_strict_json(
+        std::str::from_utf8(&raw).map_err(|e| CoreError::Json(e.to_string()))?,
+        DEFAULT_JSON_MAX_DEPTH,
+    )?;
+    let checked = unit_evidence::validate_and_hash_unit_evidence(
+        &dir,
+        unit_num,
+        &raw,
+        &doc,
+        &read_journal_lines(&dir)?,
+    )?;
+    let stamp = unit_evidence::format_check_unit_stamp_value(&checked);
     let _ = write_canonical_file(&stamp_path, &stamp, false)?;
     Ok(stamp)
 }
@@ -13019,32 +12685,11 @@ fn validate_native_attack_completion_inner(
         for num in &actual_units {
             let udir = units_dir.join(num.to_string());
             ensure_confined_real_dir(&udir, "unit directory")?;
-            let actual_sha = validate_unit_json_semantics(&dir, &udir).map_err(|err| {
+            unit_evidence::verify_unit_stamp_read_only(&dir, *num, true).map_err(|err| {
                 CoreError::Validation(format!(
-                    "invalid_finish_receipt: {slug}/units/{num} failed unit semantic validation: {err}"
+                    "invalid_finish_receipt: {slug}/units/{num} failed unit validation: {err}"
                 ))
             })?;
-            let stamp_path = udir.join("check-unit.json");
-            let stamp_meta = fs::symlink_metadata(&stamp_path).map_err(|_| {
-                CoreError::Validation(format!(
-                    "invalid_finish_receipt: {slug}/units/FINISHED.json unit {num} is missing check-unit.json"
-                ))
-            })?;
-            if stamp_meta.file_type().is_symlink() || !stamp_meta.is_file() {
-                return Err(CoreError::Validation(format!(
-                    "invalid_finish_receipt: {slug}/units/{num}/check-unit.json must be a regular non-symlink file"
-                )));
-            }
-            let stamp = read_strict_json_file(&stamp_path).map_err(|_| {
-                CoreError::Validation(format!(
-                    "invalid_finish_receipt: {slug}/units/FINISHED.json unit {num} has invalid check-unit.json"
-                ))
-            })?;
-            if stamp.get("unit_sha256").and_then(Value::as_str) != Some(actual_sha.as_str()) {
-                return Err(CoreError::Validation(format!(
-                    "invalid_finish_receipt: {slug}/units/FINISHED.json unit {num} check-unit.json digest is stale"
-                )));
-            }
             if !is_confined_non_empty_regular_file(&udir.join("draft.md"))?
                 || !is_confined_non_empty_regular_file(&udir.join("evaluation.md"))?
             {
@@ -13140,6 +12785,7 @@ pub fn finish_attack(attack_root: &Path, slug: &str) -> CoreResult<Value> {
         None
     };
 
+    let _lock = budget::lock_attack_directory(&dir)?;
     let units_dir = dir.join("units");
     fs::create_dir_all(&units_dir).map_err(|e| CoreError::format_io(&units_dir, e))?;
     let unit_nums = enumerate_actual_unit_dirs_confined(&dir, slug)?;
@@ -13156,36 +12802,9 @@ pub fn finish_attack(attack_root: &Path, slug: &str) -> CoreResult<Value> {
 }
 
 pub fn compute_attack_status(attack_root: &Path, slug: &str) -> CoreResult<Value> {
-    validate_slug(slug)?;
-    let dir = attack_root.join(slug);
-    // Fail closed on malformed or semantically invalid FINISHED.json via shared validator (P1-6).
-    let stage =
-        if let Some((fin, _)) = read_validated_native_finish_receipt(attack_root, slug, None)? {
-            match fin.get("outcome").and_then(Value::as_str) {
-                Some("solved-in-literature") => "finished (solved-in-literature)",
-                _ => "finished (cashed-out)",
-            }
-        } else if dir.join("units").join("INVENTORY.md").is_file() {
-            "stage 8 (write)"
-        } else {
-            let bud = compute_attack_budget(attack_root, slug)?;
-            if bud.get("cashout_due").and_then(Value::as_bool) == Some(true) {
-                "stage 7 (cash out)"
-            } else if dir.join("openings.json").is_file() {
-                "stage 5 (attack)"
-            } else if is_file_non_empty(&dir.join("novelty.md")) {
-                "stage 4 (precondition scan)"
-            } else if check_problem(attack_root, slug)
-                .ok()
-                .and_then(|c| c.get("claim_set").and_then(Value::as_bool))
-                == Some(true)
-            {
-                "stage 3 (study and novelty check)"
-            } else {
-                "stage 2 (set the problem)"
-            }
-        };
-    let budget = compute_attack_budget(attack_root, slug)?;
+    let observation = budget::observe_local_attack(attack_root, slug)?;
+    let stage = observation.stage;
+    let budget = observation.budget;
     let parent_map = load_native_parent_map(attack_root)?;
     let ancestors = compute_native_ancestors(&parent_map, slug)?;
     let parent = parent_map.get(slug).cloned();
@@ -17535,6 +17154,7 @@ fn new_initial_state(objective_id: &str, contract: &Value) -> CoreResult<Control
         }),
     );
     Ok(ControllerState {
+        v3: controller_v3::PolicyState::default(),
         objective_id: objective_id.to_string(),
         contract: contract.clone(),
         contract_digest,
@@ -20046,6 +19666,16 @@ fn invalidate_acceptances_and_closure(
             }
         }
     }
+    if policy_version >= SEARCH_EVENT_POLICY_VERSION_V3 {
+        for id in &newly_invalidated {
+            if let Some(ckpt) = state.acceptances[id]["checkpoint_id"]
+                .as_str()
+                .and_then(|cid| state.checkpoints.get_mut(cid))
+            {
+                ckpt["verification_status"] = json!("pending");
+            }
+        }
+    }
     if policy_version < SEARCH_EVENT_POLICY_VERSION_V2 {
         Ok(to_invalidate.into_iter().collect())
     } else {
@@ -20108,7 +19738,56 @@ fn apply_operation(
             "contract_changed: frozen objective contract digest mismatch".into(),
         ));
     }
+    let live_policy = policy_version >= SEARCH_EVENT_POLICY_VERSION_V3;
+    if live_policy {
+        validate_no_reserved_external_spec_keys(spec, command)?;
+    }
+    if controller_v3::is_control(command) {
+        if live_policy {
+            return controller_v3::apply_control(state, command, target, spec);
+        }
+        if let Some(message) = spec["message_id"].as_str() {
+            state.v3.messages.insert(message.trim().to_owned());
+        }
+    }
     match command {
+        "run" if live_policy => {
+            controller_v3::reserve_run(state, target, spec, admission.unwrap_or(&Value::Null))
+        }
+        "adopt" if live_policy => {
+            controller_v3::apply_imports(state, spec, admission.unwrap_or(&Value::Null))
+        }
+        "amend-computation" | "amend-foundation" if live_policy => {
+            let id =
+                target.ok_or_else(|| CoreError::Usage(format!("{command} requires node_id")))?;
+            let node = controller_v3::execution_node(state, id)?;
+            if command == "amend-computation" {
+                computation::validate_and_apply_amend_computation(
+                    &node,
+                    spec,
+                    &node["admission"],
+                    &mut state.v3.computations,
+                )
+            } else {
+                computation::validate_and_apply_amend_foundation(
+                    &node,
+                    spec,
+                    &mut state.v3.foundations,
+                    &mut state.v3.selection,
+                )
+            }
+        }
+        "interpret" if live_policy => {
+            let (run_id, interpretation) = controller_v3::interpret(state, target, spec, None)?;
+            state
+                .v3
+                .interpretations
+                .insert(run_id, interpretation.clone());
+            Ok(interpretation)
+        }
+        "reassess" if live_policy => {
+            controller_v3::apply_reassess(state, spec, admission.unwrap_or(&Value::Null))
+        }
         "init" => {
             // Verify document contract matches canonical initialization event spec (P1-E).
             if compute_canonical_digest(spec)? != state.contract_digest {
@@ -20179,7 +19858,11 @@ fn apply_operation(
                     }));
                 }
             }
-            let next = compute_next_action_with_policy(state, policy_version)?;
+            let next = controller_v3::select_next_action(
+                state,
+                admission.unwrap_or(&Value::Null),
+                policy_version,
+            )?;
             let next_action = next
                 .get("action")
                 .and_then(Value::as_str)
@@ -20204,7 +19887,7 @@ fn apply_operation(
                     "stop_count": state.stop_count,
                 }));
             }
-            Ok(json!({
+            let mut result = json!({
                 "decision": {
                     "kind": "continue",
                     "reason": format!(
@@ -20213,7 +19896,11 @@ fn apply_operation(
                     ),
                 },
                 "stop_count": state.stop_count,
-            }))
+            });
+            if live_policy {
+                result["next"] = next;
+            }
+            Ok(result)
         }
         "replan" => {
             let made_progress = spec
@@ -20290,6 +19977,19 @@ fn apply_operation(
         }
         "propose" => {
             let obj = require_obj(spec, "proposal spec")?;
+            if live_policy {
+                if computation::is_finite_task(&spec["task"]) {
+                    computation::validate_admitted_contract(
+                        &spec["computation"],
+                        spec,
+                        spec["role"] == "verification",
+                    )?;
+                } else if !spec["computation"].is_null() {
+                    return Err(CoreError::Validation(
+                        "computation requires a finite task".into(),
+                    ));
+                }
+            }
             if obj.get("schema_version").and_then(Value::as_u64) != Some(3) {
                 return Err(CoreError::Validation(
                     "proposal.schema_version must equal 3".into(),
@@ -20481,6 +20181,7 @@ fn apply_operation(
             rec.insert("category".into(), Value::String(category.into()));
             rec.insert("obligation_id".into(), Value::String(obligation_id.clone()));
             rec.insert("status".into(), Value::String("proposed".into()));
+            state.v3.proposals.insert(prop_id.clone(), spec.clone());
             state.proposals.insert(prop_id.clone(), Value::Object(rec));
             let mut prop_resp = json!({"proposal_id": prop_id, "obligation_id": obligation_id});
             if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2
@@ -20968,7 +20669,10 @@ fn apply_operation(
             let next_used_runs = state.used_runs.checked_add(runs_used).ok_or_else(|| {
                 CoreError::Validation("resource_overflow: used_runs exceeded u64::MAX".into())
             })?;
-            let move_num = match spec.get("move") {
+            let move_num = match spec
+                .get("move")
+                .or_else(|| admission.and_then(|a| a.get("move")))
+            {
                 None | Some(Value::Null) => next_used_moves,
                 Some(v) if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 => {
                     v.as_u64().ok_or_else(|| {
@@ -21003,6 +20707,20 @@ fn apply_operation(
                     "node_finished: cannot begin finished node '{node_id}'"
                 )));
             }
+            let mut result =
+                json!({"move_id": format!("move-{node_id}-{move_num}"), "node_id": node_id});
+            if live_policy && controller_v3::is_planned_begin(spec) {
+                let reservation = admission
+                    .ok_or_else(|| CoreError::Validation("missing move reservation".into()))?;
+                controller_v3::reserve_move(state, node_id, move_num, spec, reservation)?;
+                result["reservation"] = reservation.clone();
+            }
+            controller_v3::charge_begin(state, node_id, runs_used, policy_version)?;
+            let node = state
+                .nodes
+                .get_mut(node_id)
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| CoreError::Validation("missing node".into()))?;
             node.insert("status".into(), Value::String("active".into()));
             if let Some(a) = author
                 && let Some(arr) = node.get_mut("authors").and_then(Value::as_array_mut)
@@ -21019,7 +20737,7 @@ fn apply_operation(
             state.used_moves = next_used_moves;
             state.used_runs = next_used_runs;
             state.execution_status = "running".into();
-            Ok(json!({"move_id": format!("move-{node_id}-{move_num}"), "node_id": node_id}))
+            Ok(result)
         }
         "retreat" => {
             let node_id = target.ok_or_else(|| {
@@ -21050,11 +20768,25 @@ fn apply_operation(
                 "origin",
             )?;
             let origin_kind = require_enum(origin, "kind", &["journal_move", "external_result"])?;
-            let ev_digests = parse_evidence_digests_field(obj.get("evidence_digests"))?;
-            let ev_artifacts = extract_optional_step_pointers(
-                obj.get("evidence_artifacts"),
-                "checkpoint.evidence_artifacts",
-            )?;
+            let (ev_artifacts, analytical_refs, ev_digests) =
+                if policy_version >= SEARCH_EVENT_POLICY_VERSION_V3 {
+                    use analytical::CheckpointEvidence;
+                    let (evidence, digests) = analytical::parse_checkpoint_evidence_spec(spec)?;
+                    match evidence {
+                        CheckpointEvidence::Analytical(refs) => (None, Some(refs), digests),
+                        CheckpointEvidence::Deterministic(steps) => (Some(steps), None, digests),
+                        CheckpointEvidence::LegacyDigestOnly(_) => (None, None, digests),
+                    }
+                } else {
+                    (
+                        extract_optional_step_pointers(
+                            obj.get("evidence_artifacts"),
+                            "checkpoint.evidence_artifacts",
+                        )?,
+                        None,
+                        parse_evidence_digests_field(obj.get("evidence_digests"))?,
+                    )
+                };
             if kind != "hypothesis" && ev_digests.is_empty() {
                 return Err(CoreError::Validation(
                     "non-hypothesis checkpoint requires non-empty evidence_digests".into(),
@@ -21107,7 +20839,10 @@ fn apply_operation(
                             "obligation_ownership_mismatch: node '{nid}' owns obligation '{node_ob_id}', not '{ob_id}'"
                         )));
                     }
-                    if matches!(kind, "proof" | "reduction") {
+                    if matches!(kind, "proof" | "reduction")
+                        || (policy_version >= SEARCH_EVENT_POLICY_VERSION_V3
+                            && kind == "obstruction")
+                    {
                         let node_cid = compute_claim_identity(&node["claim"])?;
                         if node_cid != ckpt_cid {
                             return Err(CoreError::Validation(format!(
@@ -21116,7 +20851,9 @@ fn apply_operation(
                         }
                     }
                 }
-                if matches!(kind, "proof" | "reduction") {
+                if matches!(kind, "proof" | "reduction")
+                    || (policy_version >= SEARCH_EVENT_POLICY_VERSION_V3 && kind == "obstruction")
+                {
                     let ob_cid = compute_claim_identity(&obligation["claim"])?;
                     if ob_cid != ckpt_cid {
                         return Err(CoreError::Validation(format!(
@@ -21382,6 +21119,34 @@ fn apply_operation(
                     serde_json::to_value(artifacts).map_err(|e| CoreError::Json(e.to_string()))?;
                 rec_obj.insert("evidence_artifacts".into(), artifacts_val);
             }
+            if let Some(refs) = analytical_refs {
+                rec["analytical_artifacts"] = json!(refs);
+                resolve_analytical_owner(state, &rec)?;
+            }
+            if policy_version >= SEARCH_EVENT_POLICY_VERSION_V3
+                && let Some(prev) = spec.get("supersedes_checkpoint_id")
+            {
+                let prior = prev
+                    .as_str()
+                    .and_then(|id| state.checkpoints.get(id))
+                    .ok_or_else(|| CoreError::Validation("unknown superseded checkpoint".into()))?;
+                if ["node_id", "kind", "obligation_id", "origin", "route_id"]
+                    .iter()
+                    .any(|key| prior[*key] != rec[*key])
+                    || prior["result_candidate"]["claim_identity"]
+                        != rec["result_candidate"]["claim_identity"]
+                    || prior["result_candidate"]["outcome"] != rec["result_candidate"]["outcome"]
+                {
+                    return Err(CoreError::Validation(
+                        "superseded checkpoint subject mismatch".into(),
+                    ));
+                }
+                rec["supersedes_checkpoint_id"] = prev.clone();
+            }
+            state
+                .v3
+                .checkpoint_policy
+                .insert(ckpt_id.clone(), policy_version);
             state.checkpoints.insert(ckpt_id.clone(), rec);
             if matches!(state.proof_status.as_str(), "proved" | "disproved") {
                 state.proof_status = "open".into();
@@ -21763,6 +21528,17 @@ fn apply_operation(
                 }
                 copy_admission_fields(rec_obj, admission, ACCEPT_ADMISSION_FIELD_KEYS);
             }
+            if policy_version >= SEARCH_EVENT_POLICY_VERSION_V3 {
+                validate_analytical_binding(state, &ckpt, &rec, Some(spec))?;
+                for disposition in &mut state.dispositions {
+                    if disposition["kind"] == "result_set_aside"
+                        && disposition["target"] == ckpt_id
+                        && disposition["ended_by_acceptance_id"].is_null()
+                    {
+                        disposition["ended_by_acceptance_id"] = json!(acc_id);
+                    }
+                }
+            }
             state.acceptances.insert(acc_id.clone(), rec);
             state
                 .acceptance_policy_versions
@@ -21827,6 +21603,47 @@ fn apply_operation(
             // the contributing route/acceptance authorization (P0-C, P1-2).
             invalidate_active_closure_if_authorization_changed(state, policy_version)?;
             Ok(json!({"acceptance_id": acc_id, "claims_openness": claims_openness}))
+        }
+        "refresh" if live_policy => {
+            if target.is_some() {
+                return Err(CoreError::Usage(
+                    "refresh takes node_ids in the spec".into(),
+                ));
+            }
+            let ids = controller_v3::refresh_targets(state, spec)?;
+            let facts = admission
+                .ok_or_else(|| CoreError::Validation("missing refresh observations".into()))?;
+            let observations = require_obj(&facts["observations"], "refresh observations")?;
+            if !ids
+                .iter()
+                .copied()
+                .eq(observations.keys().map(String::as_str))
+                || facts["finished_nodes"].as_array().is_none_or(|rows| {
+                    rows.iter()
+                        .any(|row| row["node_id"].as_str().is_none_or(|id| !ids.contains(id)))
+                })
+            {
+                return Err(CoreError::Validation(
+                    "refresh observation targets differ".into(),
+                ));
+            }
+            for (id, local) in observations {
+                if let Some(node) = state.nodes.get_mut(id) {
+                    node["cashout_action"] = local["cashout_action"].clone();
+                    node["journal_sha256"] = local["journal_sha256"].clone();
+                }
+            }
+            let mut result = apply_operation(
+                state,
+                "reconcile",
+                None,
+                &json!({}),
+                admission,
+                policy_version,
+            )?;
+            result["command"] = json!("refresh");
+            result["observations"] = facts["observations"].clone();
+            Ok(result)
         }
         "invalidate" | "refresh" => {
             let Some(root_acc_id) = spec.get("acceptance_id").and_then(Value::as_str).or(target)
@@ -22213,6 +22030,12 @@ fn apply_operation(
             }))
         }
         "reconcile" => {
+            let mut receipts = Vec::new();
+            if live_policy && let Some(runs) = admission.and_then(|a| a.get("run_receipts")) {
+                for receipt in reassessment::read_list(runs)? {
+                    receipts.push(controller_v3::settle_run(state, receipt)?);
+                }
+            }
             let mut reconciled_nodes = Vec::new();
             if let Some(entries) = admission
                 .and_then(|adm| adm.get("finished_nodes"))
@@ -22242,11 +22065,12 @@ fn apply_operation(
                     "ok": true,
                 }))
             } else {
-                Ok(json!({
-                    "command": "reconcile",
-                    "ok": true,
-                    "reconciled_nodes": reconciled_nodes,
-                }))
+                let mut result =
+                    json!({"command":"reconcile","ok":true,"reconciled_nodes":reconciled_nodes});
+                if !receipts.is_empty() {
+                    result["run_receipts"] = json!(receipts);
+                }
+                Ok(result)
             }
         }
         "audit" | "render" | "interpret" | "deliver-attempt" | "deliver-closure" => {
@@ -22482,6 +22306,13 @@ fn replay_tree_document(
             doc.schema_version
         )));
     }
+    if doc.contract["original_claim"]["quantifiers"].is_string()
+        && computation::decode_historical_python_tree(&json!(doc))?.is_some()
+    {
+        return Err(CoreError::Validation(
+            "recovery_required: historical Python journals are read-only".into(),
+        ));
+    }
     // Existing persisted journals MUST begin with a unique `init` event (P1-4).
     if !allow_empty_uninitialized {
         if doc.events.is_empty() {
@@ -22497,12 +22328,19 @@ fn replay_tree_document(
         }
     }
     let mut state = new_initial_state(&doc.objective_id, &doc.contract)?;
+    let mut seen_requests = BTreeSet::new();
     let mut max_seen_policy: u64 = 0;
     for (idx, ev) in doc.events.iter().enumerate() {
         let expected_seq = (idx + 1) as u64;
         if ev.sequence != expected_seq {
             return Err(CoreError::Validation(format!(
                 "tree.json event sequence mismatch: expected {expected_seq}, got {}",
+                ev.sequence
+            )));
+        }
+        if idx > 0 && ev.payload["command"] == "init" {
+            return Err(CoreError::Validation(format!(
+                "tree_journal_duplicate_init: duplicate 'init' event at sequence {}",
                 ev.sequence
             )));
         }
@@ -22523,9 +22361,9 @@ fn replay_tree_document(
                         ev.sequence
                     ))
                 })?;
-                if pv > SEARCH_EVENT_POLICY_VERSION_V2 {
+                if pv > SEARCH_EVENT_POLICY_VERSION_V3 {
                     return Err(CoreError::Validation(format!(
-                        "tree_event_policy_version_unsupported: event {} declares unsupported policy_version {pv} (max supported {SEARCH_EVENT_POLICY_VERSION_V2})",
+                        "tree_event_policy_version_unsupported: event {} declares unsupported policy_version {pv} (max supported {SEARCH_EVENT_POLICY_VERSION_V3})",
                         ev.sequence
                     )));
                 }
@@ -22538,6 +22376,14 @@ fn replay_tree_document(
                 pv
             }
         };
+        if !seen_requests.insert(&ev.request_id) || ev.request_id.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "duplicate or missing request ID in tree".into(),
+            ));
+        }
+        if policy_version >= SEARCH_EVENT_POLICY_VERSION_V3 && ev.kind != "service_operation" {
+            return Err(CoreError::Validation("invalid v3 tree event kind".into()));
+        }
         max_seen_policy = policy_version;
         state.max_policy_version = max_seen_policy;
         let cmd = ev
@@ -22545,12 +22391,6 @@ fn replay_tree_document(
             .get("command")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if idx > 0 && cmd == "init" {
-            return Err(CoreError::Validation(format!(
-                "tree_journal_duplicate_init: duplicate 'init' event at sequence {}",
-                ev.sequence
-            )));
-        }
         let target = ev.payload.get("target").and_then(Value::as_str);
         let spec = ev.payload.get("spec").unwrap_or(&Value::Null);
         match ev.payload.get("spec_digest") {
@@ -22858,6 +22698,7 @@ fn build_attempt_summary_with_root_str(
             "formal_semantics",
             "formal_correspondence_standing",
             "formal_correspondence_attestation_digest",
+            "verified_analytical_evidence",
             "verified_step_evidence",
         ] {
             if let Some(val) = a.get(opt_key)
@@ -23180,10 +23021,6 @@ fn build_attempt_summary_with_root_str(
         }
     }
     Ok(summary)
-}
-
-fn compute_next_action(state: &ControllerState) -> CoreResult<Value> {
-    compute_next_action_with_policy(state, SEARCH_EVENT_POLICY_VERSION_V2)
 }
 
 fn compute_next_action_with_policy(
@@ -23773,12 +23610,26 @@ fn append_review_standing_and_pivot_markdown(
     }
 }
 
-fn render_search_views(
+struct SearchViews {
+    markdown: String,
+    plans: Vec<lineage::LineagePublicationPlan>,
+    manifest: Value,
+}
+
+fn plan_search_views(
     attack_root: &Path,
-    workspace_root: &Path,
     state: &ControllerState,
     live_store_snap: Option<&StoreSnapshot>,
-) -> CoreResult<Value> {
+    committed: Option<&Value>,
+) -> CoreResult<SearchViews> {
+    let prior =
+        crate::fs_atomic::read_confined_regular_file(attack_root, ".search/output-views.json")?
+            .and_then(|raw| {
+                std::str::from_utf8(&raw)
+                    .ok()
+                    .and_then(|text| parse_strict_json(text, DEFAULT_JSON_MAX_DEPTH).ok())
+            });
+    let mut plans = Vec::new();
     let mut md = format!(
         "# Search Tree (`{}`)\n\n- Proof status: `{}`\n- Execution status: `{}`\n- Revision: `{}`\n- Moves used: `{}`\n- Runs used: `{}`\n\n## Nodes\n\n",
         state.objective_id,
@@ -23888,8 +23739,6 @@ fn render_search_views(
             || !logical_chain.is_empty()
             || lp_arr.is_some()
         {
-            let node_dir = attack_root.join(slug);
-            fs::create_dir_all(&node_dir).map_err(|e| CoreError::format_io(&node_dir, e))?;
             let mut lineage = format!("# Lineage for `{slug}`\n\n");
             if !native_ancestors.is_empty() {
                 lineage.push_str(&format!(
@@ -23935,9 +23784,21 @@ fn render_search_views(
                     }
                 }
             }
-            let lpath = node_dir.join("LINEAGE.md");
-            write_atomic_bytes(&lpath, lineage.as_bytes(), false)?;
-            files.push(format!("{slug}/LINEAGE.md"));
+            let plan = lineage::plan_node_lineage_publication(
+                attack_root,
+                &nid,
+                slug,
+                lineage.as_bytes(),
+                committed.or(prior.as_ref()),
+            )?;
+            let path = plan.generated_rel_path();
+            let row = plan.build_manifest_entry();
+            md.push_str(&format!(
+                "{indent}  - [Lineage]({path}) SHA-256 \x60{}\x60\n",
+                row["sha256"].as_str().unwrap_or_default()
+            ));
+            files.push(path.to_owned());
+            plans.push(plan);
         }
     }
 
@@ -23954,30 +23815,81 @@ fn render_search_views(
         }
     }
 
+    if !state.accounts.is_empty() {
+        md.push_str("\n## Accounts\n\n");
+        for (id, account) in &state.accounts {
+            md.push_str(&format!(
+                "- `{id}` — moves {}/{}, runs {}/{}\n",
+                account["used_moves"],
+                account["limits"]["max_moves"],
+                account["used_runs"],
+                account["limits"]["max_runs"]
+            ));
+        }
+    }
+    if !state.v3.assessments.is_empty() {
+        md.push_str("\n## Strategy reassessments\n\n");
+        for assessment in &state.v3.assessments {
+            md.push_str(&format!(
+                "- {} (revision {}) SHA-256 {}\n",
+                assessment.id, assessment.recorded_revision, assessment.digest
+            ));
+        }
+    }
+    if !state.v3.runs.is_empty() {
+        md.push_str("\n## Controlled runs\n\n");
+        for (id, run) in &state.v3.runs {
+            md.push_str(&format!(
+                "- {id} ({}) charged {}, interpretation {}\n",
+                run["status"],
+                run["charged_units"],
+                state.v3.interpretations.contains_key(id)
+            ));
+        }
+    }
     append_review_standing_and_pivot_markdown(&mut md, state, live_store_snap);
 
-    let tree_md_path = attack_root.join("SEARCH_TREE.md");
-    write_atomic_bytes(&tree_md_path, md.as_bytes(), false)?;
     files.push("SEARCH_TREE.md".to_string());
+    if attack_root.file_name().and_then(|n| n.to_str()) != Some("deliveries") {
+        files.push("final/math/SUMMARY.md".to_string());
+    }
+    let manifest = json!({"schema_version":1,"objective_id":state.objective_id,"revision":state.revision,"files":files,
+        "lineage":plans.iter().map(lineage::LineagePublicationPlan::build_manifest_entry).collect::<Vec<_>>()});
+    Ok(SearchViews {
+        markdown: md,
+        plans,
+        manifest,
+    })
+}
 
+fn render_search_views(
+    attack_root: &Path,
+    workspace_root: &Path,
+    views: &SearchViews,
+) -> CoreResult<()> {
+    for plan in &views.plans {
+        lineage::publish_node_lineage_plan(plan)?;
+    }
+    write_atomic_bytes(
+        &attack_root.join("SEARCH_TREE.md"),
+        views.markdown.as_bytes(),
+        false,
+    )?;
     if attack_root.file_name().and_then(|n| n.to_str()) != Some("deliveries") {
         let out_dir = workspace_root.join("final").join("math");
         fs::create_dir_all(&out_dir).map_err(|e| CoreError::format_io(&out_dir, e))?;
-        write_atomic_bytes(&out_dir.join("SUMMARY.md"), md.as_bytes(), false)?;
-        files.push("final/math/SUMMARY.md".to_string());
+        write_atomic_bytes(
+            &out_dir.join("SUMMARY.md"),
+            views.markdown.as_bytes(),
+            false,
+        )?;
     }
-    let manifest = json!({
-        "schema_version": 1,
-        "objective_id": state.objective_id,
-        "revision": state.revision,
-        "files": files,
-    });
-    let _ = write_canonical_file(
-        &attack_root.join(".search").join("output-views.json"),
-        &manifest,
+    write_canonical_file(
+        &attack_root.join(".search/output-views.json"),
+        &views.manifest,
         false,
     )?;
-    Ok(manifest)
+    Ok(())
 }
 
 fn resolve_acceptance_checkpoint_digest(
@@ -24429,6 +24341,144 @@ fn resolve_expected_formal_target_for_obligation(
     Ok(chosen_raw)
 }
 
+fn resolve_analytical_owner<'a>(
+    state: &'a ControllerState,
+    checkpoint: &Value,
+) -> CoreResult<&'a str> {
+    let owner = checkpoint["node_id"]
+        .as_str()
+        .and_then(|id| state.nodes.get(id))
+        .ok_or_else(|| {
+            CoreError::Validation("analytical evidence requires an owning node".into())
+        })?;
+    let obligation = checkpoint["obligation_id"]
+        .as_str()
+        .and_then(|id| state.obligations.get(id))
+        .ok_or_else(|| CoreError::Validation("unknown analytical obligation".into()))?;
+    let identity = compute_claim_identity(&checkpoint["claim"])?;
+    let candidate = &checkpoint["result_candidate"];
+    if checkpoint["obligation_id"] != owner["obligation_id"]
+        || identity != compute_claim_identity(&owner["claim"])?
+        || identity != compute_claim_identity(&obligation["claim"])?
+        || (checkpoint["kind"] != "hypothesis"
+            && (candidate["claim_identity"] != identity
+                || candidate["classification"] != "analytical"
+                || candidate["standard"] != "reviewed"))
+        || (checkpoint["origin"]["kind"] == "journal_move"
+            && checkpoint["origin"]["node_id"] != checkpoint["node_id"])
+    {
+        return Err(CoreError::Validation(
+            "analytical checkpoint claim, owner or standard mismatch".into(),
+        ));
+    }
+    require_str(require_obj(owner, "analytical owner")?, "slug")
+}
+
+fn verify_analytical_origin(root: &Path, slug: &str, checkpoint: &Value) -> CoreResult<()> {
+    let origin = &checkpoint["origin"];
+    if origin["kind"] == "journal_move" {
+        let number = origin["move"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| CoreError::Validation("invalid journal origin".into()))?;
+        let snapshot = budget::read_journal_snapshot(&root.join(slug))?;
+        if !snapshot.matches_prefix(number, &origin["journal_prefix_digest"]) {
+            return Err(CoreError::Validation(
+                "journal_prefix_digest mismatch for analytical checkpoint".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_analytical_checkpoint(
+    root: &Path,
+    state: &ControllerState,
+    checkpoint: &Value,
+    export: bool,
+) -> CoreResult<Option<Value>> {
+    let Some(raw) = checkpoint.get("analytical_artifacts") else {
+        return Ok(None);
+    };
+    let slug = resolve_analytical_owner(state, checkpoint)?;
+    let refs = Vec::<analytical::AnalyticalArtifactRef>::deserialize(raw)
+        .map_err(|e| CoreError::Validation(e.to_string()))?;
+    verify_analytical_origin(root, slug, checkpoint)?;
+    let digests = parse_evidence_digests_field(checkpoint.get("evidence_digests"))?;
+    analytical::validate_analytical_refs(&refs, &digests)?;
+    if export {
+        return analytical::export_analytical_evidence_attachments(root, slug, &refs).map(Some);
+    }
+    analytical::verify_analytical_artifacts_confined(root, slug, &refs, &digests)?;
+    Ok(None)
+}
+
+fn require_legacy_analytical_locator(state: &ControllerState, id: &str) -> CoreResult<()> {
+    if state.v3.checkpoint_policy.get(id) != Some(&SEARCH_EVENT_POLICY_VERSION_V2) {
+        return Err(CoreError::Validation(
+            "analytical locator requires a legacy v2 digest-only checkpoint".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_analytical_binding(
+    state: &ControllerState,
+    checkpoint: &Value,
+    acceptance: &Value,
+    spec: Option<&Value>,
+) -> CoreResult<()> {
+    let provided = spec.and_then(|s| s.get("analytical_artifacts"));
+    let explicit = checkpoint.get("analytical_artifacts");
+    let receipt = acceptance.get("verified_analytical_evidence");
+    if explicit.is_none() && provided.is_none() && receipt.is_none() {
+        return Ok(());
+    }
+    resolve_analytical_owner(state, checkpoint)?;
+    if explicit.is_none() {
+        require_legacy_analytical_locator(
+            state,
+            require_str(require_obj(checkpoint, "checkpoint")?, "id")?,
+        )?;
+    }
+    let pinned = receipt
+        .ok_or_else(|| CoreError::Validation("missing verified_analytical_evidence".into()))?;
+    let verified = analytical::VerifiedAnalyticalEvidence::deserialize(pinned)
+        .map_err(|e| CoreError::Validation(format!("invalid analytical evidence: {e}")))?;
+    if verified.schema_version != 1
+        || verified.checkpoint_sha256 != compute_checkpoint_canonical_digest(checkpoint)?
+        || verified.claim_identity != compute_claim_identity(&checkpoint["claim"])?
+        || acceptance.get("verified_step_evidence").is_some()
+        || checkpoint.get("evidence_artifacts").is_some()
+        || (explicit.is_some() && provided.is_some())
+        || (spec.is_some() && explicit.or(provided) != pinned.get("entries"))
+        || explicit.is_some_and(|v| v != &pinned["entries"])
+        || acceptance["classification"] != "analytical"
+        || acceptance["standard"] != "reviewed"
+        || acceptance["evidence_digests"] != checkpoint["evidence_digests"]
+    {
+        return Err(CoreError::Validation(
+            "analytical evidence binding mismatch".into(),
+        ));
+    }
+    analytical::validate_analytical_refs(
+        &verified.entries,
+        &parse_evidence_digests_field(checkpoint.get("evidence_digests"))?,
+    )
+}
+
+fn revalidate_active_analytical_evidence(root: &Path, state: &ControllerState) -> CoreResult<()> {
+    for (id, acc) in &state.acceptances {
+        if acc["status"] == "accepted" && acc.get("verified_analytical_evidence").is_some() {
+            verify_acceptance_live_step_evidence(root, state, id, acc, None, None).map_err(
+                |err| CoreError::Validation(format!("completion_evidence_drift: {id}: {err}")),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn verify_acceptance_live_step_evidence(
     attack_root: &Path,
     state: &ControllerState,
@@ -24457,6 +24507,22 @@ fn verify_acceptance_live_step_evidence(
     };
     let fallback_ckpt = json!({ "evidence_digests": ev_digests });
     let ckpt_ref = ckpt_opt.unwrap_or(&fallback_ckpt);
+    if let Some(receipt) = acc.get("verified_analytical_evidence") {
+        validate_analytical_binding(state, ckpt_ref, acc, None)?;
+        let policy = resolve_obligation_policy(
+            state,
+            ckpt_ref["obligation_id"].as_str().unwrap_or_default(),
+        );
+        if policy != "reviewed" || required_policy_override.is_some_and(|p| p != "reviewed") {
+            return Err(CoreError::Validation(
+                "analytical evidence requires reviewed policy".into(),
+            ));
+        }
+        let mut located = ckpt_ref.clone();
+        located["analytical_artifacts"] = receipt["entries"].clone();
+        verify_analytical_checkpoint(attack_root, state, &located, false)?;
+        return Ok(Vec::new());
+    }
     let pinned_pointers = extract_optional_step_pointers(
         acc.pointer("/verified_step_evidence/entries"),
         "acceptance.verified_step_evidence.entries",
@@ -25592,6 +25658,8 @@ fn deliver_attempt_records(
         if let Some(hook) = on_delivery_verified {
             hook(snap.revision, attempt_idx)?;
         }
+        prepare_selected_reconciliation(attack_root, state, None)?;
+        revalidate_active_analytical_evidence(attack_root, state)?;
         let req_id = if snap
             .receipts
             .contains_key(&format!("native-attempt:{summary_digest}"))
@@ -25943,6 +26011,7 @@ fn deliver_closure_record(
         if let Some(hook) = on_delivery_verified {
             hook(snap.revision, attempt_idx)?;
         }
+        revalidate_active_analytical_evidence(attack_root, state)?;
         // P1-1: Use revision-qualified request ID on repeated closure deliveries so new
         // delivery requests never silently short-circuit past destination conflict checks.
         let cls_req_id = if snap
@@ -26522,6 +26591,17 @@ fn build_audit_report(
     verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<Value> {
     let mut findings = Vec::new();
+    for (id, run) in &state.v3.runs {
+        if let Err(err) = controller_v3::audit_run(attack_root, state, run) {
+            findings
+                .push(json!({"code":"run_evidence_drift","record_id":id,"detail":err.to_string()}));
+        }
+    }
+    for (id, checkpoint) in &state.checkpoints {
+        if let Err(err) = verify_analytical_checkpoint(attack_root, state, checkpoint, false) {
+            findings.push(json!({"code":"evidence_drift","record_id":id,"detail":err.to_string()}));
+        }
+    }
     // Round 27 P1-2 & Round 28 P1-3: Distinguish active contributing reviews (which must remain
     // unsuperseded) from historical/superseded reviews and inactive acceptances (audited via
     // `resolve_historical_review_attestation`). Share `collect_contributing_proposal_reviews` with
@@ -28135,34 +28215,92 @@ fn prepare_accept_admission(
         None,
         requires_formal_target,
     )?;
-    let (verified_evidence, step_results) =
-        verify_checkpoint_step_evidence(attack_root, state, ckpt, None, None, verifier_dir_opt)?;
-    let axiom_check_status = validate_step_evidence_against_policy(
-        &step_results,
-        req_policy,
-        standard,
-        true,
-        expected_formal_target.as_ref(),
-    )?;
-    let step_formal_semantics = if requires_formal_target {
-        extract_matching_lean_step_formal_semantics(&step_results, expected_formal_target.as_ref())?
-    } else {
-        None
-    };
     let checkpoint_sha256 = compute_checkpoint_canonical_digest(ckpt)?;
-    let verified_evidence_val =
-        serde_json::to_value(&verified_evidence).map_err(|e| CoreError::Json(e.to_string()))?;
-
     let mut admission = Map::new();
-    admission.insert("verified_step_evidence".into(), verified_evidence_val);
-    if let Some(ax_status) = axiom_check_status {
+    if ckpt.get("analytical_artifacts").is_some() || raw_spec.get("analytical_artifacts").is_some()
+    {
+        let slug = resolve_analytical_owner(state, ckpt)?;
+        let refs = if let Some(raw) = ckpt.get("analytical_artifacts") {
+            if [
+                "analytical_artifacts",
+                "evidence_artifacts",
+                "evidence_pointers",
+                "evidence_digest",
+                "evidence_digests",
+            ]
+            .iter()
+            .any(|k| raw_spec.get(k).is_some())
+            {
+                return Err(CoreError::Validation(
+                    "cannot override reviewed analytical evidence".into(),
+                ));
+            }
+            verify_analytical_checkpoint(attack_root, state, ckpt, false)?;
+            Vec::<analytical::AnalyticalArtifactRef>::deserialize(raw)
+                .map_err(|e| CoreError::Validation(e.to_string()))?
+        } else {
+            require_legacy_analytical_locator(state, ckpt_id)?;
+            verify_analytical_origin(attack_root, slug, ckpt)?;
+            analytical::verify_legacy_digest_only_analytical_locator(
+                attack_root,
+                slug,
+                ckpt,
+                raw_spec,
+            )?
+        };
+        if classify_persisted_review_provenance(review, None, resolver.is_some())?
+            == MathReviewProvenance::LocalUnattested
+        {
+            return Err(CoreError::Validation(
+                "analytical acceptance requires independent approval".into(),
+            ));
+        }
         admission.insert(
-            "axiom_check_status".into(),
-            Value::String(ax_status.as_str().to_string()),
+            "verified_analytical_evidence".into(),
+            json!(analytical::VerifiedAnalyticalEvidence {
+                schema_version: 1,
+                checkpoint_sha256: checkpoint_sha256.clone(),
+                claim_identity: compute_claim_identity(&ckpt["claim"])?,
+                entries: refs
+            }),
         );
-    }
-    if let Some(sem_val) = step_formal_semantics {
-        admission.insert("formal_semantics".into(), sem_val);
+    } else {
+        let (verified_evidence, step_results) = verify_checkpoint_step_evidence(
+            attack_root,
+            state,
+            ckpt,
+            None,
+            None,
+            verifier_dir_opt,
+        )?;
+        let axiom_check_status = validate_step_evidence_against_policy(
+            &step_results,
+            req_policy,
+            standard,
+            true,
+            expected_formal_target.as_ref(),
+        )?;
+        let step_formal_semantics = if requires_formal_target {
+            extract_matching_lean_step_formal_semantics(
+                &step_results,
+                expected_formal_target.as_ref(),
+            )?
+        } else {
+            None
+        };
+        let verified_evidence_val =
+            serde_json::to_value(&verified_evidence).map_err(|e| CoreError::Json(e.to_string()))?;
+
+        admission.insert("verified_step_evidence".into(), verified_evidence_val);
+        if let Some(ax_status) = axiom_check_status {
+            admission.insert(
+                "axiom_check_status".into(),
+                Value::String(ax_status.as_str().to_string()),
+            );
+        }
+        if let Some(sem_val) = step_formal_semantics {
+            admission.insert("formal_semantics".into(), sem_val);
+        }
     }
     let mut resolved_formal_target = expected_formal_target;
     let provenance = classify_persisted_review_provenance(review, None, resolver.is_some())?;
@@ -28728,9 +28866,36 @@ fn prepare_reconcile_admission(
     attack_root: &Path,
     state: &ControllerState,
 ) -> CoreResult<Option<Value>> {
+    let mut admission = prepare_selected_reconciliation(attack_root, state, None)?;
+    let mut receipts = Vec::new();
+    for pending in state.v3.runs.values().filter(|r| r["status"] != "terminal") {
+        let receipt = controller_v3::recover_run(attack_root, pending)?;
+        if receipt["status"] == "terminal" {
+            controller_v3::audit_run(attack_root, state, &receipt)?;
+        } else if pending["status"] == "indeterminate" {
+            continue;
+        }
+        receipts.push(receipt);
+    }
+    if let Some(a) = &mut admission
+        && !receipts.is_empty()
+    {
+        a["run_receipts"] = json!(receipts);
+    }
+    Ok(admission)
+}
+
+fn prepare_selected_reconciliation(
+    attack_root: &Path,
+    state: &ControllerState,
+    targets: Option<&BTreeSet<&str>>,
+) -> CoreResult<Option<Value>> {
     let is_v2_tree = state.max_policy_version >= SEARCH_EVENT_POLICY_VERSION_V2;
     let mut finished_nodes = Vec::new();
     for (nid, node) in &state.nodes {
+        if targets.is_some_and(|set| !set.contains(nid.as_str())) {
+            continue;
+        }
         let status = node.get("status").and_then(Value::as_str).unwrap_or("");
         if status == "retreated" {
             continue;
@@ -28904,7 +29069,12 @@ pub fn execute_search_command_in_verifier_dir(
 }
 
 /// Returns concise flag and flat JSON `--spec` documentation for `math search` subcommands.
-pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value> {
+fn search_command_descriptors() -> &'static [Value] {
+    static TABLE: OnceLock<Vec<Value>> = OnceLock::new();
+    TABLE.get_or_init(build_search_command_descriptors)
+}
+
+fn build_search_command_descriptors() -> Vec<Value> {
     let entry = |name: &str,
                  mutating: bool,
                  supports_check: bool,
@@ -28924,7 +29094,78 @@ pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value>
             "notes": notes,
         })
     };
-    let specs = vec![
+    vec![
+        entry(
+            "reassess",
+            true,
+            false,
+            None,
+            &["assessment", "review"],
+            &[],
+            "Record an independent review of the current strategy context.",
+        ),
+        entry(
+            "run",
+            true,
+            false,
+            Some("node_id"),
+            &[
+                "kind",
+                "step_dir",
+                "artifacts",
+                "external_dependencies",
+                "environment",
+                "dependency_enumeration",
+                "timeout_seconds",
+                "expected_outputs",
+            ],
+            &[
+                "argv",
+                "input_review",
+                "input_modes",
+                "requested_declaration",
+                "requested_type",
+                "toolchain_inventory_digest",
+                "inspection_source_digest",
+            ],
+            "Execute a controlled workload on the active node.",
+        ),
+        entry(
+            "amend-computation",
+            true,
+            false,
+            Some("node_id"),
+            &["proposal_digest", "computation", "review", "inputs"],
+            &[],
+            "Bind a computation contract to an eligible historical finite task.",
+        ),
+        entry(
+            "amend-foundation",
+            true,
+            false,
+            Some("node_id"),
+            &["subject", "review", "inputs"],
+            &[],
+            "Append a reviewed foundation selection.",
+        ),
+        entry(
+            "adopt",
+            true,
+            false,
+            None,
+            &["mappings", "inputs"],
+            &[],
+            "Import reviewed historical observations without execution credit.",
+        ),
+        entry(
+            "hook-stop",
+            true,
+            false,
+            None,
+            &[],
+            &["stop_hook_active"],
+            "Record the stop decision for the current objective.",
+        ),
         entry(
             "init",
             true,
@@ -28959,6 +29200,11 @@ pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value>
                 "studies ({problem, novelty, strategies})",
             ],
             &[
+                "task",
+                "role",
+                "author",
+                "computation",
+                "contribution",
                 "route ({conclusion, premises})",
                 "native_parent",
                 "logical_parent",
@@ -29001,7 +29247,16 @@ pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value>
             false,
             Some("node_id"),
             &[],
-            &["runs_used", "author_id", "move"],
+            &[
+                "runs_used",
+                "author_id",
+                "move",
+                "strategy",
+                "entry",
+                "pass",
+                "trigger_features",
+                "step_cites",
+            ],
             "Reserves execution on an admitted node.",
         ),
         entry(
@@ -29013,9 +29268,13 @@ pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value>
                 "kind (proof|reduction|obstruction|hypothesis)",
                 "origin ({kind: journal_move|external_result})",
                 "obligation_id",
-                "evidence_digests (non-empty except hypothesis)",
             ],
             &[
+                "evidence_digests",
+                "analytical_artifacts",
+                "evidence_pointers",
+                "evidence_digest",
+                "supersedes_checkpoint_id",
                 "evidence_artifacts",
                 "claim",
                 "intended_outcome (proof|counterexample|reduction|obstruction)",
@@ -29026,7 +29285,7 @@ pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value>
                 "route_id (required for reduction)",
                 "premise_obligation_ids",
             ],
-            "Pass a flat Checkpoint object (not wrapped in {checkpoint, inputs}); v2 binds result_candidate before referee review.",
+            "Supply evidence for each non-hypothesis checkpoint. Use analytical artifact references, deterministic step pointers or legacy digests. The controller binds the result candidate before review.",
         ),
         entry(
             "accept",
@@ -29038,8 +29297,8 @@ pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value>
                 "classification (analytical|computational)",
                 "standard (reviewed|certificate|lean-kernel)",
             ],
-            &["dependency_ids", "workspace"],
-            "Records acceptance of a checkpoint.",
+            &["dependency_ids", "workspace", "analytical_artifacts"],
+            "Records acceptance after review. Supply analytical_artifacts only to locate the original bytes of a legacy v2 digest-only checkpoint.",
         ),
         entry(
             "complete",
@@ -29085,9 +29344,15 @@ pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value>
             true,
             false,
             None,
+            &[
+                "objective_id",
+                "message_id",
+                "session_id",
+                "instruction",
+                "provenance",
+            ],
             &[],
-            &[],
-            "Resumes a paused objective.",
+            "Resume the objective.",
         ),
         entry(
             "replan",
@@ -29105,28 +29370,40 @@ pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value>
             "side-interval",
             true,
             true,
-            Some("node_id (optional)"),
-            &["max_moves (1..=24)"],
+            Some("node_id"),
+            &["max_moves", "message_id", "instruction", "provenance"],
             &[],
-            "Opens a bounded side interval.",
+            "Allocate a bounded interval to a standalone node.",
         ),
         entry(
             "set-aside",
             true,
             true,
-            Some("target (optional)"),
-            &["instruction (<= 64 KiB)"],
+            Some("checkpoint_id"),
+            &[
+                "objective_id",
+                "message_id",
+                "session_id",
+                "instruction",
+                "provenance",
+            ],
             &[],
-            "Sets aside a branch with operator instruction.",
+            "Set aside one pending result.",
         ),
         entry(
             "end-objective",
             true,
             true,
             None,
-            &["instruction (<= 64 KiB)"],
+            &[
+                "objective_id",
+                "message_id",
+                "session_id",
+                "instruction",
+                "provenance",
+            ],
             &[],
-            "Ends the active objective.",
+            "End the objective.",
         ),
         entry(
             "retreat",
@@ -29150,10 +29427,10 @@ pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value>
             "refresh",
             true,
             false,
-            Some("acceptance_id (optional)"),
+            None,
+            &["node_ids"],
             &[],
-            &["acceptance_id"],
-            "Alias branch for invalidate/refresh.",
+            "Reconcile selected managed nodes with local files.",
         ),
         entry(
             "handoff",
@@ -29191,10 +29468,19 @@ pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value>
             "interpret",
             true,
             true,
-            None,
+            Some("run_id"),
+            &[
+                "result_digest",
+                "computation_digest",
+                "outcome",
+                "inconclusive_reason",
+                "classification",
+                "root_decision",
+                "remaining_obligation_ids",
+                "next_action",
+            ],
             &[],
-            &[],
-            "Mutating interpretation acknowledgement.",
+            "Interpret a terminal controlled run once.",
         ),
         entry(
             "deliver-attempt",
@@ -29248,7 +29534,14 @@ pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value>
             false,
             Some("target (optional; defaults to objective_id for closure)"),
             &[],
-            &[],
+            &[
+                "kind",
+                "subject",
+                "reviewer",
+                "claim_digest",
+                "inputs",
+                "openness",
+            ],
             "Read-only review packet export. When target is omitted, exports the objective closure review packet with target_id and subject_envelope.target_id normalized to objective_id.",
         ),
         entry(
@@ -29260,18 +29553,21 @@ pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value>
             &[],
             "Read-only tree audit (ignores --request-id and --expected-revision).",
         ),
-    ];
+    ]
+}
+
+fn search_descriptor(name: &str) -> CoreResult<&'static Value> {
+    search_command_descriptors().iter().find(|item|item["command"]==name).ok_or_else(|| {
+        CoreError::Usage(format!("unknown search controller command '{name}' (run search help for the supported command list)"))
+    })
+}
+
+pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value> {
+    let specs = search_command_descriptors();
     match subcommand.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(name) => specs
-            .into_iter()
-            .find(|item| item["command"].as_str() == Some(name))
-            .ok_or_else(|| {
-                CoreError::Usage(format!(
-                    "unknown search controller command '{name}' (run `exactory math search help` for the supported command list)"
-                ))
-            }),
+        Some(name) => search_descriptor(name).cloned(),
         None => Ok(json!({
-            "check_allowed_commands": CHECK_ALLOWED_SEARCH_COMMANDS,
+            "check_allowed_commands": specs.iter().filter(|d|d["supports_check"]==true).map(|d|&d["command"]).collect::<Vec<_>>(),
             "commands": specs,
         })),
     }
@@ -29411,32 +29707,53 @@ fn execute_search_command_internal(
         Some(opt_snap) => opt_snap,
         None => loaded_fallback_snap.as_ref(),
     };
-    let read_only = matches!(
-        request.command,
-        "status" | "guard-status" | "next" | "strategy-context" | "review-packet" | "audit"
-    );
-
+    let descriptor = search_descriptor(request.command)?;
+    if request.is_check && descriptor["supports_check"] != true {
+        return Err(CoreError::Validation(format!(
+            "check_unsupported: --check is not supported on `search {}`",
+            request.command
+        )));
+    }
+    validate_no_reserved_external_spec_keys(&request.spec, request.command)?;
+    let read_only = descriptor["mutating"] == false;
     if read_only {
-        let doc: TreeDocument = serde_json::from_value(read_strict_json_file(&tree_path)?)
+        let raw = read_strict_json_file(&tree_path)?;
+        if let Some(history) = computation::decode_historical_python_tree(&raw)? {
+            return controller_v3::read_python_projection(history, request.command);
+        }
+        let doc: TreeDocument = serde_json::from_value(raw)
             .map_err(|e| CoreError::Validation(format!("invalid tree.json: {e}")))?;
         let state = replay_existing_tree(&doc)?;
         return match request.command {
-            "status" => Ok(json!({
-                "objective_id": state.objective_id,
-                "contract_digest": state.contract_digest,
-                "revision": state.revision,
-                "proof_status": state.proof_status,
-                "execution_status": state.execution_status,
-                "focus": state.focus,
-                "used_moves": state.used_moves,
-                "used_runs": state.used_runs,
-                "obligations": state.obligations.len(),
-                "nodes": state.nodes.len(),
-                "acceptances": state.acceptances.len(),
-                "handoffs": state.handoffs.len(),
-                "pivot_literature_checks": state.pivot_literature_checks.len(),
-                "review_standings": summarize_review_standings(&state, associated_store_snap),
-            })),
+            "status" => {
+                let observations = controller_v3::observe_scheduler(attack_root, &state)?;
+                let next = controller_v3::select_next_action(
+                    &state,
+                    &observations,
+                    SEARCH_EVENT_POLICY_VERSION_V3,
+                )?;
+                Ok(json!({
+                    "pending_checkpoint_ids":controller_v3::pending_results(&state),"next":next,"local":observations["local"],
+                    "accounts":state.accounts,"side_interval":state.side_interval,"dispositions":state.dispositions,
+                    "move_reservations":state.v3.moves,
+                    "strategies_reassessed":state.v3.assessments,"runs":state.v3.runs,"run_interpretations":state.v3.interpretations,
+                    "imports":state.v3.imports,"foundation_selections":state.v3.selection,"computation_amendments":state.v3.computations,"foundation_amendments":state.v3.foundations,
+                    "objective_id": state.objective_id,
+                    "contract_digest": state.contract_digest,
+                    "revision": state.revision,
+                    "proof_status": state.proof_status,
+                    "execution_status": state.execution_status,
+                    "focus": state.focus,
+                    "used_moves": state.used_moves,
+                    "used_runs": state.used_runs,
+                    "obligations": state.obligations.len(),
+                    "nodes": state.nodes.len(),
+                    "acceptances": state.acceptances.len(),
+                    "handoffs": state.handoffs.len(),
+                    "pivot_literature_checks": state.pivot_literature_checks.len(),
+                    "review_standings": summarize_review_standings(&state, associated_store_snap),
+                }))
+            }
             "guard-status" => Ok(json!({
                 "objective_id": state.objective_id,
                 "contract_digest": state.contract_digest,
@@ -29451,7 +29768,22 @@ fn execute_search_command_internal(
                 "acceptances": state.acceptances.len(),
                 "handoffs": state.handoffs.len(),
             })),
-            "next" => compute_next_action(&state),
+            "next" => controller_v3::select_next_action(
+                &state,
+                &controller_v3::observe_scheduler(attack_root, &state)?,
+                SEARCH_EVENT_POLICY_VERSION_V3,
+            ),
+            "review-packet" if !request.spec.is_null() && request.spec != json!({}) => {
+                if request.target.is_some() {
+                    return Err(CoreError::Usage(
+                        "prospective review-packet requires a spec alone".into(),
+                    ));
+                }
+                reassessment::build_prospective_review_packet(
+                    &request.spec,
+                    &controller_v3::strategy_context(attack_root, &state)?,
+                )
+            }
             "review-packet" => {
                 let effective_target_id = request.target.unwrap_or(state.objective_id.as_str());
                 let (packet_sha256, immutable_packet) =
@@ -29477,6 +29809,11 @@ fn execute_search_command_internal(
                     && let Some(ckpt) = state.checkpoints.get(target_id)
                     && let Some(packet_obj) = packet.as_object_mut()
                 {
+                    if let Some(attachments) =
+                        verify_analytical_checkpoint(attack_root, &state, ckpt, true)?
+                    {
+                        packet_obj.insert("analytical_evidence".into(), attachments);
+                    }
                     let checkpoint_sha256 = compute_checkpoint_canonical_digest(ckpt)?;
                     if let Some(env_obj) = subject_envelope.as_object_mut() {
                         env_obj.insert(
@@ -29499,36 +29836,10 @@ fn execute_search_command_internal(
                 associated_store_snap,
                 verifier_dir,
             ),
-            _ => {
-                let mut ctx = json!({
-                    "objective_id": state.objective_id,
-                    "revision": state.revision,
-                    "nodes": state.nodes,
-                    "retreats": state.retreats,
-                });
-                if !state.pivot_literature_checks.is_empty()
-                    && let Some(ctx_obj) = ctx.as_object_mut()
-                {
-                    let total = state.pivot_literature_checks.len();
-                    let start = total.saturating_sub(MAX_STRATEGY_CONTEXT_PIVOT_CHECKS_COUNT);
-                    ctx_obj.insert("pivot_literature_checks_total".into(), json!(total));
-                    ctx_obj.insert(
-                        "pivot_literature_checks".into(),
-                        Value::Array(state.pivot_literature_checks[start..].to_vec()),
-                    );
-                }
-                Ok(ctx)
-            }
+            "strategy-context" => controller_v3::strategy_context(attack_root, &state),
+            _ => Err(CoreError::Usage("unknown read command".into())),
         };
     }
-
-    if request.is_check && !CHECK_ALLOWED_SEARCH_COMMANDS.contains(&request.command) {
-        return Err(CoreError::Validation(format!(
-            "check_unsupported: --check is not supported on `search {}`",
-            request.command
-        )));
-    }
-    reject_reserved_external_spec_fields(&request.spec, request.command)?;
 
     if request.is_check {
         let doc: TreeDocument = serde_json::from_value(read_strict_json_file(&tree_path)?)
@@ -29569,13 +29880,16 @@ fn execute_search_command_internal(
             "reconcile" => prepare_reconcile_admission(attack_root, &state)?,
             _ => None,
         };
+        if request.command == "interpret" {
+            controller_v3::interpret(&state, request.target, &request.spec, Some(attack_root))?;
+        }
         let check_result = apply_operation(
             &mut state,
             request.command,
             request.target,
             &request.spec,
             admission.as_ref(),
-            SEARCH_EVENT_POLICY_VERSION_V2,
+            SEARCH_EVENT_POLICY_VERSION_V3,
         )?;
         let mut resp = json!({
             "check": "accepted",
@@ -29583,6 +29897,11 @@ fn execute_search_command_internal(
             "recorded": false,
             "operation": request.command,
         });
+        if request.command == "render" {
+            state.revision = current_rev + 1;
+            resp["preview"] =
+                plan_search_views(attack_root, &state, associated_store_snap, None)?.manifest;
+        }
         if request.command == "reconcile"
             && let Some(obj) = resp.as_object_mut()
         {
@@ -29596,6 +29915,9 @@ fn execute_search_command_internal(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| CoreError::Usage("--request-id is required".into()))?;
+    if req_id.starts_with("__exactory_run_receipt_") {
+        return Err(CoreError::Usage("reserved internal request ID".into()));
+    }
     let spec_digest = compute_canonical_digest(&request.spec)?;
     let delivery_target_ws = if matches!(request.command, "deliver-attempt" | "deliver-closure") {
         let spec_obj = require_obj(&request.spec, "delivery spec")?;
@@ -29673,8 +29995,44 @@ fn execute_search_command_internal(
                 == Some(spec_digest.as_str())
             && delivery_ws_matches;
         if same {
+            if request.command == "run" {
+                let run_id = &existing_ev.payload["result"]["run_id"];
+                for event in doc.events.iter().skip(existing_ev.sequence as usize).rev() {
+                    if let Some(receipt) = event
+                        .payload
+                        .pointer("/result/run_receipts")
+                        .and_then(Value::as_array)
+                        .and_then(|rows| rows.iter().find(|r| &r["run_id"] == run_id))
+                    {
+                        return Ok(
+                            json!({"revision":event.sequence,"request_id":req_id,"result":receipt}),
+                        );
+                    }
+                }
+                return Err(CoreError::Validation(
+                    "recovery_required: reconcile pending run before retry".into(),
+                ));
+            }
             // Repair any interrupted local projection on idempotent retry (P1-8, P2-D).
             match request.command {
+                "render"
+                    if existing_ev.sequence == state.revision
+                        && existing_policy >= SEARCH_EVENT_POLICY_VERSION_V3 =>
+                {
+                    let committed = &existing_ev.payload["result"];
+                    let planned = plan_search_views(
+                        attack_root,
+                        &state,
+                        associated_store_snap,
+                        Some(committed),
+                    )?;
+                    if &planned.manifest != committed {
+                        return Err(CoreError::Validation(
+                            "render inputs changed since commit; use a new request ID".into(),
+                        ));
+                    }
+                    render_search_views(attack_root, &effective_ws_root, &planned)?;
+                }
                 "admit" => {
                     if let Some(nid) = existing_ev
                         .payload
@@ -29797,11 +30155,17 @@ fn execute_search_command_internal(
             }
         }
     }
+    let mut begin_admission = None;
     if request.command == "begin"
         && let Some(node_id) = request.target
         && let Some(node) = state.nodes.get(node_id)
         && let Some(slug) = node.get("slug").and_then(Value::as_str)
     {
+        if node["status"] == "retreated" {
+            return Err(CoreError::Validation(
+                "node_retreated: cannot reactivate a retreated node".into(),
+            ));
+        }
         if attack_root
             .join(slug)
             .join("units")
@@ -29812,6 +30176,52 @@ fn execute_search_command_internal(
                 "node_finished: node '{node_id}' ('{slug}') has units/FINISHED.json on disk; run reconcile"
             )));
         }
+        let observations = controller_v3::observe_scheduler(attack_root, &state)?;
+        let next = controller_v3::select_next_action(
+            &state,
+            &observations,
+            SEARCH_EVENT_POLICY_VERSION_V3,
+        )?;
+        let local = &observations["local"][node_id];
+        if local["budget"]["next_move"].is_null() {
+            return Err(CoreError::Validation(format!(
+                "cashout_due: node '{node_id}' cannot begin another move ({})",
+                local["budget"]["cashout_triggers"]
+            )));
+        }
+        // Legacy step-only callers have no native plan. They may work on a
+        // distinct admitted obligation while the root is ready to finalize.
+        let legacy_step = !attack_root.join(slug).join("openings.json").exists()
+            && state.v3.assessments.is_empty()
+            && state.side_interval.is_none()
+            && request.spec.as_object().is_some_and(|obj| {
+                obj.keys()
+                    .all(|k| matches!(k.as_str(), "author_id" | "move" | "runs_used"))
+            });
+        let compatible = legacy_step
+            && matches!(
+                next["action"].as_str(),
+                Some("finalize_root" | "reassess_strategies")
+            );
+        if !compatible
+            && (next["action"] != "execute_node"
+                || (next["node_id"] != node_id
+                    && (!state.v3.assessments.is_empty()
+                        || state.nodes.values().any(|n| n["status"] == "active"))))
+        {
+            return Err(CoreError::Validation(format!(
+                "begin_unavailable: next action is {} for {}",
+                next["action"], next["node_id"]
+            )));
+        }
+        begin_admission = controller_v3::prepare_begin(
+            attack_root,
+            &state,
+            node,
+            &request.spec,
+            &observations,
+            &next,
+        )?;
         let ppath = attack_root.join(slug).join("problem.json");
         if ppath.is_file() {
             let pdoc = read_strict_json_file(&ppath)?;
@@ -29825,6 +30235,16 @@ fn execute_search_command_internal(
         }
     }
 
+    if request.command == "review"
+        && let Some(ckpt) = request.spec["target_id"]
+            .as_str()
+            .and_then(|id| state.checkpoints.get(id))
+    {
+        verify_analytical_checkpoint(attack_root, &state, ckpt, false)?;
+    }
+    if request.command == "interpret" {
+        controller_v3::interpret(&state, request.target, &request.spec, Some(attack_root))?;
+    }
     let live_ctx = LiveAdmissionContext {
         attack_root,
         workspace_root: &effective_ws_root,
@@ -29832,40 +30252,91 @@ fn execute_search_command_internal(
         associated_store_snap,
         verifier_dir,
     };
+    let prepared_run = if request.command == "run" {
+        Some(controller_v3::prepare_run(
+            attack_root,
+            &state,
+            request.target,
+            &request.spec,
+            verifier_dir,
+        )?)
+    } else {
+        None
+    };
     let admission = match request.command {
+        "begin" => begin_admission,
+        "run" => prepared_run.as_ref().map(|r| r.reservation().clone()),
+        "refresh" => Some(controller_v3::prepare_refresh(
+            attack_root,
+            &state,
+            &request.spec,
+        )?),
+        "adopt" => Some(computation::validate_and_apply_adopt(
+            &request.spec,
+            attack_root,
+            &mut state.v3.imports.clone(),
+        )?),
+        "hook-stop" => Some(controller_v3::observe_scheduler(attack_root, &state)?),
+        "reassess" => Some(json!({"planning":controller_v3::observe_plans(attack_root,&state)?})),
         "admit" => prepare_admit_admission(attack_root, &state, request.target)?,
         "review" => prepare_review_admission(&live_ctx, &state, &request.spec)?,
         "accept" => prepare_accept_admission(&live_ctx, &state, request.target, &request.spec)?,
-        "complete" => prepare_complete_admission(&live_ctx, &state)?,
+        "complete" => {
+            revalidate_active_analytical_evidence(attack_root, &state)?;
+            prepare_complete_admission(&live_ctx, &state)?
+        }
         "handoff" => prepare_handoff_admission(&effective_ws_root, &request.spec)?,
         "reconcile" => prepare_reconcile_admission(attack_root, &state)?,
         _ => None,
     };
 
+    // Ordinary proposal admission retains the v2 wire contract
+    // until the first operation that requires v3 semantics.
+    let event_policy = if state.max_policy_version < SEARCH_EVENT_POLICY_VERSION_V3
+        && (matches!(request.command, "init" | "focus" | "review" | "admit")
+            || (request.command == "propose"
+                && !computation::is_finite_task(&request.spec["task"])
+                && request.spec.get("computation").is_none()))
+    {
+        SEARCH_EVENT_POLICY_VERSION_V2
+    } else {
+        SEARCH_EVENT_POLICY_VERSION_V3
+    };
     let mut result = apply_operation(
         &mut state,
         request.command,
         request.target,
         &request.spec,
         admission.as_ref(),
-        SEARCH_EVENT_POLICY_VERSION_V2,
+        event_policy,
     )?;
 
+    if request.command == "checkpoint"
+        && let Some(ckpt) = result["checkpoint_id"]
+            .as_str()
+            .and_then(|id| state.checkpoints.get(id))
+    {
+        verify_analytical_checkpoint(attack_root, &state, ckpt, false)?;
+    }
     let next_seq = current_rev + 1;
     state.revision = next_seq;
     let ws_root = effective_ws_root;
+    let mut views = None;
 
     // External side effects whose return payload belongs in the committed event run first;
     // local filesystem projections (admit/init/reconcile) run AFTER tree.json commits (P1-12).
     match request.command {
         "render" => {
-            result = render_search_views(attack_root, &ws_root, &state, associated_store_snap)?;
+            let planned = plan_search_views(attack_root, &state, associated_store_snap, None)?;
+            result = planned.manifest.clone();
+            views = Some(planned);
         }
         "deliver-attempt" => {
             let spec_obj = require_obj(&request.spec, "deliver-attempt spec")?;
             let target_ws = delivery_target_ws
                 .as_deref()
                 .ok_or_else(|| CoreError::Validation("missing target workspace".into()))?;
+            prepare_selected_reconciliation(attack_root, &state, None)?;
             result = deliver_attempt_records(
                 attack_root,
                 &state,
@@ -29891,7 +30362,7 @@ fn execute_search_command_internal(
     }
 
     let mut payload = json!({
-        "policy_version": SEARCH_EVENT_POLICY_VERSION_V2,
+        "policy_version": event_policy,
         "command": request.command,
         "target": request.target,
         "spec_digest": spec_digest,
@@ -29912,6 +30383,37 @@ fn execute_search_command_internal(
     });
     let tree_val = serde_json::to_value(&doc).map_err(|e| CoreError::Json(e.to_string()))?;
     let _ = write_canonical_file(&tree_path, &tree_val, false)?;
+    // Commit the reservation before any process can start. A separate
+    // reconciliation event settles only the units actually charged.
+    let mut response_revision = next_seq;
+    if let Some(prepared) = prepared_run {
+        let receipt = match computation::execute_prepared_run(prepared) {
+            Ok(receipt) => json!(receipt),
+            Err(_) => controller_v3::recover_run(attack_root, &result)?,
+        };
+        let settlement = json!({"run_receipts":[receipt]});
+        let settled = apply_operation(
+            &mut state,
+            "reconcile",
+            None,
+            &json!({}),
+            Some(&settlement),
+            event_policy,
+        )?;
+        response_revision += 1;
+        let internal_id = format!(
+            "__exactory_run_receipt_{}",
+            result["run_id"].as_str().unwrap_or_default()
+        );
+        result = settled["run_receipts"][0].clone();
+        doc.events.push(TreeEvent{sequence:response_revision,request_id:internal_id,kind:"service_operation".into(),
+            payload:json!({"policy_version":event_policy,"command":"reconcile","target":null,"spec":{},
+                "spec_digest":compute_canonical_digest(&json!({}))?,"admission":settlement,"result":settled})});
+        write_canonical_file(&tree_path, &json!(doc), false)?;
+    }
+    if let Some(views) = views {
+        render_search_views(attack_root, &ws_root, &views)?;
+    }
     let _ = write_canonical_file(
         &search_dir.join("writer-runtime.json"),
         &json!({
@@ -29961,7 +30463,7 @@ fn execute_search_command_internal(
     }
 
     Ok(json!({
-        "revision": next_seq,
+        "revision": response_revision,
         "request_id": req_id,
         "result": result,
     }))

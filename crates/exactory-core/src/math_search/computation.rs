@@ -142,7 +142,7 @@ pub fn validate_computation_contract(val: &Value) -> CoreResult<Value> {
     Ok(val.clone())
 }
 
-fn is_finite_task(task: &Value) -> bool {
+pub(super) fn is_finite_task(task: &Value) -> bool {
     matches!(
         task["kind"].as_str(),
         Some("finite_decision" | "finite_proof" | "counterexample_search")
@@ -166,7 +166,11 @@ fn validate_necessity(necessity: &Value) -> CoreResult<()> {
     )
 }
 
-fn validate_admitted_contract(c: &Value, p: &Value, verification: bool) -> CoreResult<()> {
+pub(super) fn validate_admitted_contract(
+    c: &Value,
+    p: &Value,
+    verification: bool,
+) -> CoreResult<()> {
     require(is_finite_task(&p["task"]), "Finite task required")?;
     validate_contract_fields(c, verification, p["task"]["kind"] == "finite_proof")?;
     let cap = read_positive(&p["limits"]["timeout_seconds"])?;
@@ -2073,7 +2077,7 @@ fn read_run_id(run: &Value) -> CoreResult<&str> {
 
 /// Check the immutable result and the files named by a controller-owned run.
 /// Historical store-backed records supply their audited result blob directly.
-fn audit_terminal_result(run: &Value, node: &Value) -> CoreResult<bool> {
+pub(super) fn audit_terminal_result(run: &Value, node: &Value, live: bool) -> CoreResult<bool> {
     let reserved = run.get("reservation").unwrap_or(run);
     let result = &run["result"];
     let id = read_run_id(run)?;
@@ -2109,7 +2113,7 @@ fn audit_terminal_result(run: &Value, node: &Value) -> CoreResult<bool> {
             && run["charged_units"] == run["started_units"],
         "Command accounting mismatch",
     )?;
-    let dir = if let Some(output) = reserved.get("output_root") {
+    let dir = if let Some(output) = reserved.get("output_root").filter(|_| live) {
         let path = Path::new(read_text(output)?);
         let dir = path
             .parent()
@@ -2177,6 +2181,24 @@ pub fn validate_interpret_spec(
     remaining_obligations: &[String],
     spec: &Value,
 ) -> CoreResult<Value> {
+    validate_interpret_binding(
+        run_record,
+        computation_contract,
+        node_task,
+        remaining_obligations,
+        spec,
+        true,
+    )
+}
+
+pub(super) fn validate_interpret_binding(
+    run_record: &Value,
+    computation_contract: &Value,
+    node_task: &Value,
+    remaining_obligations: &[String],
+    spec: &Value,
+    live: bool,
+) -> CoreResult<Value> {
     validate_fields(
         spec,
         "result_digest computation_digest outcome inconclusive_reason classification root_decision remaining_obligation_ids next_action",
@@ -2210,7 +2232,7 @@ pub fn validate_interpret_spec(
         reserved["kind"] != "command",
         task["kind"] == "finite_proof",
     )?;
-    let success = audit_terminal_result(run, node_task)?;
+    let success = audit_terminal_result(run, node_task, live)?;
     let class = read_text(&spec["classification"])?;
     require(
         matches!(
@@ -2798,6 +2820,125 @@ mod tests {
             "environment":{},"dependency_enumeration":"Shell only","timeout_seconds":1,
             "expected_outputs":[],"argv":["/bin/sh","work.sh"]}),
         )
+    }
+
+    #[test]
+    fn search_run_settles_once_and_never_credits_a_failed_process() -> TestResult {
+        use super::super::{SearchCommandRequest, execute_search_command};
+        let ws = tempfile::tempdir()?;
+        let root = ws.path().join("attack");
+        fs::create_dir_all(&root)?;
+        let execute = |command: &str, target: Option<&str>, spec: Value| {
+            execute_search_command(
+                &root,
+                &SearchCommandRequest {
+                    command,
+                    target,
+                    spec,
+                    request_id: Some(command),
+                    expected_revision: None,
+                    workspace_root: Some(ws.path()),
+                    is_check: false,
+                },
+            )
+        };
+        let template: Value =
+            serde_json::from_slice(include_bytes!("../../tests/fixtures/v0952/disposed.json"))?;
+        let mut contract = template["contract"].clone();
+        contract["root_attack_slug"] = json!("sample");
+        contract["original_claim"]["scope"] = make_contract()["domain"].clone();
+        execute("init", None, contract.clone())?;
+        let mut proposal = template["events"][1]["payload"]["spec"].clone();
+        proposal["claim"] = contract["original_claim"].clone();
+        proposal["slug"] = json!("sample");
+        proposal["computation"] = make_contract();
+        for key in ["author", "task", "contribution"] {
+            proposal[key] = make_node()?["admission"][key].clone();
+        }
+        proposal["contribution"]["necessity"]["obligation_id"] = json!("obligation-000001");
+        execute("propose", None, proposal)?;
+        let pid = "proposal-000001";
+        let packet = execute("review-packet", Some(pid), json!({}))?;
+        let mut review = template["events"][2]["payload"]["spec"].clone();
+        let bytes = serde_json::to_vec(
+            &json!({"target_id":pid,"decision":"approve","packet_sha256":packet["packet_sha256"],
+            "objective_id":packet["objective_id"],"contract_digest":packet["contract_digest"],"reviewer_id":"reader",
+            "subagent_id":"review-session","blocking_objections":[],"findings":review["findings"]}),
+        )?;
+        fs::create_dir_all(ws.path().join("work"))?;
+        fs::write(ws.path().join("work/approval.json"), &bytes)?;
+        let reviewer = &mut review["reviewer"]["isolated_subagent"];
+        reviewer["blind_packet_sha256"] = packet["packet_sha256"].clone();
+        reviewer["artifact_sha256"] = json!(compute_sha256_hex(&bytes));
+        execute("review", None, review)?;
+        execute("admit", Some(pid), json!({}))?;
+        let node = Some("node-000001");
+        execute("begin", node, json!({"author_id":"writer","move":1}))?;
+        let spec = make_project(&root, "exit 9")?;
+        let receipt = execute("run", node, spec.clone())?;
+        assert_eq!(receipt["result"]["success"], false);
+        assert_eq!(receipt["result"]["proof_credit"], false);
+        assert_eq!(execute("run", node, spec)?, receipt);
+        let status = execute("status", None, json!({}))?;
+        assert_eq!(status["used_runs"], receipt["result"]["charged_units"]);
+        assert_eq!(
+            status["accounts"]["account-000001"]["used_runs"],
+            status["used_runs"]
+        );
+        if receipt["result"]["status"] == "terminal" {
+            assert_eq!(status["next"]["action"], "interpret_run");
+            let run = &receipt["result"];
+            let target = run["run_id"].as_str();
+            // Simulate interruption between reservation and receipt commit.
+            let tree = root.join(".search/tree.json");
+            let mut doc = read_strict_json_file(&tree)?;
+            doc["events"].as_array_mut().ok_or("events")?.pop();
+            write_canonical_file(&tree, &doc, false)?;
+            let terminal = root.join(".search/runs/run-000001/terminal.json");
+            let bytes = fs::read(&terminal)?;
+            fs::remove_file(&terminal)?;
+            let uncertain = execute("reconcile", None, json!({}))?;
+            assert_eq!(
+                uncertain["result"]["run_receipts"][0]["status"],
+                "indeterminate"
+            );
+            assert_eq!(execute("status", None, json!({}))?["used_runs"], 1);
+            fs::write(&terminal, bytes)?;
+            let recovered = execute_search_command(
+                &root,
+                &SearchCommandRequest {
+                    command: "reconcile",
+                    target: None,
+                    spec: json!({}),
+                    request_id: Some("recover"),
+                    expected_revision: None,
+                    workspace_root: Some(ws.path()),
+                    is_check: false,
+                },
+            )?;
+            assert_eq!(recovered["result"]["run_receipts"][0], *run);
+            assert_eq!(
+                execute("status", None, json!({}))?["used_runs"],
+                run["charged_units"]
+            );
+            let mut spec = json!({"result_digest":run["result_digest"],"computation_digest":run["computation_digest"],
+                "outcome":"yes","inconclusive_reason":null,"classification":"proof_candidate",
+                "root_decision":{"kind":"undecided","reason":"No successful computation"},
+                "remaining_obligation_ids":["obligation-000001"],"next_action":"check"});
+            assert!(execute("interpret", target, spec.clone()).is_err());
+            spec["classification"] = json!("undecided");
+            spec["outcome"] = Value::Null;
+            spec["inconclusive_reason"] = json!("No successful computation");
+            execute("interpret", target, spec)?;
+            fs::remove_file(root.join(".search/runs/run-000001/terminal.json"))?;
+            let replay = execute("status", None, json!({}))?;
+            assert_eq!(replay["acceptances"], 0);
+            assert_eq!(replay["next"]["action"], "reassess_strategies");
+            assert_eq!(execute("audit", None, json!({}))?["ok"], false);
+        } else {
+            assert_eq!(status["next"]["action"], "reconcile_run");
+        }
+        Ok(())
     }
 
     #[test]
