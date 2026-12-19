@@ -1869,6 +1869,34 @@ fn round6_p0_b_historical_v1_accepted_checkpoint_ineligible_for_new_v2_witness()
     Ok(())
 }
 
+fn project_v1_event(event: &mut Value) -> TestResult {
+    let payload = &mut event["payload"];
+    payload
+        .as_object_mut()
+        .ok_or("event payload")?
+        .remove("admission");
+    payload["policy_version"] = json!(1);
+    match payload["command"].as_str() {
+        Some("review") => {
+            let id = payload["result"].get("review_id").ok_or("review id")?;
+            payload["result"] = json!({"review_id": id});
+        }
+        Some("begin") => {
+            payload["result"]
+                .as_object_mut()
+                .ok_or("begin result")?
+                .remove("reservation");
+        }
+        Some("retreat") => {
+            let result = payload["result"].as_object_mut().ok_or("retreat result")?;
+            result.remove("criterion_id");
+            result.remove("criterion");
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 // =========================================================================
 // 3. P0-C: Historical v1 deliver-closure rejects omitted, empty, incomplete,
 //    and unrelated acceptance_ids as well as live evidence drift.
@@ -2412,15 +2440,7 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
         // Convert ALL events to pure historical v1 format AND sync assignment packet/output digests
         // to the pure v1 checkpoints so clean full closure [acc_p_id, acc_r_id] passes 100% cleanly!
         for ev in tv["events"].as_array_mut().ok_or("e")?.iter_mut() {
-            if let Some(p) = ev["payload"].as_object_mut() {
-                p.insert("policy_version".into(), json!(1));
-                p.remove("admission");
-                if p.get("command").and_then(Value::as_str) == Some("review")
-                    && let Some(rid) = p.get("result").and_then(|r| r.get("review_id")).cloned()
-                {
-                    p.insert("result".into(), json!({"review_id": rid}));
-                }
-            }
+            project_v1_event(ev)?;
         }
         write_atomic_bytes(
             &att.join(".search/tree.json"),
@@ -5333,15 +5353,7 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
         let mut cloned = ev.clone();
         let seq = (hist_evs.len() + 1) as u64;
         cloned["sequence"] = json!(seq);
-        if let Some(p) = cloned["payload"].as_object_mut() {
-            p.insert("policy_version".into(), json!(1));
-            p.remove("admission");
-            if p.get("command").and_then(Value::as_str) == Some("review")
-                && let Some(rid) = p.get("result").and_then(|r| r.get("review_id")).cloned()
-            {
-                p.insert("result".into(), json!({"review_id": rid}));
-            }
-        }
+        project_v1_event(&mut cloned)?;
         hist_evs.push(cloned);
     }
     let acc_root_spec = json!({

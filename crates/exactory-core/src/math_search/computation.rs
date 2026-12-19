@@ -3936,11 +3936,20 @@ mod tests {
 
     #[test]
     fn search_run_settles_once_and_never_credits_a_failed_process() -> TestResult {
-        use super::super::{SearchCommandRequest, execute_search_command};
+        use super::super::{
+            SearchCommandRequest, add_journal_move, execute_search_command, plan_attack,
+            requires_revision,
+        };
         let ws = tempfile::tempdir()?;
         let root = ws.path().join("attack");
         fs::create_dir_all(&root)?;
         let execute = |command: &str, target: Option<&str>, spec: Value| {
+            let expected_revision = if requires_revision(command) {
+                let tree = read_strict_json_file(&root.join(".search/tree.json"))?;
+                Some(read_list(&tree["events"])?.len() as u64)
+            } else {
+                None
+            };
             execute_search_command(
                 &root,
                 &SearchCommandRequest {
@@ -3948,7 +3957,7 @@ mod tests {
                     target,
                     spec,
                     request_id: Some(command),
-                    expected_revision: None,
+                    expected_revision,
                     workspace_root: Some(ws.path()),
                     is_check: false,
                 },
@@ -3968,6 +3977,20 @@ mod tests {
             proposal[key] = make_node()?["admission"][key].clone();
         }
         proposal["contribution"]["necessity"]["obligation_id"] = json!("obligation-000001");
+        let demo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../exactory-cli/tests/fixtures/v0952/native-only/workspace/attack/demo");
+        let sample = root.join("sample");
+        for file in [
+            "problem.json",
+            "study/problem.md",
+            "study/prove-the-barrier-first.md",
+            "preconditions.json",
+            "ranking.json",
+        ] {
+            fs::copy(demo.join(file), sample.join(file))?;
+        }
+        fs::copy(demo.join("novelty.md"), sample.join("study/novelty.md"))?;
+        plan_attack(&root, "sample")?;
         execute("propose", None, proposal)?;
         let pid = "proposal-000001";
         let packet = execute("review-packet", Some(pid), json!({}))?;
@@ -4042,6 +4065,15 @@ mod tests {
             spec["outcome"] = Value::Null;
             spec["inconclusive_reason"] = json!("No successful computation");
             execute("interpret", target, spec)?;
+            // Interpreting the run leaves its move reserved until the journal records it.
+            let mut row = read_strict_json_file(&demo.join("journal.jsonl"))?;
+            row.as_object_mut()
+                .ok_or("journal row")?
+                .remove("problem_digest");
+            row["action"] = json!("Run the finite check");
+            row["output"] = json!("No successful computation");
+            row["failure_signal_fired"] = json!(true);
+            add_journal_move(&root, "sample", row)?;
             fs::remove_file(root.join(".search/runs/run-000001/terminal.json"))?;
             let replay = execute("status", None, json!({}))?;
             assert_eq!(replay["acceptances"], 0);

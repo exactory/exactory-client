@@ -674,6 +674,17 @@ fn preserve_authored_lineage_through_admission_and_render() -> TestResult {
 #[cfg(unix)]
 #[test]
 fn allow_read_only_archive_member_inspection() -> TestResult {
+    // Cargo sets loader variables that the archive gate must reject.
+    if std::env::var_os("EXACTORY_TEST_ARCHIVE_CLEAN").is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "allow_read_only_archive_member_inspection"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("EXACTORY_TEST_ARCHIVE_CLEAN", "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
     let search = init_search()?;
     let lineage = search.root.join("demo/LINEAGE.md");
     fs::write(&lineage, b"Live notes\n")?;

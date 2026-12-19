@@ -89,6 +89,29 @@ fn build_proposal(
     prop
 }
 
+fn build_live_proposal(
+    root: &Path,
+    method: &str,
+    slug: &str,
+    claim: Value,
+    native_parent: Option<&str>,
+    route: Option<Value>,
+) -> std::io::Result<Value> {
+    let mut proposal = build_proposal(method, slug, claim, native_parent, route);
+    let study = root.join(slug).join("study");
+    fs::create_dir_all(&study)?;
+    let write_study = |name: &str, bytes: &[u8]| -> std::io::Result<String> {
+        fs::write(study.join(format!("{name}.md")), bytes)?;
+        Ok(compute_sha256_hex(bytes))
+    };
+    proposal["studies"] = json!({
+        "problem": write_study("problem", b"Problem statement and assumptions")?,
+        "novelty": write_study("novelty", b"Novelty compared with prior results")?,
+        "strategies": [{"method": method, "digest": write_study(method, b"Strategy and proof obligations")?}]
+    });
+    Ok(proposal)
+}
+
 fn verified_context_evidence() -> Value {
     json!({
         "input_verified": true,
@@ -621,7 +644,8 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
     let prop_sub = run(
         "propose",
         None,
-        build_proposal(
+        build_live_proposal(
+            &attack_root,
             "analytic",
             "sub-node",
             sub_claim.clone(),
@@ -630,7 +654,7 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
                 "conclusion": "obligation-000001",
                 "premises": ["obligation-000002"]
             })),
-        ),
+        )?,
         rev,
         "req-prop-sub",
     )?;
@@ -702,7 +726,7 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
     rev = run(
         "begin",
         Some(&node_id),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "req-beg",
     )?["revision"]
@@ -710,6 +734,7 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
         .ok_or("rev")?;
 
     let ev_sha = write_pass_step_evidence(&attack_root, "sub-node", "step-1", &verifier_dir)?;
+    let origin = json!({"kind": "external_result", "source_id": "deterministic-step-1"});
 
     // P0-2: node owning obligation-000002 MUST NOT credit obligation-000001 directly.
     let bad_ob_err = run(
@@ -719,7 +744,7 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
             "kind": "proof",
             "obligation_id": "obligation-000001",
             "claim": contract["original_claim"],
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": origin,
             "evidence_digests": [ev_sha]
         }),
         rev,
@@ -746,7 +771,7 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
                 "proof_policy": "reviewed",
                 "scope": {"kind": "named", "name": "other"}
             },
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": origin,
             "evidence_digests": [ev_sha]
         }),
         rev,
@@ -768,7 +793,7 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
             "intended_outcome": "counterexample",
             "obligation_id": "obligation-000002",
             "claim": sub_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": origin,
             "evidence_digests": [ev_sha]
         }),
         rev,
@@ -964,7 +989,8 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
     let p2 = run2(
         "propose",
         None,
-        build_proposal(
+        build_live_proposal(
+            &attack2,
             "analytic",
             "sub-hyp",
             sub_claim.clone(),
@@ -973,7 +999,7 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
                 "conclusion": "obligation-000001",
                 "premises": ["obligation-000002"]
             })),
-        ),
+        )?,
         r2,
         "p2",
     )?;
@@ -1040,7 +1066,7 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
     r2 = run2(
         "begin",
         Some(&n2),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         r2,
         "beg-n2",
     )?["revision"]
@@ -1054,7 +1080,7 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
             "kind": "proof",
             "obligation_id": "obligation-000002",
             "claim": sub_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": origin,
             "evidence_digests": [ev2]
         }),
         r2,
@@ -1368,13 +1394,14 @@ fn criterion3_imported_review_boundary_output_decision_binding_and_provenance() 
         &SearchCommandRequest {
             command: "propose",
             target: None,
-            spec: build_proposal(
+            spec: build_live_proposal(
+                &attack_root,
                 "analytic",
                 "n1",
                 contract["original_claim"].clone(),
                 None,
                 None,
-            ),
+            )?,
             workspace_root: Some(ws2.path()),
             expected_revision: Some(srev),
             request_id: Some("s-prop"),
@@ -1496,13 +1523,14 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
         let prop = run(
             "propose",
             None,
-            build_proposal(
+            build_live_proposal(
+                &attack_root,
                 "analytic",
                 "n1",
                 contract["original_claim"].clone(),
                 None,
                 None,
-            ),
+            )?,
             rev,
             "prop",
         )?;
@@ -1652,7 +1680,7 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
         rev = run(
             "begin",
             Some(&node_id),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg",
         )?["revision"]
@@ -1666,7 +1694,7 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
                 "kind": "proof",
                 "obligation_id": "obligation-000001",
                 "claim": contract["original_claim"],
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [ev_sha]
             }),
             rev,
@@ -2012,7 +2040,14 @@ fn criterion5_rendered_multilevel_tree_status_finish_reconcile_and_gates() -> Te
         let prop = run(
             "propose",
             None,
-            build_proposal("algebraic", slug, claim, parent.as_deref(), None),
+            build_live_proposal(
+                &attack_root,
+                "algebraic",
+                slug,
+                claim,
+                parent.as_deref(),
+                None,
+            )?,
             rev,
             &format!("prop-{idx}"),
         )?;
@@ -2094,8 +2129,7 @@ fn criterion5_rendered_multilevel_tree_status_finish_reconcile_and_gates() -> Te
 
     for slug in ["lvl0", "lvl1", "lvl2"] {
         let dir = attack_root.join(slug);
-        fs::write(dir.join("study/problem.md"), "study")?;
-        fs::write(dir.join("novelty.md"), "novelty")?;
+        fs::copy(dir.join("study/novelty.md"), dir.join("novelty.md"))?;
     }
 
     // Finish leaf lvl2 natively, then reconcile managed controller state (P1-11).
@@ -2104,7 +2138,7 @@ fn criterion5_rendered_multilevel_tree_status_finish_reconcile_and_gates() -> Te
     let beg_before_reconcile = run(
         "begin",
         Some(&node_ids[2]),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-lvl2-pre",
     );
@@ -2122,7 +2156,7 @@ fn criterion5_rendered_multilevel_tree_status_finish_reconcile_and_gates() -> Te
     let beg_after_reconcile = run(
         "begin",
         Some(&node_ids[2]),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-lvl2-post",
     );
@@ -2136,7 +2170,8 @@ fn criterion5_rendered_multilevel_tree_status_finish_reconcile_and_gates() -> Te
     let child_prop = run(
         "propose",
         None,
-        build_proposal(
+        build_live_proposal(
+            &attack_root,
             "algebraic",
             "lvl3",
             json!({
@@ -2148,7 +2183,7 @@ fn criterion5_rendered_multilevel_tree_status_finish_reconcile_and_gates() -> Te
             }),
             Some(&node_ids[2]),
             None,
-        ),
+        )?,
         rev,
         "prop-lvl3",
     )?;

@@ -5049,6 +5049,12 @@ async fn round21_p1_6_whole_attempt_formal_600_and_deep_summary_export_bounded()
     )?["revision"]
         .as_u64()
         .ok_or("foc rev")?;
+    let study = att_exp.join("main-exp/study");
+    fs::create_dir_all(&study)?;
+    let write_study = |name: &str, bytes: &[u8]| -> std::io::Result<String> {
+        fs::write(study.join(format!("{name}.md")), bytes)?;
+        Ok(compute_sha256_hex(bytes))
+    };
     let exp_pr = exp_run(
         "propose",
         None,
@@ -5064,9 +5070,9 @@ async fn round21_p1_6_whole_attempt_formal_600_and_deep_summary_export_bounded()
             "task": {"kind": "proof"},
             "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
-                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
-                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
+                "problem": write_study("problem", b"Problem statement and assumptions")?,
+                "novelty": write_study("novelty", b"Novelty compared with prior results")?,
+                "strategies": [{"method": "analytic", "digest": write_study("analytic", b"Strategy and proof obligations")?}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -5188,6 +5194,7 @@ async fn round21_p1_6_whole_attempt_formal_600_and_deep_summary_export_bounded()
     let chain_len = 460usize;
     let tree_path = att_exp.join(".search/tree.json");
     let mut tree_doc: Value = serde_json::from_slice(&fs::read(&tree_path)?)?;
+    project_v2_prefix(&mut tree_doc)?;
     let exp_claim_id = compute_claim_identity(&exp_claim)?;
     let mut exp_asg_tmpl: Option<Value> = None;
     let mut exp_run_tmpl: Option<Value> = None;
@@ -5542,6 +5549,7 @@ async fn round21_p1_6_whole_attempt_formal_600_and_deep_summary_export_bounded()
 
         let d_tree_path = att_dist.join(".search/tree.json");
         let mut d_tree_doc: Value = serde_json::from_slice(&fs::read(&d_tree_path)?)?;
+        project_v2_prefix(&mut d_tree_doc)?;
         let mut d_seq = d_tree_rev;
         let put_cas_dist =
             |bytes: &[u8], media_type: &str| -> Result<ArtifactRef, Box<dyn Error>> {

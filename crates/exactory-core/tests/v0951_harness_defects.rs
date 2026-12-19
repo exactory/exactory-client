@@ -62,12 +62,19 @@ fn build_test_contract(root_slug: &str) -> Value {
 }
 
 fn build_test_proposal(
+    root: &std::path::Path,
     method: &str,
     category: &str,
     slug: &str,
     native_parent: Option<&str>,
-) -> Value {
-    json!({
+) -> std::io::Result<Value> {
+    let study = root.join(slug).join("study");
+    fs::create_dir_all(&study)?;
+    let write_study = |name: &str, bytes: &[u8]| -> std::io::Result<String> {
+        fs::write(study.join(format!("{name}.md")), bytes)?;
+        Ok(compute_sha256_hex(bytes))
+    };
+    Ok(json!({
         "schema_version": 3,
         "method": method,
         "category": category,
@@ -84,13 +91,13 @@ fn build_test_proposal(
         },
         "task": {"kind": "proof"},
         "studies": {
-            "problem": "a".repeat(64),
-            "novelty": "b".repeat(64),
-            "strategies": [{"method": method, "digest": "c".repeat(64)}]
+            "problem": write_study("problem", b"Problem statement and assumptions")?,
+            "novelty": write_study("novelty", b"Novelty compared with prior results")?,
+            "strategies": [{"method": method, "digest": write_study(method, b"Strategy and proof obligations")?}]
         },
         "limits": {"max_moves": 12, "max_runs": 10, "timeout_seconds": 120, "workers": 1},
         "account": {"mode": "new", "historical_usage": "known"}
-    })
+    }))
 }
 
 #[test]
@@ -556,7 +563,13 @@ fn math_solver_supports_multilevel_nesting_and_spinoff_handoffs() -> TestResult 
             &SearchCommandRequest {
                 command: "propose",
                 target: None,
-                spec: build_test_proposal("algebraic", "main", slug, parent_node.as_deref()),
+                spec: build_test_proposal(
+                    &mroot,
+                    "algebraic",
+                    "main",
+                    slug,
+                    parent_node.as_deref(),
+                )?,
                 workspace_root: Some(mws.path()),
                 expected_revision: Some(rev),
                 request_id: Some(&format!("req-prop-{idx}")),
@@ -836,7 +849,7 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
     )?;
     rev = foc["revision"].as_u64().ok_or("rev")?;
 
-    let mut prop_spec = build_test_proposal("analytic", "main", "node-a", None);
+    let mut prop_spec = build_test_proposal(&attack_root, "analytic", "main", "node-a", None)?;
     prop_spec["claim"] = build_test_contract("main-a")["original_claim"].clone();
     let prop = execute_search_command(
         &attack_root,
@@ -986,7 +999,7 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
         &SearchCommandRequest {
             command: "begin",
             target: Some(&node_id),
-            spec: json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            spec: json!({"move": 1, "author_id": "author-1"}),
             workspace_root: Some(ws.path()),
             expected_revision: Some(rev),
             request_id: Some("req-beg"),
@@ -1017,7 +1030,7 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
             spec: json!({
                 "kind": "proof",
                 "obligation_id": "obligation-000001",
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [res_sha]
             }),
             workspace_root: Some(ws.path()),
@@ -1666,7 +1679,7 @@ fn math_search_check_is_side_effect_free_and_standalone_blocks_duplicate_subagen
         &SearchCommandRequest {
             command: "propose",
             target: None,
-            spec: build_test_proposal("spectral", "standalone", "spinoff-1", None),
+            spec: build_test_proposal(&attack_root, "spectral", "standalone", "spinoff-1", None)?,
             workspace_root: Some(ws.path()),
             expected_revision: Some(rev),
             request_id: Some("req-prop"),
