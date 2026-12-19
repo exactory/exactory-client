@@ -188,10 +188,38 @@ jobs:
             chmod +x "$stage/curl"
             rm "$stage/bin/exactory-native" "$stage/bin/exactory-research" "$stage/bin/exactory-review"
             export PATH="$stage:$PATH"
-            "$stage/scripts/install.sh" --version "$VERSION" --plugin-bin
+            mkdir "$stage/.claude-plugin"
+            cp .claude-plugin/plugin.json "$stage/.claude-plugin/"
+            chmod 0700 "$stage/bin/exactory" "$stage/bin/exactory-math"
+            chmod 0644 "$stage/bin/exactory-hook"
+            if "$stage/scripts/install.sh" --plugin-bin 2>"$stage/error"; then
+              echo 'Installer accepted a non-executable hook' >&2
+              exit 1
+            fi
+            grep -q 'bin/exactory-hook' "$stage/error"
+            [[ ! -e "$stage/bin/exactory-native" ]]
+            chmod 0755 "$stage/bin/exactory-hook"
+
+            # Omit --version to exercise the installer's own manifest parser.
+            "$stage/scripts/install.sh" --plugin-bin | tee "$stage/install.log"
+            grep -Fq "Installed exactory $VERSION to " "$stage/install.log"
             cmp "target/$TARGET/release/exactory" "$stage/bin/exactory-native"
+            for launcher in "$stage/bin/exactory" "${names[@]/#/$stage/bin/exactory-}"; do
+              [[ -n "$(find "$launcher" -type f -perm 0755 -print)" ]]
+            done
             "$stage/bin/exactory-research" --help >/dev/null
             "$stage/bin/exactory-review" --help >/dev/null
+
+            # Stage the standalone demo under a custom attack root.
+            workspace="$tmp_dir/workspace"
+            mkdir -p "$workspace/projects/graphs"
+            cp -R crates/exactory-cli/tests/fixtures/v0952/native-only/workspace/attack "$workspace/projects/graphs/attacks"
+            cp -R "$workspace" "$tmp_dir/before"
+            "$stage/bin/exactory" math audit --workspace-root "$workspace" --attack-root projects/graphs/attacks --json > "$tmp_dir/audit.json"
+            jq -e '.command == "math audit" and .read_only and .ok and .complete and
+              .summary.attacks == 1 and .summary.journal_moves == 1 and .summary.errors == 0' "$tmp_dir/audit.json"
+            diff -r "$tmp_dir/before" "$workspace"
+
             for name in "${names[@]}"; do rm "$stage/bin/exactory-$name"; done
             "$stage/scripts/install.sh" --version "$VERSION" --plugin-bin
             for name in "${names[@]}"; do

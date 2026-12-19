@@ -59,6 +59,32 @@ jobs:
             echo "Found forbidden #[allow(] attribute in crates/"
             exit 1
           fi
+      - name: Lint active documentation
+        shell: sh
+        run: |
+          set -eu
+          export LC_ALL=C
+          active=$(mktemp)
+          trap 'rm -f "$active"' EXIT
+          # Skip only tables explicitly headed Historical or Compatibility.
+          find skills docs \( -path docs/releases -o -path docs/testing \) -prune -o \
+            -type f -name '*.md' -exec awk '
+              FNR == 1 || !/^[[:space:]]*\|/ { table = skip = 0 }
+              !table && /^[[:space:]]*\|/ {
+                table = 1
+                skip = /^[[:space:]]*\|[[:space:]]*(Historical|Compatibility)([[:space:]]|\|)/
+              }
+              !skip { print FILENAME ":" FNR ":" $0 }
+            ' {} + > "$active"
+          # Match standalone command names without matching protocol IDs.
+          wrapper='exactory-(check|cohort|derive|draft|lab|math|problem|research|review)'
+          retired='VENV/bin/python3|\.\./harness/README\.md'
+          if grep -E "$retired|^skills/.*[^[:alnum:]_-]$wrapper([^[:alnum:]_-]|$)" "$active"; then
+            echo "Found a retired command or link in active documentation." >&2
+            exit 1
+          else
+            test "$?" -eq 1
+          fi
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run workspace tests

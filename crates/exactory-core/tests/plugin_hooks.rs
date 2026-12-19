@@ -1050,8 +1050,7 @@ fn records_attack_activity_and_runs_in_process_math_resume_and_stop() -> Result<
     Ok(())
 }
 
-#[test]
-fn generates_and_checks_all_host_manifests_and_codex_skills() -> Result<(), Box<dyn Error>> {
+fn plugin_fixture() -> Result<tempfile::TempDir, Box<dyn Error>> {
     let repo = tempdir()?;
     for dir in [".claude-plugin", ".codex-plugin", ".antigravity-plugin"] {
         fs::create_dir_all(repo.path().join(dir))?;
@@ -1069,14 +1068,64 @@ fn generates_and_checks_all_host_manifests_and_codex_skills() -> Result<(), Box<
 
     let bin = repo.path().join("bin");
     fs::create_dir(&bin)?;
-    let launcher = b"#!/bin/sh\nexit 0\n";
-    fs::write(bin.join("exactory"), launcher)?;
-    fs::write(bin.join("_resolve_exactory.sh"), b"# helper\n")?;
-    #[cfg(unix)]
-    {
-        fs::set_permissions(bin.join("exactory"), fs::Permissions::from_mode(0o755))?;
-        symlink("exactory", bin.join("exactory-math"))?;
+    for name in ["exactory", "exactory-hook"] {
+        fs::write(bin.join(name), b"#!/bin/sh\nexit 0\n")?;
+        #[cfg(unix)]
+        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755))?;
     }
+    fs::write(bin.join("_resolve_exactory.sh"), b"# helper\n")?;
+    Ok(repo)
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_launcher_mode_drift_without_changing_files() -> Result<(), Box<dyn Error>> {
+    let repo = plugin_fixture()?;
+    generate_plugin_files(repo.path(), false)?;
+    let bin = repo.path().join("bin");
+    for name in ["exactory", "exactory-hook", "exactory-review"] {
+        let path = bin.join(name);
+        for mode in [0o644, 0o700, 0o754, 0o777] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+            assert!(
+                generate_plugin_files(repo.path(), true).is_err(),
+                "check accepted {name} with mode {mode:o}"
+            );
+            if name != "exactory-review" {
+                assert!(generate_plugin_files(repo.path(), false).is_err());
+            }
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, mode);
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        generate_plugin_files(repo.path(), true)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn preflights_both_launchers_before_writing_wrappers() -> Result<(), Box<dyn Error>> {
+    for name in ["exactory", "exactory-hook"] {
+        let repo = plugin_fixture()?;
+        let bin = repo.path().join("bin");
+        let path = bin.join(name);
+        fs::rename(&path, bin.join("original"))?;
+        assert!(generate_plugin_files(repo.path(), false).is_err());
+        symlink("original", &path)?;
+        assert!(generate_plugin_files(repo.path(), false).is_err());
+        assert!(fs::symlink_metadata(&path)?.is_symlink());
+        assert!(!bin.join("exactory-check").try_exists()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn generates_and_checks_all_host_manifests_and_codex_skills() -> Result<(), Box<dyn Error>> {
+    let repo = plugin_fixture()?;
+    let bin = repo.path().join("bin");
+    let launcher = fs::read(bin.join("exactory"))?;
+    #[cfg(unix)]
+    symlink("exactory", bin.join("exactory-math"))?;
     let generated = generate_plugin_files(repo.path(), false)?;
     assert_eq!(generated.len(), 13);
     for suffix in [
@@ -1133,7 +1182,12 @@ fn generates_and_checks_all_host_manifests_and_codex_skills() -> Result<(), Box<
     assert_eq!(generate_plugin_files(repo.path(), false)?, generated);
     assert_eq!(before, snapshot()?);
     let wrapper = bin.join("exactory-review");
-    for name in ["exactory", "_resolve_exactory.sh", "exactory-review"] {
+    for name in [
+        "exactory",
+        "exactory-hook",
+        "_resolve_exactory.sh",
+        "exactory-review",
+    ] {
         let source = bin.join(name);
         let backup = bin.join("backup");
         fs::rename(&source, &backup)?;
@@ -1147,11 +1201,6 @@ fn generates_and_checks_all_host_manifests_and_codex_skills() -> Result<(), Box<
     generate_plugin_files(repo.path(), false)?;
     #[cfg(unix)]
     {
-        for mode in [0o644, 0o754] {
-            fs::set_permissions(&wrapper, fs::Permissions::from_mode(mode))?;
-            assert!(generate_plugin_files(repo.path(), true).is_err());
-            assert_eq!(fs::metadata(&wrapper)?.permissions().mode() & 0o777, mode);
-        }
         fs::remove_file(&wrapper)?;
         symlink("exactory", &wrapper)?;
         assert!(generate_plugin_files(repo.path(), true).is_err());

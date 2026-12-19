@@ -12,7 +12,8 @@ use serde_json::{Map, Value, json};
 use crate::CLI_VERSION_STR;
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{
-    compute_sha256_hex, read_regular_file, write_atomic_bytes, write_atomic_executable_bytes,
+    compute_sha256_hex, open_verified_regular_file, read_regular_file, write_atomic_bytes,
+    write_atomic_executable_bytes,
 };
 use crate::gates::{
     CANNOT_CHECK_GUIDANCE_MSG, GateDecision, StopDecision, ToolAction, discover_registries_strict,
@@ -2188,18 +2189,28 @@ fn build_codex_skill_wrappers(repo_root: &Path) -> CoreResult<BTreeMap<PathBuf, 
     Ok(wrappers)
 }
 
-fn is_current_wrapper(path: &Path, launcher: &[u8]) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
+fn read_plugin_launcher(path: &Path) -> CoreResult<Vec<u8>> {
+    let mut file = open_verified_regular_file(path)?;
     #[cfg(unix)]
-    if meta.permissions().mode() & 0o111 != 0o111 {
-        return false;
+    {
+        let meta = file.metadata().map_err(|e| CoreError::format_io(path, e))?;
+        if meta.permissions().mode() & 0o7777 != 0o755 {
+            return Err(CoreError::Validation(format!(
+                "Expected launcher {} to have mode 0755",
+                path.display()
+            )));
+        }
     }
-    read_regular_file(path).is_ok_and(|bytes| bytes == launcher)
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| CoreError::format_io(path, e))?;
+    if bytes.is_empty() {
+        return Err(CoreError::Validation(format!(
+            "Empty launcher at {}",
+            path.display()
+        )));
+    }
+    Ok(bytes)
 }
 
 fn write_multicall_wrapper(path: &Path, launcher: &[u8]) -> CoreResult<()> {
@@ -2246,7 +2257,8 @@ pub fn generate_plugin_files(repo_root: &Path, is_check_only: bool) -> CoreResul
             "Expected a real bin directory".into(),
         ));
     }
-    let launcher = read_regular_file(&bin.join("exactory"))?;
+    let launcher = read_plugin_launcher(&bin.join("exactory"))?;
+    read_plugin_launcher(&repo_root.join(HOOK_WRAPPER_REL_PATH))?;
     read_regular_file(&bin.join("_resolve_exactory.sh"))?;
     let wrappers = MULTICALL_WRAPPER_NAMES
         .iter()
@@ -2269,7 +2281,7 @@ pub fn generate_plugin_files(repo_root: &Path, is_check_only: bool) -> CoreResul
     let mut stale = Vec::new();
     for path in &wrappers {
         if is_check_only {
-            if !is_current_wrapper(path, &launcher) {
+            if !read_plugin_launcher(path).is_ok_and(|bytes| bytes == launcher) {
                 stale.push(
                     path.strip_prefix(repo_root)
                         .unwrap_or(path)

@@ -13,8 +13,8 @@ Options:
   --version <version>  Release version to install (default: version in .claude-plugin/plugin.json).
   --dest <dir>         Destination directory for the exactory binary
                        (default: $EXACTORY_INSTALL_DIR or $HOME/.local/bin).
-  --plugin-bin         Verify the plugin launcher and helper, restore all nine
-                       wrappers and install <plugin_root>/bin/exactory-native.
+  --plugin-bin         Check the hook and helper, restore the launcher and nine
+                       wrappers to mode 0755, and install bin/exactory-native.
   --help               Show this help text and exit.
 EOF
 }
@@ -46,21 +46,31 @@ resolve_script_dir() {
   CDPATH= cd -- "$(dirname -- "$script_path")" && pwd -P
 }
 
+has_launcher_mode() {
+  [ -n "$(find "$1" -prune -type f -perm 0755 -print)" ]
+}
+
+# Stage a copy so mode repairs never chmod a link target or a shared inode.
+stage_launcher() {
+  STAGED_PATH=$(mktemp "$DEST_DIR/.exactory-install.XXXXXX")
+  install -m 0755 -- "$launcher" "$STAGED_PATH"
+}
+
 # Check every reserved path before downloading. Repeat these checks at
 # installation time so a change during the download cannot bypass them.
 prepare_plugin_bin() {
   if [ -L "$DEST_DIR" ] || [ ! -d "$DEST_DIR" ]; then
     fail_with_msg "Expected a regular plugin bin directory."
   fi
-  for script in exactory _resolve_exactory.sh; do
+  for script in exactory exactory-hook _resolve_exactory.sh; do
     path="$DEST_DIR/$script"
     if [ -L "$path" ] || [ ! -f "$path" ] || [ ! -r "$path" ] || [ ! -s "$path" ] || ! sh -n "$path"; then
       fail_with_msg "Expected a readable, regular shell script at bin/$script."
     fi
   done
   launcher="$DEST_DIR/exactory"
-  if [ ! -x "$launcher" ]; then
-    fail_with_msg "The plugin launcher bin/exactory must be executable."
+  if ! has_launcher_mode "$DEST_DIR/exactory-hook"; then
+    fail_with_msg "Expected mode 0755 at bin/exactory-hook."
   fi
   if [ -L "$DEST_PATH" ]; then
     fail_with_msg "Refusing unexpected symlink at bin/exactory-native."
@@ -82,14 +92,13 @@ prepare_plugin_bin() {
       if [ ! -f "$wrapper" ] || ! cmp -s "$launcher" "$wrapper"; then
         fail_with_msg "Refusing unexpected file at bin/exactory-$name."
       fi
-      if [ -x "$wrapper" ]; then
+      if has_launcher_mode "$wrapper"; then
         continue
       fi
       replace=1
     fi
     if [ "$1" = install ]; then
-      STAGED_PATH=$(mktemp "$DEST_DIR/.exactory-install.XXXXXX")
-      install -m 0755 -- "$launcher" "$STAGED_PATH"
+      stage_launcher
       if [ "$replace" -eq 1 ]; then
         mv -f -- "$STAGED_PATH" "$wrapper"
       else
@@ -100,6 +109,11 @@ prepare_plugin_bin() {
       STAGED_PATH=""
     fi
   done
+  if [ "$1" = install ] && ! has_launcher_mode "$launcher"; then
+    stage_launcher
+    mv -f -- "$STAGED_PATH" "$launcher"
+    STAGED_PATH=""
+  fi
 }
 
 VERSION=""

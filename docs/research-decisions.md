@@ -802,18 +802,14 @@ before, and `review-run` then refuses it with `review_runtime_missing`. For v2 s
 referenced artifacts. Assess the live route separately with
 `exactory review route-assess --route-id ROUTE`.
 
-**Historical transport pins.** The
-0.66.0 release changed the bytes of the three Codex transports, so every Codex
-route recorded before it is stale.
-The `openai_responses_v1` route pins the SHA-256 of the shared transport module
-`research_harness/review_transport.py`, with the host name, the platform and
-the Python version of the recording process. The 0.67.0 release changed the
-bytes of that module, so every HTTPS route recorded before it is stale: record
-a new route with the same model, endpoint and configuration, probe it, and
-assign new reviews on it. The Claude transport and the three Codex transports
-are unchanged in 0.67.0, so their routes keep their pins. The 0.85.1 release
-changed the bytes of the three Codex transports again, so every Codex route
-recorded before it is stale.
+Historical transport pins identify the runtime that made an earlier call.
+The three Codex transports changed in 0.66.0 and again in 0.85.1, invalidating
+earlier pins. The historical `openai_responses_v1` route recorded the SHA-256
+of the retired Python module `research_harness/review_transport.py` along
+with the host, platform and Python version. Release 0.67.0 changed that module
+and invalidated earlier HTTPS pins. It left Claude and Codex pins intact.
+Use `exactory review route-assess --route-id ROUTE` to inspect a current Rust
+route. A historical pin alone cannot establish its current isolation.
 
 The subscription-backed route uses this shape:
 
@@ -950,12 +946,17 @@ never removes another issue. The response retains the original
 bytes of every system event, in order, under `execution.system_events`, up to
 4,096 events and 4 MiB. It records the bounds, the observed and retained counts and
 bytes, a truncation flag and the digest of the list. Inspection continues over the
-whole stream after retention stops. `inspect_retained_system_events` in
-`research_harness.review_claude_transport` classifies the retained events again,
-offline, without the CLI and without changing the recorded result. It refuses a
-response without retention (`review_system_events_unavailable`) and a retention
-that fails its digest or bounds (`review_system_events_invalid`). A truncated
-prefix says nothing about the omitted events. `effort` is one of `low`,
+whole stream after retention stops.
+
+The retired Python module `research_harness.review_claude_transport` provided
+`inspect_retained_system_events` for offline reclassification without changing
+the recorded result. It reported `review_system_events_unavailable` for missing
+events and `review_system_events_invalid` for invalid digests or bounds.
+A truncated prefix says nothing about omitted events. Rust has no equivalent
+for reclassification. Use `exactory review state --assignment-id ID` to
+inspect the selected attempt and its outstanding obligations.
+
+`effort` is one of `low`,
 `medium`, `high`, `xhigh` or `max`; `timeout_seconds` is at most 3600. The
 route limit is 1,300,000 characters of input; a larger request is refused before
 an invocation exists, with `review_input_too_large` and `phase:

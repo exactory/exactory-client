@@ -760,20 +760,32 @@ fn keeps_embedded_math_conjecturer_skill_flags_and_export_names_current()
         String::from_utf8_lossy(&output.stderr)
     );
     let skill_text = String::from_utf8(output.stdout)?;
-    let artifact_doc_lines: Vec<&str> = skill_text
-        .lines()
-        .filter(|line| line.contains("exactory research artifact") && line.contains("--media-type"))
-        .collect();
-    assert!(
-        !artifact_doc_lines.is_empty(),
-        "expected embedded math-conjecturer SKILL.md to document exactory research artifact flags"
-    );
-    for line in artifact_doc_lines {
+    let mut found_synopsis = false;
+    for line in skill_text.lines() {
+        let Some((_, tail)) = line.split_once("exactory research artifact") else {
+            continue;
+        };
+        // The synopsis and its flags occupy separate Markdown code spans.
+        let Some(flags) = tail.split('`').find(|span| span.contains("--media-type")) else {
+            continue;
+        };
+        found_synopsis |= flags.contains("--id <ID>");
+        let mut tokens = flags.split_whitespace();
+        let id = tokens
+            .find(|&token| token == "--id")
+            .and_then(|_| tokens.next());
         assert!(
-            line.contains("--id <ID>"),
-            "exactory research artifact line must include --id <ID>: {line}"
+            id.is_some_and(|value| {
+                let value = value.trim_matches(['\'', '"']);
+                !value.is_empty() && !value.starts_with('-')
+            }),
+            "expected an artifact ID after --id in {line}"
         );
     }
+    assert!(
+        found_synopsis,
+        "expected the exactory research artifact synopsis to document --id <ID>"
+    );
     for stale_path in [
         "$EXPORT/problem-export.json",
         "$EXPORT/state.md",
