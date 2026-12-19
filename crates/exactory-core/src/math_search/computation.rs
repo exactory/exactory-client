@@ -1,15 +1,15 @@
 //! Finite computation admission, frozen execution and historical decoding.
 //! Inputs named node, run, proposal, and context are controller-owned projections.
-//! Reviews here are structural checks. Store attestation and acceptance audits
-//! remain prerequisites for the controller to authorize work. The node carries
+//! Verified transitions require an authoritative review observation. The
+//! controller supplies audited acceptances for the same snapshot. The node carries
 //! the original proposal under `admission` and selected amendments under
 //! `computation` and `foundation`. Its `basis_context` holds the original contract,
-//! routes, obligations, acceptances, checkpoints, audited_acceptance_ids and
-//! independent_approvers from that same transaction.
+//! objective_id, routes, reviews, obligations, acceptances, checkpoints,
+//! audited_acceptance_ids and independent_approvers from that transaction.
 
 use super::reassessment::{
-    read_digest, read_list, read_strings, read_text, require, validate_fields, validate_inputs,
-    validate_relative_path, validate_result_review,
+    ProspectiveReviewContext, Unverified, read_digest, read_list, read_strings, read_text, require,
+    validate_fields, validate_inputs, validate_relative_path, validate_result_review,
 };
 use super::{
     BTreeMap, BTreeSet, CoreError, CoreResult, Duration, Instant, OUTPUT_LIMIT_BYTES, Path,
@@ -208,17 +208,156 @@ pub(super) fn validate_admitted_contract(
     Ok(())
 }
 
+/// Borrow a single controller snapshot for the entire dependency walk.
+pub(crate) struct ComputationSupportProjection<'a> {
+    acceptances: &'a Value,
+    checkpoints: &'a Value,
+    routes: &'a Value,
+}
+
+pub(crate) fn build_computation_support_projection<'a>(
+    acceptances: &'a Value,
+    checkpoints: &'a Value,
+    routes: &'a Value,
+) -> ComputationSupportProjection<'a> {
+    ComputationSupportProjection {
+        acceptances,
+        checkpoints,
+        routes,
+    }
+}
+
+impl<'a> ComputationSupportProjection<'a> {
+    pub(crate) fn checkpoint(&self, id: &str) -> CoreResult<&'a Value> {
+        let a = &self.acceptances[id];
+        let cp_id = read_text(&a["checkpoint_id"])?;
+        let cp = &self.checkpoints[cp_id];
+        let digest = super::compute_checkpoint_canonical_digest(cp)?;
+        require(
+            cp["claim"].is_object()
+                && a.get("id").is_none_or(|v| v == id)
+                && cp.get("id").is_none_or(|v| v == cp_id)
+                && cp
+                    .get("obligation_id")
+                    .is_none_or(|v| v == &a["obligation_id"])
+                && a.get("verified_analytical_evidence")
+                    .is_none_or(|v| v["checkpoint_sha256"] == digest)
+                && a.pointer("/review/reviewed_packet_sha256")
+                    .is_none_or(|pin| pin == &digest)
+                && a.get("checkpoint_digest").is_none_or(|pin| pin == &digest),
+            "Checkpoint or acceptance binding changed",
+        )?;
+        if let Some(candidate) = cp.get("result_candidate") {
+            require(
+                ["classification", "standard", "outcome"]
+                    .iter()
+                    .all(|key| candidate[*key] == a[*key])
+                    && read_strings(&candidate["dependency_ids"])?
+                        == read_strings(&a["dependency_ids"])?
+                    && candidate["claim_identity"] == super::compute_claim_identity(&cp["claim"])?,
+                "Reviewed result candidate changed",
+            )?;
+        }
+        Ok(cp)
+    }
+
+    fn validate_residue(
+        &self,
+        graph: &Value,
+        id: &str,
+        node: &Value,
+        supported: &BTreeSet<&str>,
+    ) -> CoreResult<()> {
+        let reduction = &self.acceptances[id];
+        let cp = self.checkpoint(id)?;
+        let rid = read_text(&cp["route_id"])?;
+        let route = &self.routes[rid];
+        let candidate = &cp["result_candidate"];
+        let target = read_text(&node["obligation_id"])?;
+        let root = read_text(&graph["contract"]["root_obligation"])?;
+        let obligations = &graph["obligations"];
+        let premises = read_strings(&route["premises"])?;
+        require(
+            reduction["outcome"] == "reduction"
+                && reduction["route_id"] == rid
+                && reduction["obligation_id"] == root
+                && cp["kind"] == "reduction"
+                && cp["claim"] == obligations[root]["claim"]
+                && route["id"] == rid
+                && route["status"] == "established"
+                && route["conclusion"] == root
+                && candidate["route_id"] == rid
+                && candidate["premise_obligation_ids"] == route["premises"]
+                && premises.contains(target)
+                && !premises.contains(root)
+                && obligations[target]["claim"] == node["claim"],
+            "Missing or changed finite reduction",
+        )?;
+        let (digest, _) = super::build_canonical_route_review_packet_and_digest(
+            read_text(&graph["objective_id"])?,
+            &compute_canonical_digest(&graph["contract"])?,
+            rid,
+            route,
+            |oid| super::compute_claim_identity(&obligations[oid]["claim"]).map(Some),
+        )?;
+        require(
+            candidate["route_implication_digest"] == digest,
+            "Reviewed implication changed",
+        )?;
+        let est = &route["establishment"];
+        let review_id = read_text(&est["review_id"])?;
+        let established = match read_text(&est["kind"])? {
+            "reduction_acceptance" => {
+                est["acceptance_id"] == id
+                    && est["checkpoint_id"] == cp["id"]
+                    && reduction["review_id"] == review_id
+            }
+            "route_review" => {
+                let review = &graph["reviews"][review_id];
+                est.get("acceptance_id").is_none()
+                    && review["id"] == review_id
+                    && review["target_id"] == rid
+                    && review["decision"] == "approve"
+                    && review["kind"] == "result"
+                    && review["reviewed_packet_sha256"] == digest
+                    && review
+                        .get("blocking_objections")
+                        .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+            }
+            _ => false,
+        };
+        require(established, "Reduction route lacks a current establishment")?;
+        for oid in premises {
+            let scope = &obligations[oid]["claim"]["scope"];
+            require(
+                supported.contains(oid)
+                    || (matches!(
+                        scope["kind"].as_str(),
+                        Some("case_ids" | "integer_interval")
+                    ) && normalize_and_validate_scope(scope, false).is_ok()),
+                "Unbounded residue premise",
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// The reducer supplies this projection from an audited store snapshot. No
 /// identifiers from a submitted spec can add to the audited set.
-fn validate_basis_context(c: &Value, p: &Value, node: &Value) -> CoreResult<()> {
+pub(crate) fn validate_basis_context(c: &Value, p: &Value, node: &Value) -> CoreResult<()> {
     let graph = &node["basis_context"];
     let basis = &c["basis"];
+    let projection = build_computation_support_projection(
+        &graph["acceptances"],
+        &graph["checkpoints"],
+        &graph["routes"],
+    );
     let deps = read_list(&basis["dependencies"])?;
     let mut stack = Vec::new();
     for dep in deps {
         let id = read_text(&dep["acceptance_id"])?;
         let accepted = &graph["acceptances"][id];
-        let cp = &graph["checkpoints"][read_text(&accepted["checkpoint_id"])?];
+        let cp = projection.checkpoint(id)?;
         require(
             compute_canonical_digest(accepted)? == dep["acceptance_digest"]
                 && compute_canonical_digest(&cp["claim"])? == dep["claim_digest"],
@@ -243,25 +382,33 @@ fn validate_basis_context(c: &Value, p: &Value, node: &Value) -> CoreResult<()> 
                 continue;
             }
             let a = &graph["acceptances"][id];
+            let cp = projection.checkpoint(id)?;
+            let outcome = read_text(&a["outcome"])?;
+            let standard = read_text(&a["standard"])?;
+            let reduction =
+                basis["kind"] == "finite_residue" && basis["reduction_acceptance_id"] == id;
+            let sufficient = match read_text(&a["classification"])? {
+                "analytical" => {
+                    super::analytical::analytical_policy_allows(policy, outcome, standard)
+                }
+                "computational" => {
+                    super::POLICIES.contains(&standard)
+                        && super::policy_allows(policy, "computational", standard)
+                }
+                _ => false,
+            };
             require(
                 visiting.insert(id)
                     && audited.contains(id)
                     && a["status"] == "accepted"
-                    && a["outcome"] == "proof"
-                    && super::policy_allows(
-                        policy,
-                        read_text(&a["classification"])?,
-                        read_text(&a["standard"])?,
-                    ),
+                    && outcome == if reduction { "reduction" } else { "proof" }
+                    && sufficient
+                    && read_strings(&cp["claim"]["assumption_ids"])?.is_subset(&allowed),
                 "Invalid, stale, cyclic or insufficient computation support",
             )?;
-            let cp = &graph["checkpoints"][read_text(&a["checkpoint_id"])?];
-            require(
-                compute_canonical_digest(cp)? == a["checkpoint_digest"]
-                    && read_strings(&cp["claim"]["assumption_ids"])?.is_subset(&allowed),
-                "Changed checkpoint or additional assumptions",
-            )?;
-            supported.insert(read_text(&a["obligation_id"])?);
+            if !reduction {
+                supported.insert(read_text(&a["obligation_id"])?);
+            }
             stack.push((id, true));
             stack.extend(
                 read_strings(&a["dependency_ids"])?
@@ -292,40 +439,12 @@ fn validate_basis_context(c: &Value, p: &Value, node: &Value) -> CoreResult<()> 
             )?;
         }
         "finite_residue" => {
-            let reduction = &graph["acceptances"][read_text(&basis["reduction_acceptance_id"])?];
-            let target = read_text(&node["obligation_id"])?;
-            let root = read_text(&graph["contract"]["root_obligation"])?;
-            let mut covered = false;
-            for (id, route) in require_obj(&graph["routes"], "reviewed routes")? {
-                if route["conclusion"] != root || route["bridge"] != reduction["obligation_id"] {
-                    continue;
-                }
-                let mut content = require_obj(route, "route")?.clone();
-                content.remove("status");
-                content.remove("alternative_order");
-                let premises = read_strings(&route["premises"])?;
-                if reduction["route_content_digests"][id]
-                    != compute_canonical_digest(&Value::Object(content))?
-                    || !premises.contains(target)
-                {
-                    continue;
-                }
-                covered = premises.into_iter().all(|oid| {
-                    let scope = &graph["obligations"][oid]["claim"]["scope"];
-                    supported.contains(oid)
-                        || (matches!(
-                            scope["kind"].as_str(),
-                            Some("case_ids" | "integer_interval")
-                        ) && normalize_and_validate_scope(scope, false).is_ok())
-                });
-                if covered {
-                    break;
-                }
-            }
+            let reduction = read_text(&basis["reduction_acceptance_id"])?;
             require(
-                covered && graph["obligations"][target]["claim"] == node["claim"],
-                "Missing exact reduction or unbounded tail",
+                deps.iter().any(|d| d["acceptance_id"] == reduction),
+                "Missing pinned reduction",
             )?;
+            projection.validate_residue(graph, reduction, node, &supported)?;
         }
         "standalone" => {
             let mut actors = BTreeSet::new();
@@ -380,11 +499,20 @@ fn read_admission(node: &Value) -> CoreResult<&Value> {
     Ok(admission)
 }
 
+fn unverified(root: &Path) -> ProspectiveReviewContext<'_> {
+    ProspectiveReviewContext {
+        current: &Value::Null,
+        base_root: root,
+        verifier: &Unverified,
+    }
+}
+
 fn build_amendment_event(
     subject: &Value,
     spec: &Value,
     node: &Value,
     author: &Value,
+    authority: &ProspectiveReviewContext<'_>,
 ) -> CoreResult<Value> {
     validate_inputs(&spec["inputs"])?;
     let digest = validate_result_review(
@@ -393,7 +521,10 @@ fn build_amendment_event(
         read_digest(&node["claim_digest"])?,
         [author],
     )?;
-    Ok(json!({"subject":subject,"review":spec["review"],"digest":digest}))
+    let standing = authority.verify("result", subject, &spec["review"], Some(&spec["inputs"]))?;
+    Ok(
+        json!({"subject":subject,"review":spec["review"],"digest":digest,"review_standing":standing}),
+    )
 }
 
 pub fn validate_amend_computation_spec(
@@ -401,6 +532,22 @@ pub fn validate_amend_computation_spec(
     spec: &Value,
     original_proposal: &Value,
     existing_amendments: &BTreeMap<String, Value>,
+) -> CoreResult<Value> {
+    check_amend_computation(
+        node,
+        spec,
+        original_proposal,
+        existing_amendments,
+        &unverified(Path::new("")),
+    )
+}
+
+fn check_amend_computation(
+    node: &Value,
+    spec: &Value,
+    original_proposal: &Value,
+    existing_amendments: &BTreeMap<String, Value>,
+    authority: &ProspectiveReviewContext<'_>,
 ) -> CoreResult<Value> {
     validate_fields(spec, "proposal_digest computation review inputs")?;
     let admission = read_admission(node)?;
@@ -455,7 +602,7 @@ pub fn validate_amend_computation_spec(
     validate_admitted_contract(&spec["computation"], p, p["role"] == "verification")?;
     validate_basis_context(&spec["computation"], p, node)?;
     let subject = json!({"node_id":id,"proposal_digest":digest,"computation":spec["computation"]});
-    build_amendment_event(&subject, spec, node, &p["author"])
+    build_amendment_event(&subject, spec, node, &p["author"], authority)
 }
 
 pub fn validate_and_apply_amend_computation(
@@ -464,9 +611,90 @@ pub fn validate_and_apply_amend_computation(
     proposal: &Value,
     amendments: &mut BTreeMap<String, Value>,
 ) -> CoreResult<Value> {
-    let event = validate_amend_computation_spec(node, spec, proposal, amendments)?;
+    validate_and_apply_amend_computation_verified(
+        node,
+        spec,
+        proposal,
+        amendments,
+        &unverified(Path::new("")),
+    )
+}
+
+pub(crate) fn validate_and_apply_amend_computation_verified(
+    node: &Value,
+    spec: &Value,
+    proposal: &Value,
+    amendments: &mut BTreeMap<String, Value>,
+    authority: &ProspectiveReviewContext<'_>,
+) -> CoreResult<Value> {
+    let event = check_amend_computation(node, spec, proposal, amendments, authority)?;
     amendments.insert(read_text(&node["id"])?.into(), event.clone());
     Ok(event)
+}
+
+#[derive(Serialize)]
+pub(crate) struct VerifiedFoundationSnapshot {
+    pub workspace: String,
+    pub profile: String,
+    pub revision: u64,
+    pub snapshot_digest: String,
+    pub preparation_digest: String,
+    pub claim_binding: Value,
+}
+
+pub(crate) fn verify_foundation_against_store(
+    f: &Value,
+    node: &Value,
+    authority: &ProspectiveReviewContext<'_>,
+) -> CoreResult<Value> {
+    validate_foundation(f, node)?;
+    let mut observed = json!(authority.verifier.verify_foundation_against_store(f)?);
+    observed["schema_version"] = json!(1);
+    require(
+        &observed == f,
+        "Foundation differs from pinned workspace or preparation",
+    )?;
+    Ok(observed)
+}
+
+fn validate_foundation_evidence(entry: &Value) -> CoreResult<String> {
+    if let Some(record) = entry.get("record_id") {
+        validate_fields(entry, "record_id digest")?;
+        read_digest(&entry["digest"])?;
+        return Ok(read_text(record)?.into());
+    }
+    validate_fields(entry, "version_id source_id artifact locator")?;
+    read_text(&entry["version_id"])?;
+    read_text(&entry["source_id"])?;
+    let artifact = &entry["artifact"];
+    validate_fields(artifact, "sha256 size path media_type")?;
+    read_digest(&artifact["sha256"])?;
+    validate_relative_path(read_text(&artifact["path"])?)?;
+    read_text(&artifact["media_type"])?;
+    let size = read_positive(&artifact["size"])?;
+    let locator = &entry["locator"];
+    match read_text(&locator["kind"])? {
+        "artifact" => validate_fields(locator, "kind")?,
+        "span" | "text" => {
+            let start = read_count(&locator["start"])?;
+            let end = read_count(&locator["end"])?;
+            require(
+                start < end && end <= size,
+                "Invalid foundation source range",
+            )?;
+            if locator["kind"] == "span" {
+                read_digest(&locator["sha256"])?;
+            } else {
+                read_text(&locator["quote"])?;
+            }
+        }
+        _ => {
+            return Err(CoreError::Validation(
+                "Unknown foundation source locator".into(),
+            ));
+        }
+    }
+    compute_canonical_digest(entry)
 }
 
 fn validate_foundation(f: &Value, node: &Value) -> CoreResult<()> {
@@ -494,6 +722,13 @@ fn validate_foundation(f: &Value, node: &Value) -> CoreResult<()> {
             read_digest(&binding["root_claim_digest"])?;
             read_text(&binding["reason"])?;
             let evidence = read_list(&binding["evidence"])?;
+            let mut records = BTreeSet::new();
+            for entry in evidence {
+                require(
+                    records.insert(validate_foundation_evidence(entry)?),
+                    "Duplicate foundation evidence",
+                )?;
+            }
             let root = node
                 .pointer("/basis_context/contract/original_claim")
                 .map(compute_canonical_digest)
@@ -506,7 +741,6 @@ fn validate_foundation(f: &Value, node: &Value) -> CoreResult<()> {
                     && binding["claim_digest"] == node["claim_digest"]
                     && root_digest == binding["root_claim_digest"].as_str()
                     && !evidence.is_empty()
-                    && evidence.iter().all(Value::is_object)
                     && node
                         .get("root_claim_digest")
                         .is_none_or(|pin| pin == &binding["root_claim_digest"]),
@@ -522,6 +756,15 @@ pub fn validate_amend_foundation_spec(
     node: &Value,
     spec: &Value,
     prior_foundation: Option<&Value>,
+) -> CoreResult<Value> {
+    check_amend_foundation(node, spec, prior_foundation, &unverified(Path::new("")))
+}
+
+fn check_amend_foundation(
+    node: &Value,
+    spec: &Value,
+    prior_foundation: Option<&Value>,
+    authority: &ProspectiveReviewContext<'_>,
 ) -> CoreResult<Value> {
     validate_fields(spec, "subject review inputs")?;
     let admission = read_admission(node)?;
@@ -543,7 +786,7 @@ pub fn validate_amend_foundation_spec(
     )?;
     let prior = prior_foundation.filter(|f| !f.is_null());
     let f = &subject["foundation"];
-    validate_foundation(f, node)?;
+    let snapshot = verify_foundation_against_store(f, node, authority)?;
     if let Some(prev) = prior {
         require(
             subject["previous_snapshot_digest"] == read_digest(&prev["snapshot_digest"])?
@@ -557,12 +800,15 @@ pub fn validate_amend_foundation_spec(
             "Unexpected previous foundation",
         )?;
     }
-    build_amendment_event(
+    let mut event = build_amendment_event(
         subject,
         spec,
         node,
         admission.get("author").unwrap_or(&node["author"]),
-    )
+        authority,
+    )?;
+    event["verified_foundation"] = snapshot;
+    Ok(event)
 }
 
 /// Store each amendment by its own digest and advance only the selection pointer.
@@ -571,6 +817,22 @@ pub fn validate_and_apply_amend_foundation(
     spec: &Value,
     amendments: &mut BTreeMap<String, Value>,
     selection: &mut BTreeMap<String, String>,
+) -> CoreResult<Value> {
+    validate_and_apply_amend_foundation_verified(
+        node,
+        spec,
+        amendments,
+        selection,
+        &unverified(Path::new("")),
+    )
+}
+
+pub(crate) fn validate_and_apply_amend_foundation_verified(
+    node: &Value,
+    spec: &Value,
+    amendments: &mut BTreeMap<String, Value>,
+    selection: &mut BTreeMap<String, String>,
+    authority: &ProspectiveReviewContext<'_>,
 ) -> CoreResult<Value> {
     let id = read_text(&node["id"])?;
     let prior = if let Some(key) = selection.get(id) {
@@ -583,7 +845,7 @@ pub fn validate_and_apply_amend_foundation(
     } else {
         node.pointer("/admission/foundation")
     };
-    let event = validate_amend_foundation_spec(node, spec, prior)?;
+    let event = check_amend_foundation(node, spec, prior, authority)?;
     let digest = read_digest(&event["digest"])?;
     require(
         !amendments.contains_key(digest),
@@ -703,12 +965,20 @@ fn validate_claim(claim: &Value) -> CoreResult<()> {
     validate_domain(&claim["scope"], true)
 }
 
-fn validate_adoption_review(m: &Value, import_id: &str) -> CoreResult<()> {
+fn validate_adoption_review(
+    m: &Value,
+    import_id: &str,
+    inputs: &Value,
+    authority: &ProspectiveReviewContext<'_>,
+) -> CoreResult<Value> {
     let mut subject = require_obj(m, "mapping")?.clone();
     subject.remove("review");
     subject.remove("verification");
     let claim_digest = compute_canonical_digest(&m["claim"])?;
-    validate_result_review(&m["review"], &Value::Object(subject), &claim_digest, [])?;
+    let subject = Value::Object(subject);
+    validate_result_review(&m["review"], &subject, &claim_digest, [])?;
+    let mut observed =
+        json!({"review_standing":authority.verify("result",&subject,&m["review"],Some(inputs))?});
     let verification = &m["verification"];
     if !verification.is_null() {
         validate_fields(verification, "proposal review allowance_review")?;
@@ -747,11 +1017,24 @@ fn validate_adoption_review(m: &Value, import_id: &str) -> CoreResult<()> {
             &claim_digest,
             [&p["author"]],
         )?;
+        observed["proposal_standing"] = authority.verify("proposal", p, review, Some(inputs))?;
+        observed["allowance_standing"] = authority.verify(
+            "result",
+            &allowance,
+            &verification["allowance_review"],
+            Some(inputs),
+        )?;
     }
-    Ok(())
+    Ok(observed)
 }
 
-fn build_import(m: &Value, root: &Path, number: usize) -> CoreResult<Value> {
+fn build_import(
+    m: &Value,
+    root: &Path,
+    number: usize,
+    inputs: &Value,
+    authority: &ProspectiveReviewContext<'_>,
+) -> CoreResult<Value> {
     validate_fields(
         m,
         "attack_slug claim target_obligation logical_predecessor snapshot_digest snapshot_paths usage review verification",
@@ -808,14 +1091,26 @@ fn build_import(m: &Value, root: &Path, number: usize) -> CoreResult<Value> {
     if !usage["runs"].is_null() {
         read_count(&usage["runs"])?;
     }
-    validate_adoption_review(m, &format!("import-{number:06}"))?;
-    Ok(
-        json!({"snapshot":snapshot,"journal_moves":count,"finished":actual.contains("units/FINISHED.json"),
-        "historical_usage":if usage["runs"].is_null()||usage["moves"].is_null(){"unknown"}else{"known"}}),
-    )
+    let mut observation =
+        validate_adoption_review(m, &format!("import-{number:06}"), inputs, authority)?;
+    observation["snapshot"] = snapshot;
+    observation["journal_moves"] = json!(count);
+    observation["finished"] = json!(actual.contains("units/FINISHED.json"));
+    observation["historical_usage"] =
+        json!(if usage["runs"].is_null() || usage["moves"].is_null() {
+            "unknown"
+        } else {
+            "known"
+        });
+    Ok(observation)
 }
 
-fn build_adoption(spec: &Value, attack_root: &Path, offset: usize) -> CoreResult<Value> {
+fn build_adoption(
+    spec: &Value,
+    attack_root: &Path,
+    offset: usize,
+    authority: &ProspectiveReviewContext<'_>,
+) -> CoreResult<Value> {
     validate_fields(spec, "mappings inputs")?;
     validate_inputs(&spec["inputs"])?;
     let mappings = read_list(&spec["mappings"])?;
@@ -824,15 +1119,10 @@ fn build_adoption(spec: &Value, attack_root: &Path, offset: usize) -> CoreResult
         "Adoption requires 1 to 64 explicit mappings",
     )?;
     let root = resolve_root(attack_root)?;
-    for input in read_list(&spec["inputs"])? {
-        let path = resolve_local(&root, read_text(&input["path"])?)?;
-        let actual = if input["kind"] == "blob" {
-            compute_canonical_digest(&read_strict_json_file(&path)?)?
-        } else {
-            compute_file_hashes(&path)?.sha256_hex
-        };
-        require(input["digest"] == actual, "Adoption input digest mismatch")?;
-    }
+    require(
+        resolve_root(authority.base_root)? == root,
+        "Adoption review workspace changed",
+    )?;
     let mut slugs = BTreeSet::new();
     let mut observations = Vec::new();
     for (index, m) in mappings.iter().enumerate() {
@@ -840,7 +1130,13 @@ fn build_adoption(spec: &Value, attack_root: &Path, offset: usize) -> CoreResult
             slugs.insert(read_text(&m["attack_slug"])?),
             "Duplicate adoption slug",
         )?;
-        observations.push(build_import(m, &root, offset + index + 1)?);
+        observations.push(build_import(
+            m,
+            &root,
+            offset + index + 1,
+            &spec["inputs"],
+            authority,
+        )?);
     }
     Ok(
         json!({"mappings":mappings,"observations":observations,"inputs":spec["inputs"],
@@ -849,7 +1145,7 @@ fn build_adoption(spec: &Value, attack_root: &Path, offset: usize) -> CoreResult
 }
 
 pub fn validate_adopt_spec(spec: &Value, attack_root: &Path) -> CoreResult<Value> {
-    build_adoption(spec, attack_root, 0)
+    build_adoption(spec, attack_root, 0, &unverified(attack_root))
 }
 
 pub fn validate_and_apply_adopt(
@@ -857,7 +1153,40 @@ pub fn validate_and_apply_adopt(
     attack_root: &Path,
     imports: &mut BTreeMap<String, Value>,
 ) -> CoreResult<Value> {
-    let validated = build_adoption(spec, attack_root, imports.len())?;
+    validate_and_apply_adopt_verified(spec, attack_root, imports, &unverified(attack_root))
+}
+
+pub(crate) fn validate_and_apply_adopt_verified(
+    spec: &Value,
+    attack_root: &Path,
+    imports: &mut BTreeMap<String, Value>,
+    authority: &ProspectiveReviewContext<'_>,
+) -> CoreResult<Value> {
+    if let Some(migration) = spec.get("historical_migration") {
+        validate_fields(spec, "historical_migration")?;
+        require(
+            resolve_root(attack_root)? == resolve_root(authority.base_root)?,
+            "Migration workspace changed",
+        )?;
+        let path = validate_confined_relative_path_components(
+            attack_root,
+            ".search/tree.json",
+            "historical journal",
+        )?;
+        let event = validate_and_apply_historical_migration(
+            &read_strict_json_file(&path)?,
+            migration,
+            authority,
+        )?;
+        let slug = read_text(&event["node"]["slug"])?;
+        require(
+            !imports.contains_key(slug),
+            "Historical migration already applied",
+        )?;
+        imports.insert(slug.into(), event.clone());
+        return Ok(event);
+    }
+    let validated = build_adoption(spec, attack_root, imports.len(), authority)?;
     let mappings = read_list(&validated["mappings"])?;
     let mut additions = BTreeMap::new();
     for (index, m) in mappings.iter().enumerate() {
@@ -1025,7 +1354,8 @@ fn validate_run_admission<'a>(
     node: &'a Value,
     spec: &Value,
     kind: &str,
-) -> CoreResult<(&'a Value, &'a Value)> {
+    authority: &ProspectiveReviewContext<'_>,
+) -> CoreResult<(&'a Value, &'a Value, Value)> {
     let p = read_admission(node)?;
     let task = &p["task"];
     let c = node.get("computation").unwrap_or(&p["computation"]);
@@ -1072,6 +1402,7 @@ fn validate_run_admission<'a>(
             "Insufficient command units",
         )?;
     }
+    let mut review_standing = Value::Null;
     if kind == "command" {
         require(
             p["role"] != "verification"
@@ -1091,8 +1422,9 @@ fn validate_run_admission<'a>(
             read_digest(&node["claim_digest"])?,
             [p.get("author").unwrap_or(&node["author"])],
         )?;
+        review_standing = authority.verify("result", &subject, &spec["input_review"], None)?;
     }
-    Ok((p, c))
+    Ok((p, c, review_standing))
 }
 
 struct FrozenFile {
@@ -1131,7 +1463,7 @@ fn capture_artifacts(
         let bytes = read_regular_file_capped(&path, remaining)?;
         remaining -= bytes.len() as u64;
         require(
-            compute_sha256_hex(&bytes) == read_digest(&item["digest"])?,
+            !bytes.is_empty() && compute_sha256_hex(&bytes) == read_digest(&item["digest"])?,
             "Input digest changed",
         )?;
         inputs.insert(rel.to_owned(), FrozenFile { bytes, mode });
@@ -1226,13 +1558,97 @@ fn build_lean_inspection(
     Ok(inspection)
 }
 
+fn project_inventory(project: &Path) -> CoreResult<Value> {
+    super::ensure_confined_real_dir(project, "Lean project")?;
+    let mut files = Vec::new();
+    let mut lakefiles = 0;
+    for name in [
+        "lean-toolchain",
+        "lakefile.lean",
+        "lakefile.toml",
+        "lake-manifest.json",
+    ] {
+        let Some(bytes) = crate::fs_atomic::read_confined_regular_file(project, name)? else {
+            require(name != "lean-toolchain", "Missing Lean toolchain")?;
+            continue;
+        };
+        let text = std::str::from_utf8(&bytes).map_err(|e| CoreError::Validation(e.to_string()))?;
+        require(
+            !text.trim().is_empty() && !text.contains('\0'),
+            "Empty or invalid Lean project metadata",
+        )?;
+        if name.starts_with("lakefile.") {
+            lakefiles += 1;
+        }
+        files.push(json!({"path":name,"digest":compute_sha256_hex(&bytes)}));
+    }
+    require(lakefiles == 1, "Expected one Lean project definition")?;
+    Ok(
+        json!({"root":project,"files":files,"project_digest":compute_canonical_digest(&json!(files))?}),
+    )
+}
+
+/// Hash project metadata without evaluating an untrusted Lake configuration.
+pub(crate) fn resolve_live_lean_toolchain_inventory(
+    attack_root: &Path,
+    slug: &str,
+) -> CoreResult<Value> {
+    validate_slug(slug)?;
+    let root = resolve_root(attack_root)?;
+    let node = resolve_local(&root, slug)?;
+    if node
+        .join("lean-toolchain")
+        .try_exists()
+        .map_err(|e| CoreError::format_io(&node, e))?
+    {
+        return project_inventory(&node);
+    }
+    let steps = resolve_local(&node, "deterministic")?;
+    let mut project = None;
+    for entry in fs::read_dir(&steps).map_err(|e| CoreError::format_io(&steps, e))? {
+        let entry = entry.map_err(|e| CoreError::format_io(&steps, e))?;
+        if entry
+            .file_type()
+            .map_err(|e| CoreError::format_io(&steps, e))?
+            .is_dir()
+            && entry
+                .path()
+                .join("lean-toolchain")
+                .try_exists()
+                .map_err(|e| CoreError::format_io(&steps, e))?
+        {
+            require(
+                project.is_none(),
+                "Multiple Lean projects require a specific step",
+            )?;
+            project = Some(entry.path());
+        }
+    }
+    project_inventory(&project.ok_or_else(|| CoreError::Validation("Missing Lean project".into()))?)
+}
+
+fn bind_lean_inventory(run: &mut Value, inventory: &Value) -> CoreResult<()> {
+    require(
+        compute_canonical_digest(inventory)? == read_digest(&run["toolchain_inventory_digest"])?,
+        "Lean inventory differs from review",
+    )?;
+    run["toolchain_inventory"] = inventory.clone();
+    Ok(())
+}
+
 fn validate_toolchain(inventory: &Value, pin: &Value, lake: &Path) -> CoreResult<()> {
-    validate_fields(inventory, "root files")?;
     require(
         compute_canonical_digest(inventory)? == read_digest(pin)?,
         "Toolchain inventory mismatch",
     )?;
     let root = Path::new(read_text(&inventory["root"])?);
+    if inventory.get("project_digest").is_some() {
+        return require(
+            project_inventory(root)? == *inventory,
+            "Lean project metadata changed",
+        );
+    }
+    validate_fields(inventory, "root files")?;
     require(
         root.is_absolute() && lake == root.join("bin/lake"),
         "Lake installation changed",
@@ -1257,6 +1673,7 @@ fn validate_toolchain(inventory: &Value, pin: &Value, lake: &Path) -> CoreResult
 
 /// Not cloneable or externally constructible. Launch consumes the frozen reservation.
 pub struct PreparedRun {
+    staging: Option<StagedSnapshot>,
     root: PathBuf,
     dir: PathBuf,
     step: String,
@@ -1269,6 +1686,18 @@ pub struct PreparedRun {
 }
 
 impl PreparedRun {
+    pub(crate) fn promote(&mut self) -> CoreResult<()> {
+        if let Some(staging) = &self.staging {
+            require(
+                read_strict_json_file(&staging.path.join("config.json"))?["run"] == self.run,
+                "Reservation changed",
+            )?;
+            promote_staged_snapshot(&staging.path, &self.dir)?;
+            self.staging = None;
+        }
+        Ok(())
+    }
+
     pub fn reservation(&self) -> &Value {
         &self.run
     }
@@ -1370,6 +1799,17 @@ impl PreparedRun {
                 )?;
             }
             if kind == "lean" {
+                if self
+                    .toolchain
+                    .as_ref()
+                    .is_some_and(|i| i.get("project_digest").is_some())
+                {
+                    let lean = resolve_program("lean", &self.environment["PATH"], &self.root)?;
+                    require(
+                        self.pins.contains_key(&lean) && lean.parent() == program.parent(),
+                        "The reviewed Lean installation must pin both Lake and Lean",
+                    )?;
+                }
                 validate_toolchain(
                     self.toolchain.as_ref().unwrap_or(&Value::Null),
                     &spec["toolchain_inventory_digest"],
@@ -1384,16 +1824,181 @@ impl PreparedRun {
     }
 }
 
+struct StagedSnapshot {
+    path: PathBuf,
+    // An exclusive lease distinguishes a concurrent preparer from a crash.
+    _lease: fs::File,
+}
+
+fn staging_identity(path: &Path) -> CoreResult<&str> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let (id, nonce) = name
+        .strip_prefix(".staging-")
+        .and_then(|s| s.rsplit_once('-'))
+        .ok_or_else(|| CoreError::Validation("Invalid staging name".into()))?;
+    validate_slug(id)?;
+    require(
+        nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid staging nonce",
+    )?;
+    super::ensure_confined_real_dir(path, "staged snapshot")?;
+    let intent = read_strict_json_file(&path.join("staging.json"))?;
+    require(
+        intent == json!({"schema_version":1,"run_id":id,"nonce":nonce}),
+        "Mismatched staging intent",
+    )?;
+    for entry in fs::read_dir(path).map_err(|e| CoreError::format_io(path, e))? {
+        let entry = entry.map_err(|e| CoreError::format_io(path, e))?;
+        let kind = entry
+            .file_type()
+            .map_err(|e| CoreError::format_io(path, e))?;
+        let safe = match entry.file_name().to_str() {
+            Some("input" | "output" | "build") => kind.is_dir(),
+            Some("staging.json" | "manifest.json" | "config.json" | "stage.lock") => kind.is_file(),
+            _ => false,
+        };
+        require(safe, "Unexpected execution evidence in staging")?;
+    }
+    let output = path.join("output");
+    if output.exists() {
+        require(
+            fs::read_dir(&output)
+                .map_err(|e| CoreError::format_io(&output, e))?
+                .next()
+                .is_none(),
+            "Unexpected output in staging",
+        )?;
+    }
+    Ok(id)
+}
+
+fn check_runs_dir(runs: &Path) -> CoreResult<()> {
+    require(
+        runs.ends_with(".search/runs"),
+        "Expected the controller runs directory",
+    )?;
+    let parent = runs
+        .parent()
+        .ok_or_else(|| CoreError::Validation("Missing search directory".into()))?;
+    super::ensure_confined_real_dir(parent, "search directory")?;
+    super::ensure_confined_real_dir(runs, "runs directory")
+}
+
+/// Call under the controller writer lock. Only a recognized, idle staging
+/// intent with no launch or receipt files can be removed.
+pub(crate) fn cleanup_orphan_staging_dirs(runs_dir: &Path) -> CoreResult<Vec<String>> {
+    check_runs_dir(runs_dir)?;
+    let mut removed = Vec::new();
+    for entry in fs::read_dir(runs_dir).map_err(|e| CoreError::format_io(runs_dir, e))? {
+        let entry = entry.map_err(|e| CoreError::format_io(runs_dir, e))?;
+        let path = entry.path();
+        let Some(name) = entry
+            .file_name()
+            .into_string()
+            .ok()
+            .filter(|n| n.starts_with(".staging-"))
+        else {
+            continue;
+        };
+        if staging_identity(&path).is_err() {
+            continue;
+        }
+        let Ok(lease) = fs::OpenOptions::new()
+            .write(true)
+            .open(path.join("stage.lock"))
+        else {
+            continue;
+        };
+        if lease.try_lock().is_err() || staging_identity(&path).is_err() {
+            continue;
+        }
+        fs::remove_dir_all(&path).map_err(|e| CoreError::format_io(&path, e))?;
+        removed.push(name);
+    }
+    removed.sort();
+    Ok(removed)
+}
+
+fn staging_manifest(dir: &Path) -> CoreResult<Value> {
+    let mut entries = Vec::new();
+    for name in ["input", "build"] {
+        let root = dir.join(name);
+        for rel in collect_inventory(&root, Inventory::Output)?.0 {
+            let path = resolve_local(&root, &rel)?;
+            entries.push(json!({"path":format!("{name}/{rel}"),"digest":compute_file_hashes(&path)?.sha256_hex,"mode":read_mode(&path)?}));
+        }
+    }
+    Ok(
+        json!({"config_sha256":compute_file_hashes(&dir.join("config.json"))?.sha256_hex,"files":entries}),
+    )
+}
+
+fn require_absent(path: &Path) -> CoreResult<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CoreError::format_io(path, e)),
+        Ok(_) => Err(CoreError::Validation("Run directory already exists".into())),
+    }
+}
+
+/// Publish only after the controller has durably committed the reservation.
+pub(crate) fn promote_staged_snapshot(staging_dir: &Path, final_dir: &Path) -> CoreResult<()> {
+    let runs = final_dir
+        .parent()
+        .ok_or_else(|| CoreError::Validation("Missing runs directory".into()))?;
+    check_runs_dir(runs)?;
+    require(
+        staging_dir.parent() == Some(runs),
+        "Staging directory is not a sibling",
+    )?;
+    let id = staging_identity(staging_dir)?;
+    require(
+        final_dir == runs.join(id)
+            && read_strict_json_file(&staging_dir.join("config.json"))?["run"]["id"] == id
+            && read_strict_json_file(&staging_dir.join("manifest.json"))?
+                == staging_manifest(staging_dir)?,
+        "Staged run changed",
+    )?;
+    require_absent(final_dir)?;
+    fs::rename(staging_dir, final_dir).map_err(|e| CoreError::format_io(final_dir, e))?;
+    #[cfg(unix)]
+    fs::File::open(runs)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| CoreError::format_io(runs, e))?;
+    Ok(())
+}
+
 fn publish_snapshot(
     prepared: &PreparedRun,
     files: BTreeMap<String, FrozenFile>,
     inspection: Option<String>,
-) -> CoreResult<()> {
-    let dir = &prepared.dir;
+) -> CoreResult<StagedSnapshot> {
     ensure_private_dir(&prepared.root.join(".search"))?;
-    ensure_private_dir(&prepared.root.join(".search/runs"))?;
+    let runs = prepared.root.join(".search/runs");
+    ensure_private_dir(&runs)?;
+    require_absent(&prepared.dir)?;
+    cleanup_orphan_staging_dirs(&runs)?;
+    let id = read_text(&prepared.run["id"])?;
+    let mut nonce = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| CoreError::Validation("Cannot generate a staging nonce".into()))?;
+    let nonce = hex::encode(nonce);
+    let path = runs.join(format!(".staging-{id}-{nonce}"));
+    let dir = &path;
     fs::create_dir(dir).map_err(|e| CoreError::format_io(dir, e))?;
     ensure_private_dir(dir)?;
+    let lease =
+        fs::File::create_new(dir.join("stage.lock")).map_err(|e| CoreError::format_io(dir, e))?;
+    lease.lock().map_err(|e| CoreError::format_io(dir, e))?;
+    write_canonical_file(
+        &dir.join("staging.json"),
+        &json!({"schema_version":1,"run_id":id,"nonce":nonce}),
+        false,
+    )?;
     for name in ["input", "build", "output"] {
         ensure_private_dir(&dir.join(name))?;
     }
@@ -1429,7 +2034,12 @@ fn publish_snapshot(
         &json!({"run":prepared.run,"inputs":prepared.manifest,"toolchain_inventory":prepared.toolchain}),
         false,
     )?;
-    Ok(())
+    prepared.verify_files(dir, true)?;
+    write_canonical_file(&dir.join("manifest.json"), &staging_manifest(dir)?, false)?;
+    Ok(StagedSnapshot {
+        path,
+        _lease: lease,
+    })
 }
 
 pub fn validate_run_spec_and_prepare_snapshot(
@@ -1438,9 +2048,37 @@ pub fn validate_run_spec_and_prepare_snapshot(
     spec: &Value,
     run_id: &str,
 ) -> CoreResult<PreparedRun> {
+    validate_run_spec_and_prepare_snapshot_verified(
+        attack_root,
+        node,
+        spec,
+        run_id,
+        &unverified(attack_root),
+    )
+}
+
+pub(crate) fn validate_run_spec_and_prepare_snapshot_verified(
+    attack_root: &Path,
+    node: &Value,
+    spec: &Value,
+    run_id: &str,
+    authority: &ProspectiveReviewContext<'_>,
+) -> CoreResult<PreparedRun> {
     validate_slug(run_id)?;
+    if node.get("historical_document_digest").is_some() {
+        let reservation = read_text(&node["reservation_id"])?;
+        require(
+            !read_strings(&node["historical_reserved_move_ids"])?.contains(reservation)
+                && !read_strings(&node["historical_run_ids"])?.contains(run_id),
+            "Historical continuation requires a new reservation and run",
+        )?;
+    }
     let kind = validate_run_fields(spec)?;
-    let (p, c) = validate_run_admission(node, spec, kind)?;
+    require(
+        resolve_root(attack_root)? == resolve_root(authority.base_root)?,
+        "Run review workspace changed",
+    )?;
+    let (p, c, standing) = validate_run_admission(node, spec, kind, authority)?;
     let root = resolve_root(attack_root)?;
     let slug = read_text(node.get("attack_slug").unwrap_or(&node["slug"]))?;
     validate_slug(slug)?;
@@ -1474,9 +2112,8 @@ pub fn validate_run_spec_and_prepare_snapshot(
         .or_else(|| p.get("foundation"))
         .filter(|f| !f.is_null())
     {
-        validate_foundation(f, node)?;
         manifest["schema_version"] = json!(2);
-        manifest["foundation"] = f.clone();
+        manifest["foundation"] = verify_foundation_against_store(f, node, authority)?;
     } else {
         require(
             p["role"] != "verification" && node["role"] != "verification",
@@ -1484,7 +2121,36 @@ pub fn validate_run_spec_and_prepare_snapshot(
         )?;
     }
     let pins = collect_external_bindings(&root, spec)?;
+    let toolchain = if kind == "lean" {
+        let inventory = if node["toolchain_inventory"].is_null() {
+            match resolve_live_lean_toolchain_inventory(&root, slug) {
+                Ok(inventory) if inventory["root"] == json!(root.join(&step)) => inventory,
+                _ => project_inventory(&resolve_local(&root, &step)?)?,
+            }
+        } else {
+            node["toolchain_inventory"].clone()
+        };
+        if inventory.get("project_digest").is_some() {
+            require(
+                inventory["root"] == json!(root.join(&step)),
+                "Wrong Lean project",
+            )?;
+            for item in read_list(&inventory["files"])? {
+                let path = format!("{step}/{}", read_text(&item["path"])?);
+                require(
+                    files
+                        .get(&path)
+                        .is_some_and(|file| compute_sha256_hex(&file.bytes) == item["digest"]),
+                    "Toolchain metadata is not frozen",
+                )?;
+            }
+        }
+        Some(inventory)
+    } else {
+        None
+    };
     let mut prepared = PreparedRun {
+        staging: None,
         root,
         dir,
         step,
@@ -1493,11 +2159,7 @@ pub fn validate_run_spec_and_prepare_snapshot(
         environment,
         pins,
         commands: Vec::new(),
-        toolchain: if kind == "lean" {
-            Some(node["toolchain_inventory"].clone())
-        } else {
-            None
-        },
+        toolchain,
     };
     let inspection = prepared.prepare_commands(spec, &files)?;
     let mut token = [0u8; 32];
@@ -1527,7 +2189,13 @@ pub fn validate_run_spec_and_prepare_snapshot(
         "requested_type_digest":spec["requested_type"].as_str().map(|s|compute_sha256_hex(s.as_bytes())),
         "toolchain_digest":toolchain_digest,"toolchain_inventory_digest":spec["toolchain_inventory_digest"],
         "inspection_source_digest":spec["inspection_source_digest"],"publication_prestate":[],"input_modes":modes});
-    publish_snapshot(&prepared, files, inspection)?;
+    if let Some(inventory) = &prepared.toolchain {
+        bind_lean_inventory(&mut prepared.run, inventory)?;
+    }
+    if !standing.is_null() {
+        prepared.run["input_review_standing"] = standing;
+    }
+    prepared.staging = Some(publish_snapshot(&prepared, files, inspection)?);
     Ok(prepared)
 }
 
@@ -1538,10 +2206,14 @@ impl PreparedRun {
             &format!(".search/runs/{}", read_text(&self.run["id"])?),
             "run",
         )?;
+        require(dir == self.dir, "Run directory changed")?;
+        self.verify_files(&dir, pristine)
+    }
+
+    fn verify_files(&self, dir: &Path, pristine: bool) -> CoreResult<()> {
         require(
-            dir == self.dir
-                && read_strict_json_file(&dir.join("config.json"))?
-                    == json!({"run":self.run,"inputs":self.manifest,"toolchain_inventory":self.toolchain}),
+            read_strict_json_file(&dir.join("config.json"))?
+                == json!({"run":self.run,"inputs":self.manifest,"toolchain_inventory":self.toolchain}),
             "Run config changed",
         )?;
         for name in ["build", "input", "output"] {
@@ -1651,7 +2323,9 @@ fn build_sandbox_command(prepared: &PreparedRun, argv: &[String]) -> CoreResult<
         let raw = super::validate_macos_sandbox_literal_path(path, "dependency")?;
         profile.push_str(&format!("(allow file-read* (literal \"{raw}\"))\n"));
     }
-    if let Some(inventory) = &prepared.toolchain {
+    if let Some(inventory) = &prepared.toolchain
+        && inventory.get("project_digest").is_none()
+    {
         let raw = super::validate_macos_sandbox_literal_path(
             Path::new(read_text(&inventory["root"])?),
             "toolchain",
@@ -1682,7 +2356,9 @@ fn build_sandbox_command(prepared: &PreparedRun, argv: &[String]) -> CoreResult<
         .map(String::from),
     );
     let mut mounts = vec!["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"];
-    if let Some(inventory) = &prepared.toolchain {
+    if let Some(inventory) = &prepared.toolchain
+        && inventory.get("project_digest").is_none()
+    {
         mounts.push(read_text(&inventory["root"])?);
     }
     for path in mounts
@@ -1805,7 +2481,8 @@ fn wait_for_command(
     }
 }
 
-// The caller must hold the writer and common-store guards across release().
+// The callback performs its final boundary check while the controller guards
+// are held. The launcher alone owns the pipe and writes after they are dropped.
 type Release<'a> = dyn FnMut() -> CoreResult<()> + 'a;
 type Authorize<'a> = dyn FnMut(&Value, &Value, &mut Release<'_>) -> CoreResult<()> + 'a;
 
@@ -1861,24 +2538,29 @@ exec "$@""#,
             .stdin
             .take()
             .ok_or_else(|| CoreError::Validation("Missing launcher channel".into()))?;
-        let mut release = || {
-            require(!attempted, "Launch token already released")?;
+        let mut committed = false;
+        authorize(&prepared.run, &identity, &mut || {
+            require(!committed, "Duplicate launch authorization")?;
             prepared.verify_boundary(index == 0)?;
             require(Instant::now() < deadline, "Launch deadline elapsed")?;
-            write_canonical_file(
-                &dir.join("started.json"),
-                &json!({"token":token,"started_units":*started+1}),
-                false,
-            )?;
-            attempted = true;
-            gate.write_all(format!("{token}\n").as_bytes())
-                .and_then(|()| gate.flush())
-                .map_err(|e| CoreError::format_io(dir, e))?;
-            released = true;
-            *started += 1;
+            committed = true;
             Ok(())
-        };
-        authorize(&prepared.run, &identity, &mut release)
+        })?;
+        require(committed, "Launch ownership was not committed")?;
+        prepared.verify_boundary(index == 0)?;
+        require(Instant::now() < deadline, "Launch deadline elapsed")?;
+        write_canonical_file(
+            &dir.join("started.json"),
+            &json!({"token":token,"started_units":*started+1}),
+            false,
+        )?;
+        attempted = true;
+        gate.write_all(format!("{token}\n").as_bytes())
+            .and_then(|()| gate.flush())
+            .map_err(|e| CoreError::format_io(dir, e))?;
+        released = true;
+        *started += 1;
+        Ok::<(), CoreError>(())
     })();
     if handoff.is_err() || !released {
         let _ = child.kill();
@@ -1930,6 +2612,8 @@ fn execute_with_launcher(
     wrap: impl Fn(&PreparedRun, &[String]) -> CoreResult<Vec<String>>,
     mut authorize: impl FnMut(&Value, &Value, &mut Release<'_>) -> CoreResult<()>,
 ) -> CoreResult<RunExecutionReceipt> {
+    let mut prepared = prepared;
+    prepared.promote()?;
     let dir = &prepared.dir;
     let run = &prepared.run;
     let run_id = read_text(&run["id"])?;
@@ -2062,13 +2746,76 @@ pub fn execute_prepared_run(prepared: PreparedRun) -> CoreResult<RunExecutionRec
 
 pub fn execute_controlled_run(
     prepared: PreparedRun,
-    authorize: impl FnMut(&Value, &Value, &mut Release<'_>) -> CoreResult<()>,
+    mut authorize: impl FnMut(&Value, &Value, &mut Release<'_>) -> CoreResult<()>,
 ) -> CoreResult<Value> {
-    Ok(json!(execute_with_launcher(
+    execute_controlled_run_with_settlement(
+        prepared,
+        |run, identity, commit| {
+            authorize(run, identity, commit)?;
+            Ok(read_text(&run["token"])?.into())
+        },
+        |_| Ok(()),
+    )
+}
+
+/// Enter with no controller lock. The first callback acquires the writer and
+/// pinned store guards, calls the boundary check and durably commits ownership.
+/// It drops its guards on return. The last callback reacquires the writer,
+/// reloads the reservation and commits settlement from the durable receipt.
+pub(crate) fn execute_controlled_run_with_settlement(
+    prepared: PreparedRun,
+    mut authorize: impl FnMut(&Value, &Value, &mut Release<'_>) -> CoreResult<String>,
+    settle: impl FnOnce(&Value) -> CoreResult<()>,
+) -> CoreResult<Value> {
+    let receipt = json!(execute_with_launcher(
         prepared,
         build_sandbox_command,
-        authorize
-    )?))
+        |run, identity, check| {
+            let token = authorize(run, identity, check)?;
+            require(
+                run["token"] == token && identity["token"] == token,
+                "Launch ownership changed",
+            )
+        }
+    )?);
+    settle(&receipt)?;
+    Ok(receipt)
+}
+
+/// Compute the replacement total for either a native or a historical receipt.
+/// The controller still audits terminal evidence before committing the total.
+pub(crate) fn settled_run_usage(used: u64, pending: &Value, receipt: &Value) -> CoreResult<u64> {
+    let reservation = pending.get("reservation").unwrap_or(pending);
+    let units = read_positive(&reservation["reserved_units"])?;
+    let charged = read_count(&receipt["charged_units"])?;
+    let previous = match read_text(&pending["status"])? {
+        "reserved" | "launched" => 0,
+        "indeterminate" if receipt["status"] == "terminal" && pending["charged_units"] == units => {
+            units
+        }
+        _ => {
+            return Err(CoreError::Validation(
+                "Duplicate or conflicting settlement".into(),
+            ));
+        }
+    };
+    require(
+        read_run_id(receipt)? == read_text(&reservation["id"])?
+            && read_run_id(pending)? == read_run_id(receipt)?
+            && pending
+                .get("token")
+                .is_none_or(|t| t == &reservation["token"])
+            && read_text(&reservation["token"])? == read_text(&receipt["token"])?
+            && pending.get("reservation") == receipt.get("reservation")
+            && charged <= units
+            && ((receipt["status"] == "terminal"
+                && read_count(&receipt["started_units"])? <= charged)
+                || (receipt["status"] == "indeterminate" && charged == units)),
+        "Receipt does not match its reservation",
+    )?;
+    used.checked_sub(previous)
+        .and_then(|n| n.checked_add(charged))
+        .ok_or_else(|| CoreError::Validation("Invalid run accounting".into()))
 }
 
 fn read_run_id(run: &Value) -> CoreResult<&str> {
@@ -2337,6 +3084,10 @@ pub struct HistoricalPythonSummary {
     pub reserved_runs: u64,
     pub proposals: BTreeMap<String, Value>,
     pub runs: BTreeMap<String, Value>,
+    pub acceptances: BTreeMap<String, Value>,
+    pub invalidated_acceptance_ids: BTreeSet<String>,
+    pub invalidated_route_ids: BTreeSet<String>,
+    pub closure_acceptance_ids: BTreeSet<String>,
     pub operations: Vec<Value>,
     pub effects: Vec<Value>,
 }
@@ -2403,6 +3154,78 @@ const COMMAND_OPERATIONS: &[(&str, &str)] = &[
         "journal_acknowledged node_facts_recorded run_finished native_acknowledged",
     ),
 ];
+
+fn historical_routes(record: &Value) -> CoreResult<BTreeSet<&str>> {
+    let mut routes = BTreeSet::new();
+    if let Some(route) = record["route_id"].as_str() {
+        routes.insert(route);
+    }
+    if let Some(list) = record.get("route_bindings") {
+        for binding in read_list(list)? {
+            routes.insert(read_text(&binding["route_id"])?);
+        }
+    }
+    Ok(routes)
+}
+
+impl HistoricalPythonSummary {
+    fn invalidate_evidence(&mut self, payload: &Value) -> CoreResult<()> {
+        let mut ids = BTreeSet::new();
+        let mut routes = BTreeSet::new();
+        for (field, values) in [("acceptance", &mut ids), ("route", &mut routes)] {
+            if let Some(value) = payload.get(format!("{field}_id")) {
+                values.insert(read_text(value)?);
+            }
+            for prefix in ["", "invalidated_"] {
+                if let Some(list) = payload.get(format!("{prefix}{field}_ids")) {
+                    values.extend(read_strings(list)?);
+                }
+            }
+        }
+        let mut uncertain = ids.is_empty() && routes.is_empty()
+            || ids.iter().any(|id| !self.acceptances.contains_key(*id));
+        self.invalidated_acceptance_ids
+            .extend(ids.into_iter().map(String::from));
+        // Historical dependencies precede their consumers. Walk the original
+        // acceptance order so one pass also invalidates indirect consumers.
+        self.invalidated_route_ids
+            .extend(routes.iter().copied().map(String::from));
+        for index in 1..=self.acceptances.len() {
+            let id = format!("acceptance-{index:06}");
+            let record = &self.acceptances[&id];
+            let dependencies = read_strings(&record["dependency_ids"])?;
+            let mut invalid = self.invalidated_acceptance_ids.contains(&id)
+                || dependencies
+                    .iter()
+                    .any(|dep| self.invalidated_acceptance_ids.contains(*dep));
+            let bindings = historical_routes(record)?;
+            for route in &bindings {
+                routes.remove(route);
+                invalid |= self.invalidated_route_ids.contains(*route);
+            }
+            if invalid {
+                self.invalidated_acceptance_ids.insert(id);
+                self.invalidated_route_ids
+                    .extend(bindings.into_iter().map(String::from));
+            }
+        }
+        uncertain |= !routes.is_empty() || payload["closure_invalidated"] == true;
+        if uncertain {
+            self.invalidated_acceptance_ids
+                .extend(self.closure_acceptance_ids.iter().cloned());
+        }
+        if matches!(self.proof_status.as_str(), "proved" | "disproved")
+            && (uncertain
+                || self.closure_acceptance_ids.is_empty()
+                || !self
+                    .closure_acceptance_ids
+                    .is_disjoint(&self.invalidated_acceptance_ids))
+        {
+            self.proof_status = "invalidated".into();
+        }
+        Ok(())
+    }
+}
 
 fn decode_operation(
     summary: &mut HistoricalPythonSummary,
@@ -2494,14 +3317,9 @@ fn decode_operation(
                 r["identity"] = p["identity"].clone();
             } else {
                 let units = read_positive(&r["reserved_units"])?;
-                let charged = read_count(&p["charged_units"])?;
-                let previous = r["charged_units"].as_u64().unwrap_or_default();
+                let used = settled_run_usage(summary.used_runs, r, p)?;
                 require(
-                    charged >= previous
-                        && charged <= units
-                        && read_count(&p["started_units"])? <= charged
-                        && (p["status"] == "terminal"
-                            || (p["status"] == "indeterminate" && units == charged)),
+                    read_count(&p["started_units"])? <= read_count(&p["charged_units"])?,
                     "Invalid historical charge",
                 )?;
                 if !p["result_digest"].is_null() {
@@ -2510,7 +3328,7 @@ fn decode_operation(
                 if r["status"] != "indeterminate" {
                     summary.reserved_runs -= units;
                 }
-                summary.used_runs += charged - previous;
+                summary.used_runs = used;
                 for (key, value) in require_obj(p, "receipt")? {
                     if key != "run_id" && key != "token" {
                         r[key] = value.clone();
@@ -2518,8 +3336,41 @@ fn decode_operation(
                 }
             }
         }
+        "result_accepted" => {
+            let id = format!("acceptance-{:06}", summary.acceptances.len() + 1);
+            let record = &p["acceptance"];
+            if historical_routes(record)?
+                .iter()
+                .any(|rid| summary.invalidated_route_ids.contains(*rid))
+                || read_strings(&record["dependency_ids"])?.iter().any(|dep| {
+                    !summary.acceptances.contains_key(*dep)
+                        || summary.invalidated_acceptance_ids.contains(*dep)
+                })
+            {
+                summary.invalidated_acceptance_ids.insert(id.clone());
+            }
+            summary.acceptances.insert(id, record.clone());
+        }
+        "evidence_invalidated" => summary.invalidate_evidence(p)?,
         "objective_completed" => {
-            summary.proof_status = match read_text(&p["closure"]["subject"]["outcome"])? {
+            let closure = &p["closure"];
+            let ids = closure["subject"]
+                .get("acceptance_ids")
+                .or_else(|| closure["audit"].get("acceptance_ids"))
+                .map(read_strings)
+                .transpose()?
+                .unwrap_or_default();
+            let valid = !ids.is_empty()
+                && ids.iter().all(|id| {
+                    summary.acceptances.contains_key(*id)
+                        && !summary.invalidated_acceptance_ids.contains(*id)
+                })
+                && closure["audit"]
+                    .get("acceptance_ids")
+                    .is_none_or(|audit| read_strings(audit).is_ok_and(|a| a == ids));
+            summary.closure_acceptance_ids = ids.into_iter().map(String::from).collect();
+            summary.proof_status = match read_text(&closure["subject"]["outcome"])? {
+                "proof" | "counterexample" if !valid => "invalidated",
                 "proof" => "proved",
                 "counterexample" => "disproved",
                 _ => return Err(CoreError::Validation("Unknown closure outcome".into())),
@@ -2530,6 +3381,156 @@ fn decode_operation(
     }
     summary.operations.push(op.clone());
     Ok(())
+}
+
+/// Materialize the reviewed admission, retaining the complete historical
+/// journal projection. A separate amendment and a new move authorize execution.
+pub(crate) fn validate_and_apply_historical_migration(
+    tree: &Value,
+    spec: &Value,
+    authority: &ProspectiveReviewContext<'_>,
+) -> CoreResult<Value> {
+    validate_fields(spec, "subject review inputs")?;
+    let history = decode_historical_python_tree(tree)?
+        .ok_or_else(|| CoreError::Validation("Expected a historical Python tree".into()))?;
+    let subject = &spec["subject"];
+    validate_fields(subject, "proposal_id proposal_digest snapshot_digest claim")?;
+    let pid = read_text(&subject["proposal_id"])?;
+    let proposal = history
+        .proposals
+        .get(pid)
+        .ok_or_else(|| CoreError::Validation("Missing historical proposal".into()))?;
+    let p = &proposal["record"];
+    let claim_digest = compute_canonical_digest(&p["claim"])?;
+    require(
+        authority.current["context"]["objective_id"] == history.objective_id
+            && authority.current["context"]["contract_digest"] == history.contract_digest
+            && subject["snapshot_digest"] == history.document_digest
+            && subject["proposal_digest"] == proposal["digest"]
+            && subject["claim"] == p["claim"]
+            && p["schema_version"] == 1
+            && p["computation"].is_null()
+            && is_finite_task(&p["task"])
+            && history.runs.values().all(|run| run["status"] == "terminal"),
+        "Historical proposal, objective or settlement mismatch",
+    )?;
+    validate_slug(read_text(&p["attack_slug"])?)?;
+    validate_result_review(&spec["review"], subject, &claim_digest, [&p["author"]])?;
+    let standing = authority.verify("result", subject, &spec["review"], Some(&spec["inputs"]))?;
+    let mut admitted = BTreeMap::new();
+    let mut account_by_node = BTreeMap::new();
+    let mut accounts = BTreeMap::new();
+    let mut moves = BTreeMap::new();
+    let mut reviewed = false;
+    let mut selected = None;
+    for op in &history.operations {
+        let payload = &op["payload"];
+        match read_text(&op["kind"])? {
+            "review_recorded" if payload["proposal_id"] == pid => {
+                let r = &payload["review"];
+                reviewed = r["subject_digest"] == proposal["digest"]
+                    && r["decision"] == "approve"
+                    && r["claim_digest"] == claim_digest;
+            }
+            "proposal_admitted" => {
+                let id = format!("node-{:06}", admitted.len() + 1);
+                let original = read_text(&payload["proposal_id"])?;
+                let record = history
+                    .proposals
+                    .get(original)
+                    .ok_or_else(|| CoreError::Validation("Unknown historical admission".into()))?;
+                if original == pid {
+                    require(
+                        reviewed && selected.is_none(),
+                        "Missing or duplicate historical admission",
+                    )?;
+                    selected = Some(id.clone());
+                }
+                admitted.insert(id, &record["record"]);
+            }
+            "move_reserved" => {
+                let mv = &payload["reservation"];
+                let node_id = read_text(&mv["node_id"])?;
+                let account_id = read_text(&mv["account_id"])?;
+                let original = admitted
+                    .get(node_id)
+                    .ok_or_else(|| CoreError::Validation("Unknown move owner".into()))?;
+                require(
+                    account_by_node
+                        .insert(node_id, account_id)
+                        .is_none_or(|old| old == account_id)
+                        && (original["budget"]["account_id"].is_null()
+                            || original["budget"]["account_id"] == account_id),
+                    "Historical account changed",
+                )?;
+                let account = accounts.entry(account_id).or_insert_with(||json!({"id":account_id,"limits":original["limits"],
+                    "used_moves":0,"reserved_moves":0,"used_runs":0,"reserved_runs":0,"lineage_owner":account_id}));
+                require(
+                    account["limits"] == original["limits"],
+                    "Ambiguous historical account limits",
+                )?;
+                account["reserved_moves"] = json!(read_count(&account["reserved_moves"])? + 1);
+                require(
+                    moves.insert(read_text(&mv["id"])?, mv).is_none(),
+                    "Repeated historical move",
+                )?;
+            }
+            "journal_acknowledged" => {
+                let mv = moves
+                    .get(read_text(&payload["reservation_id"])?)
+                    .ok_or_else(|| {
+                        CoreError::Validation("Missing historical reservation".into())
+                    })?;
+                let account = accounts
+                    .get_mut(read_text(&mv["account_id"])?)
+                    .ok_or_else(|| CoreError::Validation("Missing move account".into()))?;
+                account["reserved_moves"] = json!(read_positive(&account["reserved_moves"])? - 1);
+                account["used_moves"] = json!(read_count(&account["used_moves"])? + 1);
+            }
+            _ => {}
+        }
+    }
+    for run in history.runs.values() {
+        let mv = moves
+            .get(read_text(&run["reservation_id"])?)
+            .ok_or_else(|| CoreError::Validation("Missing historical move".into()))?;
+        require(
+            mv["node_id"] == run["node_id"] && mv["account_id"] == run["account_id"],
+            "Run owner changed",
+        )?;
+        let account = accounts
+            .get_mut(read_text(&run["account_id"])?)
+            .ok_or_else(|| CoreError::Validation("Missing run account".into()))?;
+        account["used_runs"] =
+            json!(read_count(&account["used_runs"])? + read_count(&run["charged_units"])?);
+    }
+    let id = selected.ok_or_else(|| CoreError::Validation("Proposal was never admitted".into()))?;
+    require(
+        !history.operations.iter().any(|op| {
+            (op["payload"]["node_id"] == id || op["payload"]["subject"]["node_id"] == id)
+                && matches!(
+                    op["kind"].as_str(),
+                    Some("computation_amended" | "node_retreated")
+                )
+        }),
+        "Historical node is ineligible",
+    )?;
+    let account_id = account_by_node
+        .get(id.as_str())
+        .ok_or_else(|| CoreError::Validation("No historical account binding".into()))?;
+    let account = &accounts[account_id];
+    let remaining = read_positive(&account["limits"]["max_runs"])?
+        .checked_sub(read_count(&account["used_runs"])?)
+        .ok_or_else(|| CoreError::Validation("Historical run budget exceeded".into()))?;
+    let node = json!({"id":id,"status":"admitted","admission":p,"proposal_id":pid,"proposal_digest":proposal["digest"],
+        "claim":p["claim"],"claim_digest":claim_digest,"slug":p["attack_slug"],"obligation_id":p["target_obligation"],
+        "account_id":account_id,"remaining_runs":remaining,"historical_usage":"known","historical_document_digest":history.document_digest,
+        "historical_reserved_move_ids":moves.keys().collect::<Vec<_>>(),"historical_run_ids":history.runs.keys().collect::<Vec<_>>(),
+        "basis_context":{"contract":tree["contract"],"objective_id":history.objective_id}});
+    Ok(
+        json!({"node":node,"accounts":accounts,"history":history,"subject":subject,"review":spec["review"],
+        "review_standing":standing,"execution_credit":false,"acceptance_credit":false}),
+    )
 }
 
 pub fn decode_historical_python_tree(doc: &Value) -> CoreResult<Option<HistoricalPythonSummary>> {
@@ -2620,6 +3621,30 @@ mod tests {
     use std::error::Error;
 
     type TestResult = Result<(), Box<dyn Error>>;
+    use super::super::reassessment::{
+        StrategyContextSummary, TestVerifier, build_strategy_context_data,
+    };
+
+    fn review_context(node: &Value) -> CoreResult<Value> {
+        build_strategy_context_data(&StrategyContextSummary {
+            objective_id: "objective".into(),
+            contract_digest: "d".repeat(64),
+            nodes: BTreeMap::from([(read_text(&node["id"])?.into(), node.clone())]),
+            ..Default::default()
+        })
+    }
+
+    fn authority<'a>(
+        root: &'a Path,
+        current: &'a Value,
+        verifier: &'a TestVerifier,
+    ) -> ProspectiveReviewContext<'a> {
+        ProspectiveReviewContext {
+            base_root: root,
+            current,
+            verifier,
+        }
+    }
 
     fn make_contract() -> Value {
         json!({"schema_version":1,"domain":{"kind":"case_ids","case_ids":["a"]},
@@ -2636,7 +3661,7 @@ mod tests {
             "scope":make_contract()["domain"]});
         let task = json!({"kind":"finite_proof","purpose":"check","input_domain":"all"});
         let admission = json!({"schema_version":1,"task":task,"claim":claim,"role":"research","category":"main",
-            "limits":{"timeout_seconds":4,"workers":1,"max_runs":4},"author":{"source":"host","actor_id":"a","attestation_id":"a1"},
+            "studies":{"strategies":[]},"limits":{"timeout_seconds":4,"workers":1,"max_runs":4},"author":{"source":"host","actor_id":"a","attestation_id":"a1"},
             "contribution":{"necessity":{"obligation_id":"o","stopping_condition":"done","outcomes":[
                 {"outcome":"yes","next_action":"check"},{"outcome":"no","next_action":"revise"}]}}});
         Ok(
@@ -2650,7 +3675,7 @@ mod tests {
     fn make_review(subject: &Value, claim: &Value) -> CoreResult<Value> {
         Ok(
             json!({"subject_digest":compute_canonical_digest(subject)?,"decision":"approve",
-            "claim_digest":compute_canonical_digest(claim)?,"reviewer":{"source":"host","actor_id":"b","attestation_id":"b1"},
+            "claim_digest":compute_canonical_digest(claim)?,"reviewer":{"source":"host","actor_id":"b","attestation_id":"review-assignment:b1"},
             "findings":{"statement":"checked","assumptions":"checked","scope":"checked","dependencies":"checked","policy":"checked"}}),
         )
     }
@@ -2744,7 +3769,33 @@ mod tests {
                 spec["review"]["reviewer"]["attestation_id"] = bad;
             }
             if field == "none" {
-                let event = validate_and_apply_amend_computation(&node, &spec, &p, &mut records)?;
+                assert!(
+                    validate_and_apply_amend_computation(&node, &spec, &p, &mut records).is_err()
+                );
+                let current = review_context(&node)?;
+                let stale = TestVerifier {
+                    packet: Some(json!("a".repeat(64))),
+                    ..Default::default()
+                };
+                assert!(
+                    validate_and_apply_amend_computation_verified(
+                        &node,
+                        &spec,
+                        &p,
+                        &mut records,
+                        &authority(Path::new("."), &current, &stale)
+                    )
+                    .is_err()
+                );
+                assert!(records.is_empty());
+                let event = validate_and_apply_amend_computation_verified(
+                    &node,
+                    &spec,
+                    &p,
+                    &mut records,
+                    &authority(Path::new("."), &current, &TestVerifier::default()),
+                )?;
+                assert_eq!(event["review_standing"]["standing"], "verified_assignment");
                 assert_eq!(event["subject"], subject);
                 assert!(validate_amend_computation_spec(&node, &spec, &p, &records).is_err());
             } else {
@@ -2766,7 +3817,53 @@ mod tests {
                 "revision":2,"profile":"research","snapshot_digest":"b".repeat(64),"preparation_digest":"c".repeat(64),"claim_binding":null}});
         let spec =
             json!({"subject":subject,"review":make_review(&subject,&node["claim"])?,"inputs":[]});
-        let event = validate_amend_foundation_spec(&node, &spec, Some(&prior))?;
+        let mut node = node;
+        node["admission"]["foundation"] = prior.clone();
+        let mut records = BTreeMap::new();
+        let mut selected = BTreeMap::new();
+        assert!(
+            validate_and_apply_amend_foundation(&node, &spec, &mut records, &mut selected).is_err()
+        );
+        let current = review_context(&node)?;
+        for key in [
+            "snapshot_digest",
+            "preparation_digest",
+            "revision",
+            "workspace",
+        ] {
+            let mut store = subject["foundation"].clone();
+            store[key] = json!("e".repeat(64));
+            let verifier = TestVerifier {
+                foundation: Some(store),
+                ..Default::default()
+            };
+            assert!(
+                validate_and_apply_amend_foundation_verified(
+                    &node,
+                    &spec,
+                    &mut records,
+                    &mut selected,
+                    &authority(Path::new("."), &current, &verifier)
+                )
+                .is_err()
+            );
+        }
+        assert!(records.is_empty() && selected.is_empty());
+        let verifier = TestVerifier {
+            foundation: Some(subject["foundation"].clone()),
+            ..Default::default()
+        };
+        let event = validate_and_apply_amend_foundation_verified(
+            &node,
+            &spec,
+            &mut records,
+            &mut selected,
+            &authority(Path::new("."), &current, &verifier),
+        )?;
+        assert_eq!(
+            event["verified_foundation"]["snapshot_digest"],
+            subject["foundation"]["snapshot_digest"]
+        );
         assert_eq!(
             event["subject"]["previous_snapshot_digest"],
             prior["snapshot_digest"]
@@ -2795,7 +3892,22 @@ mod tests {
         m["review"] = make_review(&m, &m["claim"])?;
         m["verification"] = Value::Null;
         let mut spec = json!({"mappings":[m],"inputs":[]});
-        let record = validate_adopt_spec(&spec, root)?;
+        let mut imports = BTreeMap::new();
+        assert!(validate_and_apply_adopt(&spec, root, &mut imports).is_err());
+        let record = validate_and_apply_adopt_verified(
+            &spec,
+            root,
+            &mut imports,
+            &authority(
+                root,
+                &review_context(&make_node()?)?,
+                &TestVerifier::default(),
+            ),
+        )?;
+        assert_eq!(
+            imports["sample"]["observation"]["review_standing"]["standing"],
+            "verified_assignment"
+        );
         assert!(record["mappings"][0]["usage"]["moves"].is_null());
         assert_eq!(record["mappings"][0]["usage"], m["usage"]);
         assert_eq!(record["execution_credit"], false);
@@ -3010,7 +4122,9 @@ mod tests {
         let root = temp.path();
         let spec = make_project(root, "exit 0")?;
         let node = make_node()?;
-        let prepared = validate_run_spec_and_prepare_snapshot(root, &node, &spec, "r")?;
+        let mut prepared = validate_run_spec_and_prepare_snapshot(root, &node, &spec, "r")?;
+        assert!(!root.join(".search/runs/r").exists());
+        prepared.promote()?;
         assert!(validate_run_spec_and_prepare_snapshot(root, &node, &spec, "r").is_err());
         let input = root.join(".search/runs/r/input/sample/deterministic/check/work.sh");
         assert_eq!(fs::read(&input)?, b"exit 0");
@@ -3020,6 +4134,49 @@ mod tests {
         assert_eq!(receipt.charged_units, 0);
         assert_eq!(receipt.termination, "never_started");
         assert_eq!(fs::read(input)?, b"exit 0");
+        Ok(())
+    }
+
+    #[test]
+    fn orphan_recovery_skips_active_staging_and_committed_runs() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let runs = root.join(".search/runs");
+        let spec = make_project(root, "exit 0")?;
+        let prepare =
+            || validate_run_spec_and_prepare_snapshot(root, &make_node()?, &spec, "run-000001");
+        let mut failed = prepare()?;
+        let orphan = failed
+            .staging
+            .as_ref()
+            .ok_or("Missing staging directory")?
+            .path
+            .clone();
+        assert!(cleanup_orphan_staging_dirs(&runs)?.is_empty());
+        fs::write(
+            orphan.join("build/sample/deterministic/check/work.sh"),
+            b"changed",
+        )?;
+        assert!(failed.promote().is_err());
+        drop(failed);
+        assert!(!runs.join("run-000001").exists());
+        assert_eq!(cleanup_orphan_staging_dirs(&runs)?.len(), 1);
+        assert!(!orphan.exists());
+        let mut retry = prepare()?;
+        retry.promote()?;
+        let receipt = runs.join("run-000001/terminal.json");
+        fs::write(&receipt, b"committed")?;
+        let suspicious = runs.join(".staging-run-000002-1234567890123456");
+        fs::create_dir(&suspicious)?;
+        fs::write(suspicious.join("started.json"), b"launched")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            runs.join("run-000001"),
+            runs.join(".staging-run-000003-1234567890123456"),
+        )?;
+        assert!(cleanup_orphan_staging_dirs(&runs)?.is_empty());
+        assert_eq!(fs::read(receipt)?, b"committed");
+        assert!(suspicious.join("started.json").exists());
         Ok(())
     }
 
@@ -3169,59 +4326,127 @@ printf changed > work.sh"#;
         Ok(())
     }
 
-    // The historical fixtures were removed from the release tree. In a full
-    // checkout exercise the original bytes, including both direct event orders.
-    #[cfg(unix)]
-    #[test]
-    fn decodes_original_python_release_fixtures_when_history_is_available() -> TestResult {
-        use std::io::Write;
-        let commit = "2d24109772ec1d860fab07838a372f2fa2238351";
-        if !Command::new("git")
-            .args(["cat-file", "-e", commit])
-            .output()
-            .is_ok_and(|r| r.status.success())
-        {
-            return Ok(());
+    const COMPLETED_RUN: &[u8] =
+        include_bytes!("../../tests/fixtures/historical/historical-v1-completed-run.json");
+    const RELEASE: &[u8] =
+        include_bytes!("../../tests/fixtures/historical/standalone-release-replay.json");
+    const DRAFT: &[u8] =
+        include_bytes!("../../tests/fixtures/historical/standalone-draft-replay.json");
+
+    fn historical_fixture(raw: &[u8]) -> Result<(Value, Value), Box<dyn Error>> {
+        let fixture: Value = serde_json::from_slice(raw)?;
+        let Some(encoded) = fixture["tree_base64"].as_str() else {
+            return Ok((
+                fixture["document"].clone(),
+                fixture["document_digest"].clone(),
+            ));
+        };
+        let mut bytes = Vec::new();
+        let mut bits = 0;
+        let mut buffer = 0u16;
+        for ch in encoded.trim_end_matches('=').bytes() {
+            let index = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+                .iter()
+                .position(|b| *b == ch)
+                .ok_or("Invalid fixture encoding")?;
+            buffer = (buffer << 6) | index as u16;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                bytes.push((buffer >> bits) as u8);
+            }
         }
-        for name in [
-            "historical-v1-completed-run",
-            "standalone-release-replay",
-            "standalone-draft-replay",
+        assert_eq!(bytes.len(), 12831);
+        assert_eq!(compute_sha256_hex(&bytes), fixture["tree_sha256"]);
+        Ok((
+            serde_json::from_slice(&bytes)?,
+            fixture["tree_sha256"].clone(),
+        ))
+    }
+
+    #[test]
+    fn historical_invalidation_revokes_direct_and_transitive_closure() -> TestResult {
+        for (extra, invalidation) in [
+            (false, json!({"acceptance_id":"acceptance-000001"})),
+            (true, json!({"acceptance_ids":["acceptance-000001"]})),
+            (true, json!({"route_id":"route-1"})),
+            (true, json!({"unknown":"untraceable"})),
         ] {
-            let path = format!("{commit}:skills/math-solver/harness/tests/fixtures/{name}.json");
-            let contents = Command::new("git").args(["show", &path]).output()?;
-            assert!(contents.status.success());
-            let fixture: Value = serde_json::from_slice(&contents.stdout)?;
-            let (tree, digest) = if let Some(encoded) = fixture["tree_base64"].as_str() {
-                let mut decoder = Command::new("base64")
-                    .arg(if cfg!(target_os = "macos") {
-                        "-D"
-                    } else {
-                        "-d"
-                    })
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .spawn()?;
-                decoder
-                    .stdin
-                    .take()
-                    .ok_or("No base64 input")?
-                    .write_all(encoded.as_bytes())?;
-                let decoded = decoder.wait_with_output()?;
-                assert!(decoded.status.success());
-                assert_eq!(decoded.stdout.len(), 12831);
-                assert_eq!(compute_sha256_hex(&decoded.stdout), fixture["tree_sha256"]);
-                (
-                    serde_json::from_slice(&decoded.stdout)?,
-                    &fixture["tree_sha256"],
-                )
-            } else {
-                (fixture["document"].clone(), &fixture["document_digest"])
-            };
+            let (mut tree, _) = historical_fixture(RELEASE)?;
+            let events = tree["events"].as_array_mut().ok_or("Missing events")?;
+            let mut completion = events.pop().ok_or("Missing completion")?;
+            if extra {
+                let mut next = events.last().ok_or("Missing acceptance")?.clone();
+                next["sequence"] = json!(11);
+                next["request_id"] = json!("second-acceptance");
+                let p = &mut next["payload"];
+                p["acceptance"]["dependency_ids"] = json!(["acceptance-000001"]);
+                p["acceptance"]["route_bindings"] = json!([{"route_id":"route-1"}]);
+                p["digest"] = json!(compute_canonical_digest(&p["acceptance"])?);
+                events.push(next);
+                completion["sequence"] = json!(12);
+                let p = &mut completion["payload"];
+                for field in ["subject", "audit"] {
+                    p["closure"][field]["acceptance_ids"] = json!(["acceptance-000002"]);
+                }
+                p["digest"] = json!(compute_canonical_digest(&p["closure"])?);
+            }
+            events.push(completion);
+            assert_eq!(
+                decode_historical_python_tree(&tree)?
+                    .ok_or("Missing projection")?
+                    .proof_status,
+                "proved"
+            );
+            let events = tree["events"].as_array_mut().ok_or("Missing events")?;
+            events.push(json!({"sequence":events.len()+1,"request_id":"invalidate","kind":"evidence_invalidated","payload":invalidation}));
+            assert_eq!(
+                decode_historical_python_tree(&tree)?
+                    .ok_or("Missing projection")?
+                    .proof_status,
+                "invalidated"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn historical_route_invalidation_survives_later_acceptance_and_completion() -> TestResult {
+        let (mut tree, _) = historical_fixture(RELEASE)?;
+        let events = tree["events"].as_array_mut().ok_or("Missing events")?;
+        let mut completion = events.pop().ok_or("Missing completion")?;
+        let mut accepted = events.pop().ok_or("Missing acceptance")?;
+        events.push(
+            json!({"sequence":10,"request_id":"audit","kind":"service_operation","payload":{
+            "command":"audit","target":null,"spec_digest":"b".repeat(64),"operations":[
+                {"kind":"evidence_invalidated","payload":{"route_id":"old-route"}}],"effects":[]}}),
+        );
+        accepted["sequence"] = json!(11);
+        accepted["payload"]["acceptance"]["route_bindings"] = json!([{"route_id":"old-route"}]);
+        accepted["payload"]["digest"] = json!(compute_canonical_digest(
+            &accepted["payload"]["acceptance"]
+        )?);
+        events.push(accepted);
+        completion["sequence"] = json!(12);
+        events.push(completion);
+        let history = decode_historical_python_tree(&tree)?.ok_or("Missing history")?;
+        assert_eq!(history.proof_status, "invalidated");
+        assert!(
+            history
+                .invalidated_acceptance_ids
+                .contains("acceptance-000001")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_committed_python_release_fixtures() -> TestResult {
+        for raw in [COMPLETED_RUN, RELEASE, DRAFT] {
+            let (tree, digest) = historical_fixture(raw)?;
             let summary =
                 decode_historical_python_tree(&tree)?.ok_or("Missing Python projection")?;
-            assert_eq!(digest, &summary.document_digest);
-            if name.starts_with("historical") {
+            assert_eq!(digest, summary.document_digest);
+            if raw == COMPLETED_RUN {
                 assert_eq!(
                     (summary.revision, summary.used_runs, summary.reserved_moves),
                     (10, 1, 1)
@@ -3248,7 +4473,17 @@ printf changed > work.sh"#;
                 json!({"node_id":"n","proposal_digest":node["proposal_digest"],"computation":c});
             let spec = json!({"proposal_digest":node["proposal_digest"],"computation":c,"inputs":[],
                 "review":make_review(&subject,&node["claim"])?});
-            validate_amend_computation_spec(node, &spec, &node["admission"], &BTreeMap::new())
+            validate_and_apply_amend_computation_verified(
+                node,
+                &spec,
+                &node["admission"],
+                &mut BTreeMap::new(),
+                &authority(
+                    Path::new("."),
+                    &review_context(node)?,
+                    &TestVerifier::default(),
+                ),
+            )
         };
         node["basis_context"] =
             json!({"contract":{"original_claim":{"scope":{"kind":"named","name":"all"}}}});
@@ -3300,7 +4535,22 @@ printf changed > work.sh"#;
         let mut bad = spec.clone();
         bad["environment"]["LANG"] = json!("C");
         assert!(validate_run_spec_and_prepare_snapshot(root.path(), &node, &bad, "r").is_err());
-        let prepared = validate_run_spec_and_prepare_snapshot(root.path(), &node, &spec, "r")?;
+        assert!(validate_run_spec_and_prepare_snapshot(root.path(), &node, &spec, "r").is_err());
+        let prepared = validate_run_spec_and_prepare_snapshot_verified(
+            root.path(),
+            &node,
+            &spec,
+            "r",
+            &authority(
+                root.path(),
+                &review_context(&node)?,
+                &TestVerifier::default(),
+            ),
+        )?;
+        assert_eq!(
+            prepared.reservation()["input_review_standing"]["standing"],
+            "verified_assignment"
+        );
         assert_eq!(
             prepared.reservation()["commands"],
             json!([[sh, "check.sh"]])
@@ -3313,34 +4563,195 @@ printf changed > work.sh"#;
 
     #[cfg(unix)]
     #[test]
-    fn denied_token_starts_nothing_and_uncertain_release_retains_reservation() -> TestResult {
-        for released in [false, true] {
+    fn controlled_run_waits_for_authorization_to_return_before_launch() -> TestResult {
+        for approved in [false, true] {
             let tmp = tempfile::tempdir()?;
             let spec = make_project(tmp.path(), "exit 0")?;
             let prepared =
                 validate_run_spec_and_prepare_snapshot(tmp.path(), &make_node()?, &spec, "r")?;
-            let receipt = execute_with_launcher(
-                prepared,
-                |_, argv| Ok(argv.to_vec()),
-                |_, _, release| {
-                    if released {
-                        release()?;
-                    }
-                    Err(CoreError::Validation("authorization interrupted".into()))
-                },
-            )?;
-            assert_eq!(receipt.started_units, u64::from(released));
-            assert_eq!(receipt.charged_units, u64::from(released));
-            assert_eq!(
-                receipt.status,
-                if released {
-                    "indeterminate"
-                } else {
-                    "terminal"
+            let mut called = false;
+            let receipt = execute_controlled_run(prepared, |run, identity, commit| {
+                called = true;
+                assert_eq!(run["token"], identity["token"]);
+                if approved {
+                    commit()?;
                 }
-            );
-            assert!(!receipt.proof_credit);
+                assert!(!tmp.path().join(".search/runs/r/started.json").exists());
+                Err(CoreError::Validation("authorization interrupted".into()))
+            })?;
+            assert!(called);
+            assert_eq!(receipt["started_units"], 0);
+            assert_eq!(receipt["charged_units"], 0);
+            assert_eq!(receipt["termination"], "never_started");
+            assert!(!tmp.path().join(".search/runs/r/started.json").exists());
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reviewed_historical_migration_preserves_usage_and_charges_one_new_run() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let (tree, digest) = historical_fixture(COMPLETED_RUN)?;
+        let history = decode_historical_python_tree(&tree)?.ok_or("Missing history")?;
+        let proposal = &history.proposals["proposal-000001"];
+        let p = &proposal["record"];
+        let subject = json!({"proposal_id":"proposal-000001","proposal_digest":proposal["digest"],
+            "snapshot_digest":digest,"claim":p["claim"]});
+        let migration =
+            json!({"subject":subject,"review":make_review(&subject,&p["claim"])?,"inputs":[]});
+        let ctx = build_strategy_context_data(&StrategyContextSummary {
+            objective_id: history.objective_id.clone(),
+            contract_digest: history.contract_digest.clone(),
+            ..Default::default()
+        })?;
+        let verifier = TestVerifier::default();
+        let auth = authority(root, &ctx, &verifier);
+        assert!(
+            validate_and_apply_historical_migration(&tree, &migration, &unverified(root)).is_err()
+        );
+        let migrated = validate_and_apply_historical_migration(&tree, &migration, &auth)?;
+        let mut node = migrated["node"].clone();
+        assert_eq!(
+            node["historical_reserved_move_ids"],
+            json!(["move-node-000001-1"])
+        );
+        assert_eq!(migrated["history"]["document_digest"], digest);
+        assert_eq!(
+            migrated["history"]["runs"]["run-000001"],
+            history.runs["run-000001"]
+        );
+        assert_eq!(migrated["accounts"]["account-000001"]["used_runs"], 1);
+        assert_eq!(node["remaining_runs"], 23);
+        assert_eq!(node["proposal_digest"], proposal["digest"]);
+        let mut computation = make_contract();
+        computation["basis"]["kind"] = json!("diagnostic");
+        let amendment = json!({"node_id":node["id"],"proposal_digest":node["proposal_digest"],"computation":computation});
+        let mut review = make_review(&amendment, &p["claim"])?;
+        review["reviewer"]["attestation_id"] = json!("review-assignment:new");
+        let spec = json!({"proposal_digest":proposal["digest"],"computation":computation,"review":review,"inputs":[]});
+        let job = make_project(root, "exit 0")?;
+        assert!(validate_run_spec_and_prepare_snapshot(root, &node, &job, "run-000002").is_err());
+        let mut current = StrategyContextSummary {
+            objective_id: history.objective_id,
+            contract_digest: history.contract_digest,
+            ..Default::default()
+        };
+        current.nodes.insert("node-000001".into(), node.clone());
+        let event = validate_and_apply_amend_computation_verified(
+            &node,
+            &spec,
+            proposal,
+            &mut BTreeMap::new(),
+            &authority(root, &build_strategy_context_data(&current)?, &verifier),
+        )?;
+        node["computation"] = event["subject"]["computation"].clone();
+        assert!(validate_run_spec_and_prepare_snapshot(root, &node, &job, "run-000002").is_err());
+        node["reservation_id"] = json!("move-node-000001-1");
+        assert!(validate_run_spec_and_prepare_snapshot(root, &node, &job, "run-000002").is_err());
+        node["reservation_id"] = json!("move-node-000001-2");
+        let prepared = validate_run_spec_and_prepare_snapshot(root, &node, &job, "run-000002")?;
+        let receipt = execute_with_launcher(
+            prepared,
+            |_, argv| Ok(argv.to_vec()),
+            |_, _, permit| permit(),
+        )?;
+        assert!(receipt.success);
+        assert_eq!(receipt.reservation["account_id"], "account-000001");
+        assert_eq!(receipt.charged_units, 1);
+        assert_eq!(
+            migrated["history"]["used_runs"]
+                .as_u64()
+                .ok_or("Missing usage")?
+                + receipt.charged_units,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn indeterminate_refinement_replaces_the_original_charge() -> TestResult {
+        let reservation = json!({"id":"r","token":"token","reserved_units":2});
+        let original = json!({"run_id":"r","token":"token","status":"indeterminate","reservation":reservation,"charged_units":2});
+        let mut terminal = json!({"run_id":"r","token":"token","status":"terminal","reservation":reservation,"charged_units":1,"started_units":1});
+        assert_eq!(settled_run_usage(7, &original, &terminal)?, 6);
+        let mut conflict = original.clone();
+        conflict["token"] = json!("different");
+        assert!(settled_run_usage(7, &conflict, &terminal).is_err());
+        assert!(settled_run_usage(7, &terminal, &terminal).is_err());
+        terminal["token"] = json!("other");
+        assert!(settled_run_usage(7, &original, &terminal).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn controlled_settlement_observes_receipt_after_authorization_unlocks() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let spec = make_project(root.path(), "exit 0")?;
+        let prepared = validate_run_spec_and_prepare_snapshot(
+            root.path(),
+            &make_node()?,
+            &spec,
+            "run-000001",
+        )?;
+        let writer = std::sync::Mutex::new(0u8);
+        let path = prepared.dir.clone();
+        let receipt = execute_controlled_run_with_settlement(
+            prepared,
+            |run, _, commit| {
+                let mut locked = writer
+                    .try_lock()
+                    .map_err(|_| CoreError::Validation("Busy controller".into()))?;
+                commit()?;
+                assert!(!path.join("started.json").exists());
+                *locked = 1;
+                Ok(read_text(&run["token"])?.into())
+            },
+            |receipt| {
+                let mut locked = writer
+                    .try_lock()
+                    .map_err(|_| CoreError::Validation("Busy controller".into()))?;
+                assert_eq!(*locked, 1);
+                assert_eq!(
+                    read_strict_json_file(&path.join("terminal.json"))?,
+                    *receipt
+                );
+                *locked = 2;
+                Ok(())
+            },
+        )?;
+        assert_eq!(receipt["charged_units"], 1);
+        assert_eq!(
+            writer
+                .into_inner()
+                .map_err(|_| "Poisoned controller lock")?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_lean_inventory_binds_project_metadata() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let project = root.join("sample/deterministic/check");
+        fs::create_dir_all(&project)?;
+        fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.19.0")?;
+        fs::write(project.join("lakefile.toml"), "name = 'demo'")?;
+        let inventory = resolve_live_lean_toolchain_inventory(root, "sample")?;
+        let pin = json!(compute_canonical_digest(&inventory)?);
+        let mut reservation = json!({"toolchain_inventory_digest":pin});
+        bind_lean_inventory(&mut reservation, &inventory)?;
+        assert_eq!(reservation["toolchain_inventory"], inventory);
+        assert_eq!(read_list(&inventory["files"])?.len(), 2);
+        fs::write(project.join("lakefile.toml"), "name = 'other'")?;
+        let changed = resolve_live_lean_toolchain_inventory(root, "sample")?;
+        assert!(bind_lean_inventory(&mut reservation, &changed).is_err());
+        fs::write(project.join("lean-toolchain"), "")?;
+        assert!(resolve_live_lean_toolchain_inventory(root, "sample").is_err());
+        assert!(resolve_live_lean_toolchain_inventory(root, "../sample").is_err());
         Ok(())
     }
 
@@ -3366,25 +4777,83 @@ printf changed > work.sh"#;
     #[test]
     fn reduction_requires_pinned_route_and_no_unresolved_unbounded_tail() -> TestResult {
         let mut node = make_node()?;
-        let route = json!({"id":"r","bridge":"bridge","conclusion":"root","premises":["o","tail"]});
-        let cp = json!({"claim":node["claim"]});
-        let acceptance = json!({"status":"accepted","outcome":"proof","classification":"analytical",
-            "standard":"reviewed","checkpoint_id":"c","checkpoint_digest":compute_canonical_digest(&cp)?,
-            "dependency_ids":[],"obligation_id":"bridge","route_content_digests":{"r":compute_canonical_digest(&route)?}});
-        node["basis_context"] = json!({"contract":{"root_obligation":"root"},"audited_acceptance_ids":["a"],
-            "acceptances":{"a":acceptance},"checkpoints":{"c":cp},"routes":{"r":route},
-            "obligations":{"o":{"claim":node["claim"]},"tail":{"claim":node["claim"]}}});
+        node["claim"]["quantifiers"] = json!(["all"]);
+        let claim = &node["claim"];
+        let mut root_claim = claim.clone();
+        root_claim["statement"] = json!("Original statement");
+        let contract = json!({"original_claim":root_claim,"root_obligation":"root"});
+        let route = json!({"id":"r","conclusion":"root","premises":["o","tail"],"status":"established",
+            "establishment":{"kind":"reduction_acceptance","acceptance_id":"a","checkpoint_id":"c","review_id":"review"}});
+        let implication = super::super::build_canonical_route_review_packet_and_digest(
+            "objective",
+            &compute_canonical_digest(&contract)?,
+            "r",
+            &route,
+            |id| {
+                super::super::compute_claim_identity(if id == "root" { &root_claim } else { claim })
+                    .map(Some)
+            },
+        )?
+        .0;
+        let cp = json!({"id":"c","claim":root_claim,"verification_status":"verified","obligation_id":"root","kind":"reduction","route_id":"r",
+            "result_candidate":{"outcome":"reduction","classification":"analytical","standard":"reviewed","dependency_ids":["dep"],
+            "route_id":"r","premise_obligation_ids":["o","tail"],"route_implication_digest":implication,
+            "claim_identity":super::super::compute_claim_identity(&root_claim)?}});
+        let dep = json!({"id":"dep","status":"accepted","outcome":"proof","classification":"computational","standard":"certificate",
+            "obligation_id":"other","checkpoint_id":"other-cp","dependency_ids":[]});
+        let acceptance = json!({"id":"a","status":"accepted","outcome":"reduction","classification":"analytical",
+            "standard":"reviewed","checkpoint_id":"c","review_id":"review","route_id":"r",
+            "verified_analytical_evidence":{"checkpoint_sha256":super::super::compute_checkpoint_canonical_digest(&cp)?},
+            "dependency_ids":["dep"],"obligation_id":"root"});
+        let support = json!({"id":"other-cp","claim":claim,"kind":"proof","obligation_id":"other"});
+        let mut dep = dep;
+        dep["review"] = json!({"id":"support-review","target_id":"other-cp","kind":"result","decision":"approve",
+            "reviewed_packet_sha256":super::super::compute_checkpoint_canonical_digest(&support)?});
+        let graph = json!({"objective_id":"objective","contract":contract,"audited_acceptance_ids":["a","dep"],
+            "acceptances":{"a":acceptance,"dep":dep},"checkpoints":{"c":cp,"other-cp":support},"routes":{"r":route},
+            "obligations":{"o":{"claim":claim},"tail":{"claim":claim},"root":{"claim":root_claim}}});
         let mut c = make_contract();
         c["basis"]["kind"] = json!("finite_residue");
         c["basis"]["reduction_acceptance_id"] = json!("a");
         c["basis"]["dependencies"] = json!([{"acceptance_id":"a","acceptance_digest":compute_canonical_digest(&acceptance)?,
-            "claim_digest":node["claim_digest"]}]);
+            "claim_digest":compute_canonical_digest(&root_claim)?}]);
+        node["basis_context"] = graph.clone();
         validate_basis_context(&c, &node["admission"], &node)?;
-        node["basis_context"]["obligations"]["tail"]["claim"]["scope"] =
-            json!({"kind":"named","name":"infinite"});
+        for (path, bad) in [
+            ("/routes/r/status", json!("proposed")),
+            ("/routes/r/establishment/acceptance_id", json!("dep")),
+            ("/routes/r/premises", json!(["tail", "o"])),
+            ("/routes/r/id", json!("other")),
+            ("/routes/r/conclusion", json!("tail")),
+            ("/acceptances/dep/status", json!("invalidated")),
+            (
+                "/checkpoints/other-cp/claim/statement",
+                json!("changed support"),
+            ),
+            ("/checkpoints/other-cp/kind", json!("reduction")),
+            ("/checkpoints/c/claim/statement", json!("changed")),
+            ("/obligations/tail/claim/statement", json!("changed")),
+            (
+                "/obligations/tail/claim/scope",
+                json!({"kind":"named","name":"infinite"}),
+            ),
+        ] {
+            node["basis_context"] = graph.clone();
+            *node["basis_context"]
+                .pointer_mut(path)
+                .ok_or("Missing field")? = bad;
+            assert!(
+                validate_basis_context(&c, &node["admission"], &node).is_err(),
+                "{path}"
+            );
+        }
+        node["basis_context"] = graph;
+        node["basis_context"]["routes"]["r"]["establishment"] =
+            json!({"kind":"route_review","review_id":"rr"});
         assert!(validate_basis_context(&c, &node["admission"], &node).is_err());
-        node["basis_context"]["routes"]["r"]["premises"] = json!(["o"]);
-        assert!(validate_basis_context(&c, &node["admission"], &node).is_err());
+        node["basis_context"]["reviews"]["rr"] = json!({"id":"rr","target_id":"r","decision":"approve","kind":"result",
+            "reviewed_packet_sha256":implication,"blocking_objections":[]});
+        validate_basis_context(&c, &node["admission"], &node)?;
         Ok(())
     }
 
@@ -3411,6 +4880,8 @@ printf changed > work.sh"#;
         let spec = make_project(tmp.path(), "exit 0")?;
         let prepared =
             validate_run_spec_and_prepare_snapshot(tmp.path(), &make_node()?, &spec, "r")?;
+        let mut prepared = prepared;
+        prepared.promote()?;
         let receipt = tmp.path().join(".search/runs/r/terminal.json");
         fs::write(&receipt, b"existing")?;
         assert!(execute_prepared_run(prepared).is_err());
@@ -3427,6 +4898,25 @@ printf changed > work.sh"#;
             "snapshot_digest":"b".repeat(64),"preparation_digest":"c".repeat(64),
             "claim_binding":{"root_claim_digest":"a".repeat(64),"claim_digest":node["claim_digest"],"evidence":[{}],"reason":"bound"}});
         assert!(validate_foundation(&f, &node).is_err());
+        let mut empty = f.clone();
+        empty["claim_binding"]["root_claim_digest"] = node["claim_digest"].clone();
+        assert!(validate_foundation(&empty, &node).is_err());
+        empty["claim_binding"]["evidence"] =
+            json!([{"record_id":"reading-1","digest":"a".repeat(64)}]);
+        validate_foundation(&empty, &node)?;
+        let digest = compute_sha256_hex(b"Source passage.");
+        empty["claim_binding"]["evidence"] = json!([{"version_id":"version-1","source_id":"source-1",
+            "artifact":{"path":format!("research/sources/objects/{digest}"),"size":15,"sha256":digest,"media_type":"text/plain"},
+            "locator":{"kind":"span","start":0,"end":15,"sha256":digest,"excerpt":"Source passage."}}]);
+        let verifier = TestVerifier {
+            foundation: Some(empty.clone()),
+            ..Default::default()
+        };
+        let context = review_context(&node)?;
+        let auth = authority(Path::new("."), &context, &verifier);
+        verify_foundation_against_store(&empty, &node, &auth)?;
+        empty["claim_binding"]["evidence"][0]["source_id"] = json!("different-source");
+        assert!(verify_foundation_against_store(&empty, &node, &auth).is_err());
         let mut subject = json!({"node_id":"n","proposal_digest":node["proposal_digest"],"previous_snapshot_digest":null,
             "reason":"recheck","foundation":f});
         subject["foundation"]["claim_binding"]["root_claim_digest"] = node["claim_digest"].clone();
@@ -3449,6 +4939,7 @@ printf changed > work.sh"#;
             prepared
                 .commands
                 .push(vec!["/bin/sh".into(), "-c".into(), "exit 0".into()]);
+            prepared.promote()?;
             prepared.run["commands"] = json!(prepared.commands);
             prepared.run["reserved_units"] = json!(2);
             write_canonical_file(

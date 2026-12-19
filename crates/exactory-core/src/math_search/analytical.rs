@@ -37,6 +37,25 @@ pub struct VerifiedAnalyticalEvidence {
     pub entries: Vec<AnalyticalArtifactRef>,
 }
 
+/// The evidence standard must meet the effective policy of every consumer.
+pub(crate) fn analytical_policy_allows(effective_policy: &str, kind: &str, standard: &str) -> bool {
+    if !matches!(
+        kind,
+        "proof" | "counterexample" | "reduction" | "obstruction"
+    ) {
+        return false;
+    }
+    match effective_policy {
+        "reviewed" => matches!(standard, "reviewed" | "certificate" | "lean-kernel"),
+        "certificate" => {
+            matches!(standard, "certificate" | "lean-kernel")
+                || (standard == "reviewed" && matches!(kind, "reduction" | "obstruction"))
+        }
+        "lean-kernel" => standard == "lean-kernel",
+        _ => false,
+    }
+}
+
 const POINTER_FIELDS: [&str; 3] = [
     "analytical_artifacts",
     "evidence_artifacts",
@@ -282,7 +301,7 @@ mod confined {
         }
     }
 
-    pub(super) fn open_node(attack_root: &Path, slug: &str) -> io::Result<OwnedFd> {
+    pub(super) fn open_root(attack_root: &Path) -> io::Result<OwnedFd> {
         // Opening the whole root with NOFOLLOW would only protect its last component.
         let absolute = std::path::absolute(attack_root)?;
         // Resolve only the system-owned macOS aliases. Every workspace
@@ -317,7 +336,11 @@ mod confined {
                 }
             }
         }
-        open_directory(&dir, OsStr::new(slug))
+        Ok(dir)
+    }
+
+    pub(super) fn open_node(attack_root: &Path, slug: &str) -> io::Result<OwnedFd> {
+        open_directory(open_root(attack_root)?, OsStr::new(slug))
     }
 
     pub(super) fn open_artifact(node: &OwnedFd, path: &str) -> io::Result<File> {
@@ -414,7 +437,49 @@ pub(crate) fn verify_analytical_artifacts_confined(
     }
 }
 
-fn encode_base64(bytes: &[u8]) -> String {
+pub(super) fn read_review_bytes(
+    root: &Path,
+    path: &str,
+    digest: &str,
+    remaining: u64,
+) -> CoreResult<Vec<u8>> {
+    super::reassessment::validate_relative_path(path)?;
+    if path.split('/').any(is_reserved_component) {
+        return Err(CoreError::Validation("Internal review input".into()));
+    }
+    #[cfg(unix)]
+    {
+        let file = confined::open_root(root)
+            .and_then(|dir| confined::open_artifact(&dir, path))
+            .map_err(|e| CoreError::format_io(&root.join(path), e))?;
+        let size = file
+            .metadata()
+            .map_err(|e| CoreError::format_io(&root.join(path), e))?
+            .len();
+        if size == 0 || size > remaining {
+            return Err(CoreError::Validation(
+                "Empty or oversized review input".into(),
+            ));
+        }
+        read_verified_bytes(
+            file,
+            &AnalyticalArtifactRef {
+                path: path.into(),
+                size,
+                sha256: digest.into(),
+            },
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, digest, remaining);
+        Err(CoreError::Validation(
+            "Confined review inputs require Unix".into(),
+        ))
+    }
+}
+
+pub(super) fn encode_base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -519,6 +584,46 @@ mod tests {
 
     const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    #[test]
+    fn analytical_policy_matrix_distinguishes_closing_and_intermediate_results() {
+        let standards = ["reviewed", "certificate", "lean-kernel", "unknown"];
+        for (policy, closing, intermediate) in [
+            (
+                "reviewed",
+                [true, true, true, false],
+                [true, true, true, false],
+            ),
+            (
+                "certificate",
+                [false, true, true, false],
+                [true, true, true, false],
+            ),
+            (
+                "lean-kernel",
+                [false, false, true, false],
+                [false, false, true, false],
+            ),
+            ("unknown", [false; 4], [false; 4]),
+        ] {
+            for (i, standard) in standards.iter().enumerate() {
+                for (kind, expected) in [
+                    ("proof", closing[i]),
+                    ("counterexample", closing[i]),
+                    ("reduction", intermediate[i]),
+                    ("obstruction", intermediate[i]),
+                    ("hypothesis", false),
+                    ("unknown", false),
+                ] {
+                    assert_eq!(
+                        analytical_policy_allows(policy, kind, standard),
+                        expected,
+                        "{policy} {kind} {standard}"
+                    );
+                }
+            }
+        }
+    }
 
     fn build_proof_ref(path: &str) -> AnalyticalArtifactRef {
         AnalyticalArtifactRef {

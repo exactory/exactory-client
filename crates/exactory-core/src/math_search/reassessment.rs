@@ -7,6 +7,7 @@ use super::{
     MAX_STRATEGY_CONTEXT_PIVOT_CHECKS_COUNT, Serialize, Value, compute_canonical_digest, json,
     normalize_actor_id, normalize_and_validate_scope, require_obj, validate_sha256_hex,
 };
+use std::path::Path;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -28,10 +29,19 @@ pub struct StrategyFailure {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FailureObservation {
+    pub failure_seq: u64,
+    #[serde(flatten)]
+    pub failure: StrategyFailure,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredAssessment {
     pub id: String,
     pub predecessor_id: Option<String>,
     pub recorded_revision: u64,
+    #[serde(default)]
+    pub review_standing: Value,
     pub context: Value,
     pub assessment: Value,
     pub review: Value,
@@ -61,6 +71,8 @@ pub struct StrategyContextSummary {
     pub runs: BTreeMap<String, Value>,
     pub run_interpretations: BTreeMap<String, Value>,
     pub strategy_failures: BTreeMap<String, StrategyFailure>,
+    /// The controller retains observations even when native preconditions change.
+    pub failure_observations: BTreeMap<String, FailureObservation>,
     pub evidence_ordinals: BTreeMap<String, u64>,
     pub remaining_obligation_ids: BTreeSet<String>,
     pub selected_routes: BTreeMap<String, Value>,
@@ -79,6 +91,7 @@ pub struct StrategyContextSummary {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ValidatedReassessment {
+    pub review_standing: Value,
     pub assessment: Value,
     pub review: Value,
     pub digest: String,
@@ -265,6 +278,14 @@ pub(super) fn validate_result_review<'a>(
     Ok(digest)
 }
 
+fn retained_failures(s: &StrategyContextSummary) -> BTreeMap<String, StrategyFailure> {
+    let mut failures = s.strategy_failures.clone();
+    for (id, observation) in &s.failure_observations {
+        failures.insert(id.clone(), observation.failure.clone());
+    }
+    failures
+}
+
 fn build_evidence(s: &StrategyContextSummary) -> CoreResult<BTreeMap<String, Value>> {
     let mut evidence = BTreeMap::new();
     for (kind, records) in [
@@ -302,13 +323,20 @@ fn build_evidence(s: &StrategyContextSummary) -> CoreResult<BTreeMap<String, Val
             );
         }
     }
-    for (id, failure) in &s.strategy_failures {
+    for (id, failure) in &retained_failures(s) {
         require(
             id == &format!("strategy-failure:{}:{}", failure.node_id, failure.strategy),
             "Strategy failure identity mismatch",
         )?;
         let mut record = json!(failure);
         record["kind"] = json!("strategy_failure");
+        if let Some(observation) = s.failure_observations.get(id) {
+            require(
+                observation.failure_seq > 0,
+                "Missing failure event sequence",
+            )?;
+            record["failure_seq"] = json!(observation.failure_seq);
+        }
         evidence.insert(id.clone(), record);
     }
     for (index, retreat) in s.retreats.iter().enumerate() {
@@ -318,8 +346,9 @@ fn build_evidence(s: &StrategyContextSummary) -> CoreResult<BTreeMap<String, Val
         );
     }
     for (key, record) in &mut evidence {
-        if record.get("revision").is_none() {
-            record["revision"] = json!(s.evidence_ordinals.get(key).copied().unwrap_or_default());
+        if let Some(seq) = s.evidence_ordinals.get(key) {
+            require(*seq > 0, "Missing evidence event sequence")?;
+            record["evidence_seq"] = json!(seq);
         }
     }
     Ok(evidence)
@@ -386,10 +415,22 @@ pub fn build_strategy_context_data(s: &StrategyContextSummary) -> CoreResult<Val
     {
         priorities["side_interval"] = interval.clone();
     }
-    let context = json!({"objective_id":s.objective_id,"contract_digest":s.contract_digest,"evidence":evidence,
+    let mut context = json!({"objective_id":s.objective_id,"contract_digest":s.contract_digest,"evidence":evidence,
         "strategies":inventory,"remaining_obligation_ids":s.remaining_obligation_ids,"planning_priorities":priorities});
-    let digest = compute_canonical_digest(&context)?;
     let latest = s.assessments.last();
+    // The predecessor binds the review, but a new assessment alone does not
+    // create a new scientific reason to reassess.
+    let changed = latest.is_some_and(|last| {
+        let mut previous = last.context.clone();
+        if let Some(obj) = previous.as_object_mut() {
+            obj.remove("previous_assessment");
+        }
+        previous != context
+    });
+    if let Some(last) = latest {
+        context["previous_assessment"] = json!({"id":last.id,"digest":last.digest});
+    }
+    let digest = compute_canonical_digest(&context)?;
     let mut stale = Vec::new();
     let bindings = json!(s.plan_bindings);
     for binding in s.plan_bindings.values() {
@@ -414,7 +455,7 @@ pub fn build_strategy_context_data(s: &StrategyContextSummary) -> CoreResult<Val
     let required = !stale.is_empty()
         || latest.map_or(
             !evidence.is_empty() || priorities.get("side_interval").is_some(),
-            |l| l.assessment["context_digest"] != digest,
+            |_| changed,
         );
     let total = s.pivot_literature_checks.len();
     let recent =
@@ -517,13 +558,13 @@ fn validate_resolutions(
                 !continuing || failure.node_id != node,
                 "A natively failed strategy needs a successor",
             )?;
-            related.insert(id.as_str(), failure.revision);
+            related.insert(id.as_str(), evidence[id]["failure_seq"].as_u64());
         }
     }
     for resolution in read_list(&row["failure_resolutions"])? {
         validate_fields(resolution, "failure_id changed_input evidence_ids")?;
         read_text(&resolution["changed_input"])?;
-        let revision = related
+        let failure_seq = related
             .remove(read_text(&resolution["failure_id"])?)
             .ok_or_else(|| {
                 CoreError::Validation("Unrelated or duplicate failure resolution".into())
@@ -535,7 +576,9 @@ fn validate_resolutions(
                 matches!(
                     item["kind"].as_str(),
                     Some("checkpoint" | "acceptance" | "journal" | "run")
-                ) && item["revision"].as_u64().is_some_and(|r| r > revision)
+                ) && failure_seq
+                    .zip(item["evidence_seq"].as_u64())
+                    .is_some_and(|(failure, seq)| seq > failure)
             }),
             "Retry requires new evidence after the failure",
         )?;
@@ -566,7 +609,37 @@ pub fn validate_reassessment_spec(
     contract_claim: &Value,
     admission_authors: &[Value],
 ) -> CoreResult<ValidatedReassessment> {
-    validate_fields(spec, "assessment review")?;
+    validate_reassessment_spec_verified(
+        spec,
+        &ProspectiveReviewContext {
+            current: current_context,
+            base_root: Path::new(""),
+            verifier: &Unverified,
+        },
+        nonterminal_strategies,
+        retained_failures,
+        continuing_eligibility,
+        contract_claim,
+        admission_authors,
+    )
+}
+
+fn validate_reassessment_spec_verified(
+    spec: &Value,
+    authority: &ProspectiveReviewContext<'_>,
+    nonterminal_strategies: &[Value],
+    retained_failures: &BTreeMap<String, StrategyFailure>,
+    continuing_eligibility: &[Value],
+    contract_claim: &Value,
+    admission_authors: &[Value],
+) -> CoreResult<ValidatedReassessment> {
+    let current_context = authority.current;
+    if spec.get("inputs").is_some() {
+        validate_fields(spec, "assessment review inputs")?;
+        validate_inputs(&spec["inputs"])?;
+    } else {
+        validate_fields(spec, "assessment review")?;
+    }
     let a = &spec["assessment"];
     validate_fields(a, ASSESSMENT_FIELDS)?;
     let ctx = &current_context["context"];
@@ -601,6 +674,15 @@ pub fn validate_reassessment_spec(
     for (id, failure) in retained_failures {
         let mut expected = json!(failure);
         expected["kind"] = json!("strategy_failure");
+        for key in ["failure_seq", "evidence_seq"] {
+            if let Some(seq) = evidence[id].get(key) {
+                require(
+                    seq.as_u64().is_some_and(|v| v > 0),
+                    "Invalid controller sequence",
+                )?;
+                expected[key] = seq.clone();
+            }
+        }
         require(evidence[id] == expected, "Failure evidence changed")?;
     }
     require(
@@ -691,6 +773,7 @@ pub fn validate_reassessment_spec(
         std::iter::once(&a["author"]).chain(admission_authors),
     )?;
     Ok(ValidatedReassessment {
+        review_standing: authority.verify("result", a, &spec["review"], spec.get("inputs"))?,
         assessment: a.clone(),
         review: spec["review"].clone(),
         digest,
@@ -704,15 +787,46 @@ pub fn validate_and_apply_reassess(
     contract_claim: &Value,
     admission_authors: &[Value],
 ) -> CoreResult<Value> {
-    let current = build_strategy_context_data(state)?;
-    let validated = validate_reassessment_spec(
+    validate_and_apply_reassess_verified(
+        state,
         spec,
-        &current,
+        contract_claim,
+        admission_authors,
+        Path::new(""),
+        &Unverified,
+    )
+}
+
+pub(crate) fn validate_and_apply_reassess_verified(
+    state: &mut StrategyContextSummary,
+    spec: &Value,
+    contract_claim: &Value,
+    admission_authors: &[Value],
+    base_root: &Path,
+    verifier: &dyn ProspectiveReviewVerifier,
+) -> CoreResult<Value> {
+    let current = build_strategy_context_data(state)?;
+    let validated = validate_reassessment_spec_verified(
+        spec,
+        &ProspectiveReviewContext {
+            current: &current,
+            base_root,
+            verifier,
+        },
         read_list(&current["context"]["strategies"])?,
-        &state.strategy_failures,
+        &retained_failures(state),
         read_list(&current["native_eligibility"])?,
         contract_claim,
         admission_authors,
+    )?;
+    let standing = validated.review_standing.clone();
+    require(
+        !state.assessments.iter().any(|a| {
+            a.review_standing["proof_digest"] == standing["proof_digest"]
+                || a.review["reviewer"]["attestation_id"]
+                    == validated.review["reviewer"]["attestation_id"]
+        }),
+        "Reused assessment attestation",
     )?;
     let event = json!(validated);
     state.assessments.push(StoredAssessment {
@@ -723,6 +837,7 @@ pub fn validate_and_apply_reassess(
             .checked_add(1)
             .ok_or_else(|| CoreError::Validation("Revision overflow".into()))?,
         context: current["context"].clone(),
+        review_standing: standing,
         assessment: validated.assessment,
         review: validated.review,
         digest: validated.digest,
@@ -730,26 +845,276 @@ pub fn validate_and_apply_reassess(
     Ok(event)
 }
 
+/// Only the controller's pinned store or workspace verifier can supply this
+/// observation. Neither the review spec nor its provenance labels are proof.
+pub(crate) struct VerifiedProspectiveReviewStanding {
+    pub packet_sha256: String,
+    pub review_sha256: String,
+    pub reviewer_id: String,
+    pub attestation_id: String,
+    pub proof_digest: String,
+    pub assignment_id: Option<String>,
+    pub subagent_id: Option<String>,
+}
+
+pub(crate) struct ProspectiveReviewAttestationRequest<'a> {
+    pub packet: &'a Value,
+    pub review: &'a Value,
+}
+
+/// Verify the observed output and independence against the pinned workspace.
+/// Reject superseded assignments, reused artifacts, unverified isolation and
+/// unbound openness records. Return digests from that observation.
+pub(crate) trait ProspectiveReviewVerifier {
+    fn verify(
+        &self,
+        request: &ProspectiveReviewAttestationRequest<'_>,
+    ) -> CoreResult<VerifiedProspectiveReviewStanding>;
+
+    fn verify_foundation_against_store(
+        &self,
+        _foundation: &Value,
+    ) -> CoreResult<super::computation::VerifiedFoundationSnapshot> {
+        Err(CoreError::Validation(
+            "A pinned foundation store is required".into(),
+        ))
+    }
+}
+
+pub(super) struct Unverified;
+
+impl ProspectiveReviewVerifier for Unverified {
+    fn verify(
+        &self,
+        _: &ProspectiveReviewAttestationRequest<'_>,
+    ) -> CoreResult<VerifiedProspectiveReviewStanding> {
+        Err(CoreError::Validation(
+            "Independent review attestation required".into(),
+        ))
+    }
+}
+
+pub(crate) struct ProspectiveReviewContext<'a> {
+    pub current: &'a Value,
+    pub base_root: &'a Path,
+    pub verifier: &'a dyn ProspectiveReviewVerifier,
+}
+
+impl ProspectiveReviewContext<'_> {
+    pub(super) fn verify(
+        &self,
+        kind: &str,
+        subject: &Value,
+        review: &Value,
+        inputs: Option<&Value>,
+    ) -> CoreResult<Value> {
+        let reviewer = &review["reviewer"];
+        let mut spec = json!({"kind":kind,"subject":subject,"claim_digest":review["claim_digest"],
+            "reviewer":reviewer,"inputs":inputs.unwrap_or(&json!([]))});
+        if let Some(minimum) = review.pointer("/findings/openness/minimum") {
+            spec["openness"] = minimum.clone();
+        }
+        let packet = build_prospective_review_packet_at(self.base_root, &spec, self.current)?;
+        require(
+            review["decision"] == "approve"
+                && review["subject_digest"] == packet["subject_digest"]
+                && reviewer["source"] == "host",
+            "Expected an observed host approval",
+        )?;
+        let request = ProspectiveReviewAttestationRequest {
+            packet: &packet,
+            review,
+        };
+        let observed = self.verifier.verify(&request)?;
+        validate_sha256_hex(&observed.proof_digest)?;
+        require(
+            request.packet["packet_sha256"] == observed.packet_sha256
+                && compute_canonical_digest(request.review)? == observed.review_sha256
+                && reviewer["actor_id"] == observed.reviewer_id
+                && reviewer["attestation_id"] == observed.attestation_id,
+            "Review observation does not match the current packet and approval",
+        )?;
+        let mut standing = match (&observed.assignment_id, &observed.subagent_id) {
+            (Some(id), None)
+                if !id.trim().is_empty()
+                    && observed.attestation_id == format!("review-assignment:{id}") =>
+            {
+                json!({"standing":"verified_assignment","assignment_id":id})
+            }
+            (None, Some(id))
+                if !id.trim().is_empty()
+                    && observed
+                        .attestation_id
+                        .strip_prefix("isolated-same-family:")
+                        .is_some_and(|s| !s.trim().is_empty()) =>
+            {
+                json!({"standing":"isolated_same_family_review","independence_standing":"single_family_degraded",
+                    "performer_independence":"isolated_same_family","subagent_id":id})
+            }
+            _ => {
+                return Err(CoreError::Validation(
+                    "Unverified reviewer assignment or isolation".into(),
+                ));
+            }
+        };
+        standing["packet_sha256"] = json!(observed.packet_sha256);
+        standing["review_sha256"] = json!(observed.review_sha256);
+        standing["reviewer_id"] = json!(observed.reviewer_id);
+        standing["attestation_id"] = json!(observed.attestation_id);
+        standing["proof_digest"] = json!(observed.proof_digest);
+        Ok(standing)
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct TestVerifier {
+    pub packet: Option<Value>,
+    pub foundation: Option<Value>,
+}
+
+#[cfg(test)]
+impl ProspectiveReviewVerifier for TestVerifier {
+    fn verify(
+        &self,
+        req: &ProspectiveReviewAttestationRequest<'_>,
+    ) -> CoreResult<VerifiedProspectiveReviewStanding> {
+        let reviewer = &req.review["reviewer"];
+        let attestation = read_text(&reviewer["attestation_id"])?;
+        Ok(VerifiedProspectiveReviewStanding {
+            packet_sha256: read_digest(
+                self.packet.as_ref().unwrap_or(&req.packet["packet_sha256"]),
+            )?
+            .into(),
+            review_sha256: compute_canonical_digest(req.review)?,
+            reviewer_id: read_text(&reviewer["actor_id"])?.into(),
+            attestation_id: attestation.into(),
+            proof_digest: compute_canonical_digest(reviewer)?,
+            assignment_id: attestation
+                .strip_prefix("review-assignment:")
+                .map(String::from),
+            subagent_id: attestation
+                .strip_prefix("isolated-same-family:")
+                .map(String::from),
+        })
+    }
+
+    fn verify_foundation_against_store(
+        &self,
+        _: &Value,
+    ) -> CoreResult<super::computation::VerifiedFoundationSnapshot> {
+        let f = self
+            .foundation
+            .as_ref()
+            .ok_or_else(|| CoreError::Validation("Missing test store".into()))?;
+        Ok(super::computation::VerifiedFoundationSnapshot {
+            workspace: read_text(&f["workspace"])?.into(),
+            revision: f["revision"].as_u64().unwrap_or_default(),
+            snapshot_digest: read_digest(&f["snapshot_digest"])?.into(),
+            preparation_digest: read_digest(&f["preparation_digest"])?.into(),
+            claim_binding: f["claim_binding"].clone(),
+            profile: read_text(&f["profile"])?.into(),
+        })
+    }
+}
+
+pub(crate) fn verify_and_capture_prospective_inputs(
+    base_root: &Path,
+    inputs: &[Value],
+) -> CoreResult<Vec<Value>> {
+    let mut remaining = super::MAX_REVIEW_ARTIFACT_BYTES;
+    let mut seen = BTreeSet::new();
+    let mut captured = Vec::new();
+    for input in inputs {
+        let kind = if input.get("role").is_some() {
+            validate_fields(input, "path digest role")?;
+            read_text(&input["role"])?;
+            "artifact"
+        } else {
+            validate_fields(input, "path digest kind")?;
+            read_text(&input["kind"])?
+        };
+        let path = read_text(&input["path"])?;
+        let digest = read_digest(&input["digest"])?;
+        require(
+            matches!(kind, "artifact" | "blob") && seen.insert(path),
+            "Duplicate or unknown review input",
+        )?;
+        let bytes = super::analytical::read_review_bytes(base_root, path, digest, remaining)?;
+        remaining -= bytes.len() as u64;
+        if kind == "blob" {
+            let value = super::parse_strict_json(
+                std::str::from_utf8(&bytes).map_err(|e| CoreError::Json(e.to_string()))?,
+                super::DEFAULT_JSON_MAX_DEPTH,
+            )?;
+            require(
+                compute_canonical_digest(&value)? == digest,
+                "Expected canonical JSON blob",
+            )?;
+        }
+        captured.push(
+            json!({"kind":kind,"digest":digest,"path":path,"size":bytes.len(),"sha256":digest,
+            "encoding":"base64","data":super::analytical::encode_base64(&bytes)}),
+        );
+    }
+    Ok(captured)
+}
+
 pub fn build_prospective_review_packet(spec: &Value, current_context: &Value) -> CoreResult<Value> {
+    // A caller without an authoritative root cannot export file inputs.
+    build_prospective_review_packet_at(Path::new(""), spec, current_context)
+}
+
+pub(crate) fn build_prospective_review_packet_at(
+    base_root: &Path,
+    spec: &Value,
+    current_context: &Value,
+) -> CoreResult<Value> {
     if let Some(minimum) = spec.get("openness") {
         validate_fields(spec, "kind subject claim_digest reviewer inputs openness")?;
         crate::openness::validate_openness_minimum(minimum)?;
     } else {
         validate_fields(spec, "kind subject claim_digest reviewer inputs")?;
     }
+    let kind = read_text(&spec["kind"])?;
     require(
-        spec["kind"] == "result",
-        "Prospective subjects require a result review",
+        matches!(kind, "proposal" | "result" | "recovery"),
+        "Unknown prospective review kind",
     )?;
     validate_inputs(&spec["inputs"])?;
     validate_provenance(&spec["reviewer"])?;
-    read_digest(&spec["claim_digest"])?;
+    if kind == "recovery" {
+        require(
+            spec["claim_digest"].is_null(),
+            "Recovery cannot bind a claim",
+        )?;
+    } else {
+        read_digest(&spec["claim_digest"])?;
+    }
     let ctx = &current_context["context"];
     let objective = read_text(&ctx["objective_id"])?;
     let contract = read_digest(&ctx["contract_digest"])?;
     let current_digest = validate_context_digest(current_context)?;
     let subject = &spec["subject"];
-    let target = if let Some(context_digest) = subject.get("context_digest") {
+    let fields = require_obj(subject, "prospective review subject")?;
+    require(
+        !fields.is_empty() && !fields.contains_key("review"),
+        "Expected an unsigned review subject",
+    )?;
+    if kind != "recovery"
+        && let Some(claim) = subject.get("claim")
+    {
+        require(
+            claim.is_object() && compute_canonical_digest(claim)? == spec["claim_digest"],
+            "Subject claim mismatch",
+        )?;
+    }
+    let target = if kind == "proposal" {
+        require(subject["claim"].is_object(), "Missing proposal claim")?;
+        objective
+    } else if kind == "recovery" {
+        objective
+    } else if let Some(context_digest) = subject.get("context_digest") {
         validate_fields(subject, ASSESSMENT_FIELDS)?;
         if !current_context["original_claim_digest"].is_null() {
             require(
@@ -761,6 +1126,22 @@ pub fn build_prospective_review_packet(spec: &Value, current_context: &Value) ->
             context_digest == &current_digest,
             "Stale assessment subject",
         )?;
+        objective
+    } else if !fields.contains_key("node_id") {
+        require(
+            subject.get("claim").is_some()
+                || subject.get("snapshot_digest").is_some()
+                || subject.get("acceptance_ids").is_some()
+                || subject.get("checkpoint_id").is_some()
+                || (subject["run_id"].is_string()
+                    && subject["commands"].is_array()
+                    && subject["claim_digest"] == spec["claim_digest"]
+                    && read_digest(&subject["input_digest"]).is_ok()),
+            "Unknown result subject",
+        )?;
+        if let Some(claim) = subject.get("claim_digest") {
+            require(claim == &spec["claim_digest"], "Result claim mismatch")?;
+        }
         objective
     } else {
         let node_id = read_text(&subject["node_id"])?;
@@ -779,6 +1160,15 @@ pub fn build_prospective_review_packet(spec: &Value, current_context: &Value) ->
             if let Some(d) = node.get("proposal_digest") {
                 require(d == &subject["proposal_digest"], "Stale proposal")?;
             }
+        } else if fields.contains_key("claim") {
+            require(
+                matches!(
+                    subject["kind"].as_str(),
+                    Some("proof" | "obstruction" | "reduction" | "hypothesis")
+                ),
+                "Unknown checkpoint subject",
+            )?;
+            read_text(&subject["id"])?;
         } else {
             validate_fields(subject, "node_id task spec_without_input_review")?;
             let input = &subject["spec_without_input_review"];
@@ -801,9 +1191,46 @@ pub fn build_prospective_review_packet(spec: &Value, current_context: &Value) ->
         node_id
     };
     let subject_digest = compute_canonical_digest(subject)?;
-    let packet = json!({"objective_id":objective,"contract_digest":contract,"target_id":target,"spec":spec,
+    let mut packet = json!({"objective_id":objective,"contract_digest":contract,"target_id":target,"spec":spec,
         "subject_digest":subject_digest,"context":ctx,"assessment_id":current_context["assessment_id"],
         "assessment_digest":current_context["assessment_digest"],"plan_bindings":current_context["plan_bindings"]});
+    let inputs = read_list(&spec["inputs"])?;
+    if kind == "result" && subject.get("import_id").is_some() {
+        for field in ["proposal_digest", "snapshot_digest"] {
+            let pin = read_digest(&subject[field])?;
+            require(
+                inputs
+                    .iter()
+                    .any(|input| input["kind"] == "blob" && input["digest"] == pin),
+                "Adoption allowance requires the exact proposal and snapshot blobs",
+            )?;
+        }
+    }
+    let mut all = inputs.to_vec();
+    if let Some(artifacts) = subject.pointer("/spec_without_input_review/artifacts") {
+        all.extend_from_slice(read_list(artifacts)?);
+    }
+    if !all.is_empty() {
+        require(
+            !base_root.as_os_str().is_empty(),
+            "Review inputs require a pinned root",
+        )?;
+        let captured = verify_and_capture_prospective_inputs(base_root, &all)?;
+        let descriptors: Vec<_> = captured
+            .iter()
+            .take(inputs.len())
+            .map(|item| {
+                json!({"kind":item["kind"],"digest":item["digest"],
+                "artifact":{"path":item["path"],"size":item["size"],"sha256":item["sha256"]}})
+            })
+            .collect();
+        packet["scientific_context"] =
+            json!({"schema_version":1,"supplementary_inputs":descriptors});
+        packet["evidence"] = json!(captured);
+    }
+    if let Some(minimum) = spec.get("openness") {
+        packet["scientific_context"]["openness_minimum"] = minimum.clone();
+    }
     let sha = compute_canonical_digest(&packet)?;
     Ok(
         json!({"protocol":"native-math-review-v1","target":target,"target_id":target,"objective_id":objective,
@@ -832,7 +1259,7 @@ mod tests {
     }
 
     fn make_author(id: &str) -> Value {
-        json!({"actor_id":id,"attestation_id":format!("host-{id}"),"source":"host"})
+        json!({"actor_id":id,"attestation_id":format!("review-assignment:{id}"),"source":"host"})
     }
 
     fn make_spec(ctx: &Value) -> CoreResult<Value> {
@@ -851,12 +1278,166 @@ mod tests {
     }
 
     fn apply_spec(state: &mut StrategyContextSummary, spec: &Value) -> CoreResult<Value> {
-        validate_and_apply_reassess(
+        validate_and_apply_reassess_verified(
             state,
             spec,
             &json!({"statement":"test"}),
             &[make_author("proposer")],
+            Path::new("."),
+            &TestVerifier::default(),
         )
+    }
+
+    #[test]
+    fn reassessment_requires_current_verified_standing() -> CoreResult<()> {
+        let mut state = sample_state()?;
+        let ctx = build_strategy_context_data(&state)?;
+        let spec = make_spec(&ctx)?;
+        let claim = json!({"statement":"test"});
+        assert!(validate_and_apply_reassess(&mut state, &spec, &claim, &[]).is_err());
+        assert!(
+            validate_reassessment_spec(
+                &spec,
+                &ctx,
+                read_list(&ctx["context"]["strategies"])?,
+                &state.strategy_failures,
+                read_list(&ctx["native_eligibility"])?,
+                &claim,
+                &[]
+            )
+            .is_err()
+        );
+        let mut labels = spec.clone();
+        labels["review"]["reviewer"]["attestation_id"] = json!("h2");
+        assert!(apply_spec(&mut state, &labels).is_err());
+        let event = apply_spec(&mut state, &spec)?;
+        assert_eq!(event["review_standing"]["standing"], "verified_assignment");
+        assert_eq!(
+            state.assessments[0].review_standing,
+            event["review_standing"]
+        );
+        let latest = build_strategy_context_data(&state)?;
+        assert_ne!(latest["context_digest"], ctx["context_digest"]);
+        assert!(apply_spec(&mut state, &spec).is_err());
+        let mut next = make_spec(&latest)?;
+        assert!(apply_spec(&mut state, &next).is_err());
+        next["review"]["reviewer"]["attestation_id"] = json!("review-assignment:fresh");
+        let stale = TestVerifier {
+            packet: Some(event["review_standing"]["packet_sha256"].clone()),
+            ..Default::default()
+        };
+        assert!(
+            validate_and_apply_reassess_verified(
+                &mut state,
+                &next,
+                &claim,
+                &[],
+                Path::new("."),
+                &stale
+            )
+            .is_err()
+        );
+        next["review"]["reviewer"]["attestation_id"] = json!("isolated-same-family:session");
+        let degraded = apply_spec(&mut state, &next)?;
+        assert_eq!(
+            degraded["review_standing"]["independence_standing"],
+            "single_family_degraded"
+        );
+        assert_eq!(
+            degraded["review_standing"]["performer_independence"],
+            "isolated_same_family"
+        );
+        assert_eq!(state.assessments.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn result_packet_accepts_verifier_policy_and_checkpoint_subjects() -> CoreResult<()> {
+        let ctx = build_strategy_context_data(&sample_state()?)?;
+        let claim = &ctx["nodes"]["n"]["claim"];
+        let digest = compute_canonical_digest(claim)?;
+        let mut spec = json!({"kind":"result","claim_digest":digest,"reviewer":make_author("reader"),"inputs":[]});
+        for subject in [
+            json!({"schema_version":1,"run_id":"r","input_digest":"a".repeat(64),"claim_digest":digest,
+                "commands":[],"declaration":null,"theorem_type_digest":null,"toolchain_digest":null}),
+            json!({"id":"checkpoint-1","node_id":"n","kind":"proof","claim":claim,"obligation_id":"o"}),
+        ] {
+            spec["subject"] = subject.clone();
+            assert_eq!(
+                build_prospective_review_packet(&spec, &ctx)?["subject_digest"],
+                compute_canonical_digest(&subject)?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adoption_allowance_requires_both_blob_inputs() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let ctx = build_strategy_context_data(&sample_state()?)?;
+        let proposal = b"{\"claim\":{}}";
+        let snapshot = b"{\"files\":[]}";
+        let pd = super::super::compute_sha256_hex(proposal);
+        let sd = super::super::compute_sha256_hex(snapshot);
+        std::fs::write(tmp.path().join("proposal"), proposal)?;
+        std::fs::write(tmp.path().join("snapshot"), snapshot)?;
+        let mut request = json!({"kind":"result","subject":{"import_id":"import-000001","proposal_digest":pd,
+            "snapshot_digest":sd,"claim_digest":sd,"limits":{}},"claim_digest":sd,
+            "reviewer":make_author("reader"),"inputs":[{"path":"proposal","kind":"blob","digest":pd}]});
+        assert!(build_prospective_review_packet_at(tmp.path(), &request, &ctx).is_err());
+        request["inputs"]
+            .as_array_mut()
+            .ok_or("Missing inputs")?
+            .push(json!({"path":"snapshot","kind":"blob","digest":sd}));
+        let packet = build_prospective_review_packet_at(tmp.path(), &request, &ctx)?;
+        assert_eq!(read_list(&packet["packet"]["evidence"])?.len(), 2);
+        std::fs::write(tmp.path().join("snapshot"), b"{\"files\":[]}\n")?;
+        assert!(build_prospective_review_packet_at(tmp.path(), &request, &ctx).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn prospective_subjects_capture_immutable_inputs() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let ctx = build_strategy_context_data(&sample_state()?)?;
+        let path = root.join("input");
+        std::fs::write(&path, b"abc")?;
+        let digest = super::super::compute_sha256_hex(b"abc");
+        let mut request = json!({"kind":"proposal","subject":{"claim":{"statement":"test"},"task":{"kind":"proof"}},
+            "claim_digest":compute_canonical_digest(&json!({"statement":"test"}))?,"reviewer":make_author("reader"),
+            "inputs":[{"path":"input","kind":"artifact","digest":digest}],
+            "openness":{"schema_version":2,"statement":"test","searches":[],"neighbours":[]}});
+        assert!(build_prospective_review_packet(&request, &ctx).is_err());
+        let packet = build_prospective_review_packet_at(root, &request, &ctx)?;
+        assert_eq!(
+            packet["packet"]["scientific_context"]["openness_minimum"],
+            request["openness"]
+        );
+        assert_eq!(
+            packet["packet"]["scientific_context"]["supplementary_inputs"][0]["artifact"]["sha256"],
+            digest
+        );
+        request["kind"] = json!("recovery");
+        request["subject"] = json!({"snapshot_digest":digest});
+        assert!(build_prospective_review_packet_at(root, &request, &ctx).is_err());
+        request["claim_digest"] = Value::Null;
+        build_prospective_review_packet_at(root, &request, &ctx)?;
+        for bytes in [b"xyz".as_slice(), b""] {
+            std::fs::write(&path, bytes)?;
+            assert!(build_prospective_review_packet_at(root, &request, &ctx).is_err());
+        }
+        std::fs::remove_file(&path)?;
+        assert!(build_prospective_review_packet_at(root, &request, &ctx).is_err());
+        #[cfg(unix)]
+        {
+            let external = tempfile::tempdir()?;
+            std::fs::write(external.path().join("file"), b"abc")?;
+            std::os::unix::fs::symlink(external.path().join("file"), &path)?;
+            assert!(build_prospective_review_packet_at(root, &request, &ctx).is_err());
+        }
+        assert_eq!(packet["packet"]["evidence"][0]["data"], "YWJj");
+        Ok(())
     }
 
     #[test]
@@ -973,37 +1554,58 @@ mod tests {
 
     #[test]
     fn related_successor_needs_newer_evidence_and_same_node_cannot_retry() -> CoreResult<()> {
-        for (node, revision, ok) in [("past", 4, false), ("n", 5, false), ("past", 5, true)] {
-            let mut s = sample_state()?;
-            s.nodes.insert(
-                "past".into(),
-                json!({"status":"retreated","account_id":"a"}),
-            );
-            let fid = format!("strategy-failure:{node}:m");
-            s.strategy_failures.insert(
-                fid.clone(),
-                StrategyFailure {
-                    node_id: node.into(),
-                    strategy: "m".into(),
-                    revision: 4,
-                    observation: "failure".into(),
-                    problem_digest: None,
-                    source: json!({}),
-                },
-            );
-            s.checkpoints.insert("c".into(), json!({}));
-            s.evidence_ordinals.insert("checkpoint:c".into(), revision);
-            let mut spec = make_spec(&build_strategy_context_data(&s)?)?;
-            spec["assessment"]["considered_failure_ids"] = json!([fid]);
-            spec["assessment"]["assessments"][0]["evidence_ids"] = json!(["checkpoint:c"]);
-            spec["review"]["subject_digest"] =
-                json!(compute_canonical_digest(&spec["assessment"])?);
-            assert!(apply_spec(&mut s, &spec).is_err());
-            spec["assessment"]["assessments"][0]["failure_resolutions"] = json!([{"failure_id":fid,
-                "changed_input":"new bound","evidence_ids":["checkpoint:c"]}]);
-            spec["review"]["subject_digest"] =
-                json!(compute_canonical_digest(&spec["assessment"])?);
-            assert_eq!(apply_spec(&mut s, &spec).is_ok(), ok);
+        for (node, seq, ok) in [
+            ("past", 3, false),
+            ("past", 5, false),
+            ("n", 12, false),
+            ("past", 12, true),
+        ] {
+            for key in ["checkpoint:c", "acceptance:a", "run:r"] {
+                let mut s = sample_state()?;
+                s.nodes.insert(
+                    "past".into(),
+                    json!({"status":"retreated","account_id":"a"}),
+                );
+                let fid = format!("strategy-failure:{node}:m");
+                s.strategy_failures.insert(
+                    fid.clone(),
+                    StrategyFailure {
+                        node_id: node.into(),
+                        strategy: "m".into(),
+                        revision: 99,
+                        observation: "failure".into(),
+                        problem_digest: None,
+                        source: json!({}),
+                    },
+                );
+                s.checkpoints.insert("c".into(), json!({}));
+                s.acceptances
+                    .insert("a".into(), json!({"status":"accepted"}));
+                s.runs.insert("r".into(), json!({"status":"terminal"}));
+                s.evidence_ordinals.insert(key.into(), seq);
+                s.failure_observations.insert(
+                    fid.clone(),
+                    FailureObservation {
+                        failure_seq: 5,
+                        failure: s.strategy_failures[&fid].clone(),
+                    },
+                );
+                let before = build_strategy_context_data(&s)?;
+                s.strategy_failures.clear();
+                assert_eq!(before, build_strategy_context_data(&s)?);
+                assert_eq!(before["context"]["evidence"][&fid]["failure_seq"], 5);
+                let mut spec = make_spec(&build_strategy_context_data(&s)?)?;
+                spec["assessment"]["considered_failure_ids"] = json!([fid]);
+                spec["assessment"]["assessments"][0]["evidence_ids"] = json!([key]);
+                spec["review"]["subject_digest"] =
+                    json!(compute_canonical_digest(&spec["assessment"])?);
+                assert!(apply_spec(&mut s, &spec).is_err());
+                spec["assessment"]["assessments"][0]["failure_resolutions"] = json!([{"failure_id":fid,
+                "changed_input":"new bound","evidence_ids":[key]}]);
+                spec["review"]["subject_digest"] =
+                    json!(compute_canonical_digest(&spec["assessment"])?);
+                assert_eq!(apply_spec(&mut s, &spec).is_ok(), ok);
+            }
         }
         Ok(())
     }
@@ -1087,7 +1689,10 @@ mod tests {
         assert!(build_prospective_review_packet(&request, &ctx).is_err());
         request["claim_digest"] = spec["review"]["claim_digest"].clone();
         apply_spec(&mut s, &spec)?;
-        let after = build_prospective_review_packet(&request, &build_strategy_context_data(&s)?)?;
+        let current = build_strategy_context_data(&s)?;
+        assert!(build_prospective_review_packet(&request, &current).is_err());
+        request["subject"]["context_digest"] = current["context_digest"].clone();
+        let after = build_prospective_review_packet(&request, &current)?;
         assert_ne!(packet["packet_sha256"], after["packet_sha256"]);
         Ok(())
     }
