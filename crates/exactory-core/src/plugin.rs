@@ -11,15 +11,19 @@ use serde_json::{Map, Value, json};
 
 use crate::CLI_VERSION_STR;
 use crate::error::{CoreError, CoreResult};
-use crate::fs_atomic::{compute_sha256_hex, read_regular_file, write_atomic_bytes};
+use crate::fs_atomic::{
+    compute_sha256_hex, read_confined_regular_file, read_regular_file, write_atomic_bytes,
+    write_atomic_executable_bytes,
+};
 use crate::gates::{
     CANNOT_CHECK_GUIDANCE_MSG, GateDecision, StopDecision, ToolAction, discover_registries_strict,
     evaluate_attack_files_gate, evaluate_autopilot_stop, evaluate_decision_log_gate,
     evaluate_experiment_exec_gate, evaluate_paper_authorship_hook, evaluate_references_edit_hook,
-    evaluate_unit_flow_gate, find_attack_workspace, find_search_tree_root,
-    is_read_only_fallback_action, is_separator, resolve_effective_path, split_shell_words,
+    evaluate_unit_flow_gate, find_attack_workspace, find_search_tree_root, is_separator,
+    resolve_effective_path, split_shell_words,
 };
 use crate::math_search::{SearchCommandRequest, execute_search_command};
+use crate::validation::{DEFAULT_JSON_MAX_DEPTH, parse_strict_json};
 
 const UPDATE_RESTART_MSG: &str =
     "[exactory] The Exactory plugin was updated during this session; start a new session.";
@@ -31,6 +35,17 @@ const ACTIVITY_LOG_FILE_NAME: &str = "activity.jsonl";
 const MAX_ACTIVITY_ENTRIES_COUNT: usize = 200;
 const DEFAULT_AUTOPILOT_MAX_COUNT: i64 = 50;
 const HOOK_WRAPPER_REL_PATH: &str = "bin/exactory-hook";
+pub const MULTICALL_WRAPPER_NAMES: &[&str] = &[
+    "exactory-check",
+    "exactory-cohort",
+    "exactory-derive",
+    "exactory-draft",
+    "exactory-lab",
+    "exactory-math",
+    "exactory-problem",
+    "exactory-research",
+    "exactory-review",
+];
 const PLUGIN_MANIFEST_REL_PATHS: &[&str] = &[
     ".claude-plugin/plugin.json",
     ".codex-plugin/plugin.json",
@@ -165,18 +180,105 @@ pub struct HookResponse {
     pub stderr: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum HookIssue {
+    PolicyDenial(&'static str),
+    InvalidInput(&'static str),
+    ControllerDecision(&'static str),
+    ControllerError(&'static str),
+    ResolutionError,
+    ProcessError(&'static str),
+    OutputError,
+}
+
+#[derive(Clone, Copy)]
+struct HookContext {
+    host: PluginHost,
+    event: HookEvent,
+    target: HookTarget,
+}
+
+impl HookContext {
+    fn is_registered(self) -> bool {
+        SHARED_HOOK_REGISTRATIONS
+            .iter()
+            .any(|reg| reg.event == self.event && reg.target == self.target)
+            || matches!(
+                (self.host, self.event, self.target),
+                // Claude also supports direct invocation of the session guidance hook.
+                (_, HookEvent::SessionStart, HookTarget::SessionStart)
+                    | (
+                        PluginHost::Antigravity,
+                        HookEvent::PreInvocation,
+                        HookTarget::FlushAdvisories
+                    )
+            )
+    }
+
+    fn diagnose(
+        self,
+        mut response: HookResponse,
+        issue: HookIssue,
+        cwd: Option<&Path>,
+        rule: Option<&str>,
+    ) -> HookResponse {
+        response.stderr = Some(build_hook_diagnostic(
+            Some(self),
+            issue,
+            cwd,
+            rule,
+            response.exit_code,
+        ));
+        response
+    }
+}
+
+// Only typed hook identities, constant codes and gate-owned rule identifiers may
+// enter stderr. Human-readable reasons belong to the host response.
+fn build_hook_diagnostic(
+    context: Option<HookContext>,
+    issue: HookIssue,
+    cwd: Option<&Path>,
+    rule: Option<&str>,
+    exit_code: i32,
+) -> String {
+    let (classification, code) = match issue {
+        HookIssue::PolicyDenial(code) => ("policy_denial", code),
+        HookIssue::InvalidInput(code) => ("invalid_input", code),
+        HookIssue::ControllerDecision(code) => ("controller_decision", code),
+        HookIssue::ControllerError(code) => ("controller_error", code),
+        HookIssue::ResolutionError => ("resolution_error", "missing_hook_wrapper"),
+        HookIssue::ProcessError(code) => ("process_error", code),
+        HookIssue::OutputError => ("output_error", "stdout_write_failed"),
+    };
+    let cwd = cwd.map_or_else(resolve_default_cwd, Path::to_path_buf);
+    let cwd_id = compute_sha256_hex(cwd.as_os_str().as_encoded_bytes());
+    json!({
+        "component": "exactory-hook",
+        "version": CLI_VERSION_STR,
+        "host": context.map(|ctx| ctx.host.as_str()),
+        "event": context.map(|ctx| ctx.event.as_wire_name()),
+        "target": context.map(|ctx| ctx.target.as_cli_str()),
+        "classification": classification,
+        "code": code,
+        "rule": rule,
+        "cwd_id": &cwd_id[..24],
+        "exit_code": exit_code,
+    })
+    .to_string()
+}
+
 #[derive(Debug, Clone)]
 enum SharedHookOutcome {
     Empty,
-    DenyPreTool { reason: String },
-    BlockStop { reason: String },
-    AdditionalContext { event_name: String, text: String },
+    DenyPreTool { reason: String, rule: String },
+    BlockStop { reason: String, code: &'static str },
+    AdditionalContext { text: String },
 }
 
 #[derive(Debug, Clone)]
 struct NormalizedEvent {
     cwd: PathBuf,
-    event_name: String,
     qualified_session_id: Option<String>,
     tool_name: Option<String>,
     tool_input: Value,
@@ -596,10 +698,7 @@ fn parse_antigravity_event(
         let mapped = match name {
             "run_command" => {
                 let cmd = require_optional_string(&args, "CommandLine")?;
-                (
-                    "Bash".to_string(),
-                    json!({"command": cmd.map_or(Value::Null, |s| Value::String(s.to_string()))}),
-                )
+                ("Bash".to_string(), json!({"command": cmd}))
             }
             "write_file" | "edit_file" => {
                 let path = args
@@ -637,7 +736,6 @@ fn parse_antigravity_event(
 
     Ok(NormalizedEvent {
         cwd,
-        event_name: event.as_wire_name().to_string(),
         qualified_session_id,
         tool_name,
         tool_input,
@@ -663,11 +761,22 @@ fn is_tool_response_failed(resp: Option<&Value>) -> bool {
             .is_some_and(|c| c != 0)
 }
 
-fn parse_standard_event(
-    host: PluginHost,
-    event: HookEvent,
-    raw: &Map<String, Value>,
-) -> CoreResult<NormalizedEvent> {
+fn read_aliased_string<'a>(
+    fields: &'a Map<String, Value>,
+    primary: &str,
+    alias: &str,
+) -> CoreResult<Option<&'a str>> {
+    let value = require_optional_string(fields, primary)?;
+    let alternate = require_optional_string(fields, alias)?;
+    if fields.contains_key(primary) && fields.contains_key(alias) && value != alternate {
+        return Err(CoreError::Validation(
+            "Conflicting tool input fields".into(),
+        ));
+    }
+    Ok(value.or(alternate))
+}
+
+fn parse_standard_event(host: PluginHost, raw: &Map<String, Value>) -> CoreResult<NormalizedEvent> {
     let base_cwd = match require_optional_string(raw, "cwd")? {
         Some(s) if !s.trim().is_empty() => {
             resolve_effective_path(&resolve_default_cwd(), Path::new(s))
@@ -687,7 +796,7 @@ fn parse_standard_event(
 
     let (cwd, tool_name, tool_input) = if matches!(
         raw_tool_name.as_deref(),
-        Some("Bash" | "exec_command" | "functions.exec_command")
+        Some("Bash" | "exec_command" | "functions.exec_command" | "run_command")
     ) {
         let merged_cwd = match require_optional_string(&input_map, "workdir")? {
             Some(workdir) if !workdir.trim().is_empty() => {
@@ -695,15 +804,22 @@ fn parse_standard_event(
             }
             _ => base_cwd,
         };
-        let command = if input_map.contains_key("cmd") {
-            require_optional_string(&input_map, "cmd")?
+        let command = if raw_tool_name.as_deref() == Some("run_command") {
+            require_optional_string(&input_map, "CommandLine")?
         } else {
-            require_optional_string(&input_map, "command")?
+            read_aliased_string(&input_map, "command", "cmd")?
         };
         (
             merged_cwd,
             Some("Bash".to_string()),
-            json!({"command": command.map_or(Value::Null, |s| Value::String(s.to_string()))}),
+            json!({"command": command}),
+        )
+    } else if raw_tool_name.as_deref() == Some("NotebookEdit") {
+        let path = read_aliased_string(&input_map, "notebook_path", "file_path")?;
+        (
+            base_cwd,
+            Some("Edit".to_string()),
+            json!({"file_path": path}),
         )
     } else {
         if matches!(
@@ -711,22 +827,14 @@ fn parse_standard_event(
             Some("Read" | "Write" | "Edit" | "Delete")
         ) {
             let _ = require_optional_string(&input_map, "file_path")?;
-        } else if raw_tool_name.as_deref() == Some("NotebookEdit") {
-            let _ = require_optional_string(&input_map, "notebook_path")?;
         }
         (base_cwd, raw_tool_name, Value::Object(input_map))
     };
 
     let is_failed_response = is_tool_response_failed(raw.get("tool_response"));
-    let event_name = raw
-        .get("hook_event_name")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| event.as_wire_name())
-        .to_string();
 
     Ok(NormalizedEvent {
         cwd,
-        event_name,
         qualified_session_id: qualify_session_id(
             host,
             raw.get("session_id").and_then(Value::as_str),
@@ -746,11 +854,114 @@ fn parse_standard_event(
     })
 }
 
+fn validate_pre_tool_input(ev: &NormalizedEvent) -> Result<(), HookIssue> {
+    let Some(name) = ev
+        .tool_name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty() && name.trim() == *name)
+    else {
+        return Err(HookIssue::InvalidInput("invalid_tool_name"));
+    };
+    let (field, code) = match name {
+        "Bash" => ("command", "invalid_command"),
+        "Write" | "Edit" | "Delete" => ("file_path", "invalid_file_path"),
+        "NotebookEdit" => ("notebook_path", "invalid_file_path"),
+        _ => return Ok(()),
+    };
+    if !ev
+        .tool_input
+        .get(field)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0'))
+    {
+        return Err(HookIssue::InvalidInput(code));
+    }
+    Ok(())
+}
+
+// The write gate checks the files on disk. Also compare both ends of moves and
+// deleted paths against the evidence that the same patch would invalidate.
+fn check_unit_patch_sequence(
+    cwd: &Path,
+    targets: &[(String, PatchOperation)],
+) -> Result<(), HookIssue> {
+    if targets.len() < 2 {
+        return Ok(());
+    }
+    let resolved: HashSet<PathBuf> = targets
+        .iter()
+        .map(|(path, _)| resolve_effective_path(cwd, Path::new(path)))
+        .collect();
+    for path in &resolved {
+        if !matches!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("draft.md" | "evaluation.md")
+        ) {
+            continue;
+        }
+        let Some(workspace) = find_attack_workspace(path) else {
+            continue;
+        };
+        let Some(unit_dir) = path.parent() else {
+            continue;
+        };
+        let Some(number) = unit_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !number.chars().all(char::is_numeric)
+            || unit_dir.parent() != Some(&workspace.join("units"))
+        {
+            continue;
+        }
+        let conflict = HookIssue::PolicyDenial("combined_unit_changes");
+        if resolved.contains(&unit_dir.join("unit.json")) {
+            return Err(conflict);
+        }
+        let invalid = HookIssue::PolicyDenial("unverifiable_unit_evidence");
+        let bytes = read_confined_regular_file(&workspace, &format!("units/{number}/unit.json"))
+            .ok()
+            .flatten()
+            .ok_or(invalid)?;
+        let unit = parse_strict_json(
+            std::str::from_utf8(&bytes).map_err(|_| invalid)?,
+            DEFAULT_JSON_MAX_DEPTH,
+        )
+        .map_err(|_| invalid)?;
+        let Some(evidence) = unit.get("evidence") else {
+            // Historical metadata-only stamps need not have an evidence list.
+            continue;
+        };
+        for item in evidence.as_array().ok_or(invalid)? {
+            let entry = item.as_str().ok_or(invalid)?.trim();
+            let rel = entry.trim_end_matches('/');
+            if rel.contains(['\0', '\\'])
+                || rel.split('/').any(|part| matches!(part, "" | "." | ".."))
+            {
+                return Err(invalid);
+            }
+            if resolved.contains(&workspace.join(rel)) {
+                return Err(conflict);
+            }
+            let step = rel.strip_prefix("deterministic/").unwrap_or(rel);
+            if !step.contains('/') {
+                let dir = workspace.join("deterministic").join(step);
+                if ["result.json", "inspection.log", "verification-receipt.json"]
+                    .iter()
+                    .any(|name| resolved.contains(&dir.join(name)))
+                {
+                    return Err(conflict);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn expand_codex_patch_events(
     event: HookEvent,
     target: HookTarget,
-    base: NormalizedEvent,
-) -> CoreResult<Vec<NormalizedEvent>> {
+    mut base: NormalizedEvent,
+) -> Result<Vec<NormalizedEvent>, HookIssue> {
     if base.tool_name.as_deref() != Some("apply_patch") {
         return Ok(vec![base]);
     }
@@ -758,47 +969,15 @@ fn expand_codex_patch_events(
         .tool_input
         .get("command")
         .and_then(Value::as_str)
-        .ok_or_else(|| CoreError::Validation("Missing apply_patch command string".into()))?;
-    let targets = parse_apply_patch_targets(patch_text)?;
-
+        .ok_or(HookIssue::InvalidInput("missing_patch"))?;
+    let targets = parse_apply_patch_targets(patch_text)
+        .map_err(|_| HookIssue::InvalidInput("invalid_patch"))?;
     if target == HookTarget::EnforceUnitFlow {
-        let resolved: HashSet<PathBuf> = targets
-            .iter()
-            .map(|(p, _)| resolve_effective_path(&base.cwd, Path::new(p)))
-            .collect();
-        for path in &resolved {
-            let Some(unit_dir) = path.parent() else {
-                continue;
-            };
-            let Some(units_dir) = unit_dir.parent() else {
-                continue;
-            };
-            let Some(workspace) = units_dir.parent() else {
-                continue;
-            };
-            let is_digit_dir = unit_dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|s| !s.is_empty() && s.chars().all(char::is_numeric));
-            let is_units = units_dir.file_name().and_then(|n| n.to_str()) == Some("units");
-            let is_target_doc = matches!(
-                path.file_name().and_then(|n| n.to_str()),
-                Some("draft.md" | "evaluation.md")
-            );
-            if is_digit_dir
-                && is_units
-                && is_target_doc
-                && find_attack_workspace(path).as_deref() == Some(workspace)
-                && resolved.contains(&unit_dir.join("unit.json"))
-            {
-                return Err(CoreError::Validation(
-                    "Run check-unit after editing unit.json, then write the draft in a separate patch"
-                        .to_string(),
-                ));
-            }
-        }
+        check_unit_patch_sequence(&base.cwd, &targets)?;
     }
 
+    // Do not clone the entire patch for every target.
+    base.tool_input = Value::Null;
     let is_pre = event == HookEvent::PreToolUse;
     let expanded = targets
         .into_iter()
@@ -883,13 +1062,52 @@ fn find_harness_invocation(segment: &[String]) -> Option<(usize, String)> {
     for (idx, tok) in segment.iter().enumerate() {
         let base = tok.rsplit('/').next().unwrap_or(tok);
         if matches!(base, "exactory-math" | "attack.py") {
-            return Some((idx + 1, segment[..=idx].join(" ")));
+            return Some((idx + 1, tok.clone()));
         }
-        if base == "exactory" && segment.get(idx + 1).map(String::as_str) == Some("math") {
-            return Some((idx + 2, segment[..=idx + 1].join(" ")));
+        if base == "exactory" {
+            let group =
+                idx + 1 + usize::from(segment.get(idx + 1).is_some_and(|arg| arg == "--verbose"));
+            if segment.get(group).is_some_and(|arg| arg == "math") {
+                return Some((group + 1, segment[idx..=group].join(" ")));
+            }
+        }
+        // Arguments to an ordinary command are data, not another invocation.
+        if !matches!(base, "env" | "command" | "time" | "python" | "python3")
+            && !tok.contains('=')
+            && !tok.starts_with('-')
+        {
+            return None;
         }
     }
     None
+}
+
+// Only the PostToolUse activity recorder uses this classification.
+fn is_math_inspection(args: &[String]) -> bool {
+    let mut words = args.iter().map(String::as_str);
+    let mut next_operand = || {
+        while let Some(word) = words.next() {
+            match word {
+                "--workspace" | "--workspace-root" | "--attack-root" => {
+                    words.next();
+                }
+                flag if flag.starts_with('-') => continue,
+                _ => return Some(word),
+            }
+        }
+        None
+    };
+    match next_operand() {
+        Some("skill-dir" | "check-problem" | "status" | "budget" | "audit") => true,
+        Some("task") => next_operand() == Some("list"),
+        Some("search") => matches!(
+            next_operand(),
+            Some(
+                "status" | "guard-status" | "next" | "strategy-context" | "review-packet" | "audit"
+            )
+        ),
+        _ => false,
+    }
 }
 
 fn extract_workspace_root_arg(args: &[String]) -> Option<PathBuf> {
@@ -946,14 +1164,17 @@ fn describe_activity(ev: &NormalizedEvent) -> Option<(PathBuf, String, String, b
     if tool == "Bash" {
         let command = ev.tool_input.get("command").and_then(Value::as_str)?;
         let tokens = split_shell_words(command).ok()?;
+        let mut fallback_segments = Vec::new();
         for segment in tokens.split(|tok| is_separator(tok)) {
             let Some((args_start, display_prefix)) = find_harness_invocation(segment) else {
+                fallback_segments.push(segment);
                 continue;
             };
             let seg_args = &segment[args_start..];
-            if seg_args.iter().any(|tok| tok == "--check") {
+            if is_math_inspection(seg_args) || seg_args.iter().any(|tok| tok == "--check") {
                 continue;
             }
+            fallback_segments.push(segment);
             let raw_attack_root = extract_attack_root_arg(seg_args);
             let effective_base = match extract_workspace_root_arg(seg_args) {
                 Some(ws_arg) => resolve_effective_path(&ev.cwd, &ws_arg),
@@ -1002,62 +1223,62 @@ fn describe_activity(ev: &NormalizedEvent) -> Option<(PathBuf, String, String, b
                 }
             }
         }
-        for tok in &tokens {
-            if tok.starts_with('-') || is_separator(tok) {
-                continue;
-            }
-            let by_path = resolve_effective_path(&ev.cwd, Path::new(tok));
-            if let Some(ws) = find_attack_workspace(&by_path) {
-                let target = if find_search_tree_root(&ws).is_some() {
-                    by_path
-                        .strip_prefix(&ws)
-                        .map_or_else(|_| ".".into(), |r| r.to_string_lossy().replace('\\', "/"))
-                } else {
-                    command.chars().take(160).collect()
-                };
-                return Some((ws, tool.to_string(), target, false));
+        for segment in fallback_segments {
+            for tok in segment {
+                if tok.starts_with('-') {
+                    continue;
+                }
+                let by_path = resolve_effective_path(&ev.cwd, Path::new(tok));
+                if let Some(ws) = find_attack_workspace(&by_path) {
+                    let target = if find_search_tree_root(&ws).is_some() {
+                        by_path
+                            .strip_prefix(&ws)
+                            .map_or_else(|_| ".".into(), |r| r.to_string_lossy().replace('\\', "/"))
+                    } else {
+                        segment.join(" ").chars().take(160).collect()
+                    };
+                    return Some((ws, tool.to_string(), target, false));
+                }
             }
         }
     }
     None
 }
 
-fn record_attack_activity(ev: &NormalizedEvent) {
+fn record_attack_activity(ev: &NormalizedEvent) -> Result<(), HookIssue> {
     if ev.is_failed_response {
-        return;
+        return Ok(());
     }
     let Some((workspace, tool, target, is_harness_cmd)) = describe_activity(ev) else {
-        return;
+        return Ok(());
     };
-    let Ok(dir_handle) = File::open(&workspace) else {
-        return;
-    };
-    if dir_handle.lock().is_err() {
-        return;
-    }
+    let dir_handle =
+        File::open(&workspace).map_err(|_| HookIssue::ProcessError("activity_open_failed"))?;
+    dir_handle
+        .lock()
+        .map_err(|_| HookIssue::ProcessError("activity_lock_failed"))?;
     let _dir_lock = crate::store::FileLockGuard::from_locked_file(dir_handle);
 
     let log_path = workspace.join(ACTIVITY_LOG_FILE_NAME);
-    let existing_lines: Vec<Value> = read_regular_file(&log_path)
-        .ok()
-        .map(|bytes| {
-            String::from_utf8_lossy(&bytes)
-                .lines()
-                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    let existing_lines: Vec<Value> = match read_regular_file(&log_path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect(),
+        Err(CoreError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(_) => return Err(HookIssue::ProcessError("activity_read_failed")),
+    };
 
     if tool == "Bash" && !is_harness_cmd {
         let Some(sid) = ev.qualified_session_id.as_deref() else {
-            return;
+            return Ok(());
         };
         let has_prior_harness = existing_lines.iter().any(|entry| {
             entry.get("harness_command").and_then(Value::as_bool) == Some(true)
                 && entry.get("session_id").and_then(Value::as_str) == Some(sid)
         });
         if !has_prior_harness {
-            return;
+            return Ok(());
         }
     }
 
@@ -1107,14 +1328,15 @@ fn record_attack_activity(ev: &NormalizedEvent) {
             encoded.push('\n');
         }
     }
-    let _ = write_atomic_bytes(&log_path, encoded.as_bytes(), false);
+    write_atomic_bytes(&log_path, encoded.as_bytes(), false)
+        .map_err(|_| HookIssue::ProcessError("activity_write_failed"))
 }
 
 fn select_lifecycle_root(
     cwd: &Path,
     qualified_session_id: Option<&str>,
     is_stop: bool,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<PathBuf>, HookIssue> {
     let resolved_cwd = resolve_effective_path(cwd, Path::new("."));
     let mut direct_roots: BTreeSet<PathBuf> = BTreeSet::new();
     for anc in resolved_cwd.ancestors() {
@@ -1122,7 +1344,8 @@ fn select_lifecycle_root(
             direct_roots.insert(anc.to_path_buf());
         }
     }
-    let snapshot = discover_registries_strict(&resolved_cwd, &[])?;
+    let snapshot = discover_registries_strict(&resolved_cwd, &[])
+        .map_err(|_| HookIssue::ControllerError("registry_discovery_failed"))?;
     let bound = qualified_session_id
         .and_then(|sid| snapshot.sessions.get(sid))
         .map(|p| resolve_effective_path(Path::new("/"), p));
@@ -1134,13 +1357,11 @@ fn select_lifecycle_root(
         return Ok(None);
     }
     if qualified_session_id.is_none() {
-        return Err("Session identity is unavailable; focus a math-solver objective explicitly before resuming.".into());
+        return Err(HookIssue::ControllerError("missing_session_identity"));
     }
     if let Some(bound_root) = bound {
         if direct_roots.iter().any(|direct| direct != &bound_root) {
-            return Err(
-                "Current directory math-solver root conflicts with the session binding.".into(),
-            );
+            return Err(HookIssue::ControllerError("session_root_conflict"));
         }
         return Ok(Some(bound_root));
     }
@@ -1148,22 +1369,18 @@ fn select_lifecycle_root(
         return Ok(direct_roots.into_iter().next());
     }
     if direct_roots.len() > 1 {
-        return Err("Multiple nested math-solver roots detected.".into());
+        return Err(HookIssue::ControllerError("ambiguous_search_root"));
     }
     Ok(None)
 }
 
-fn run_math_lifecycle_hook(ev: &NormalizedEvent, is_stop: bool) -> SharedHookOutcome {
-    let event_name = if is_stop { "Stop" } else { "SessionStart" }.to_string();
-    let root = match select_lifecycle_root(&ev.cwd, ev.qualified_session_id.as_deref(), is_stop) {
-        Ok(Some(path)) => path,
-        Ok(None) => return SharedHookOutcome::Empty,
-        Err(err) => {
-            return SharedHookOutcome::AdditionalContext {
-                event_name,
-                text: format!("[math-solver] {err}"),
-            };
-        }
+fn run_math_lifecycle_hook(
+    ev: &NormalizedEvent,
+    is_stop: bool,
+) -> Result<SharedHookOutcome, HookIssue> {
+    let Some(root) = select_lifecycle_root(&ev.cwd, ev.qualified_session_id.as_deref(), is_stop)?
+    else {
+        return Ok(SharedHookOutcome::Empty);
     };
 
     if !is_stop {
@@ -1183,25 +1400,21 @@ fn run_math_lifecycle_hook(ev: &NormalizedEvent, is_stop: bool) -> SharedHookOut
                     .and_then(Value::as_str)
                     .unwrap_or("replan");
                 if action == "ended" {
-                    return SharedHookOutcome::Empty;
+                    return Ok(SharedHookOutcome::Empty);
                 }
                 let objective_id = result
                     .get("objective_id")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown");
                 let revision = result.get("revision").and_then(Value::as_u64).unwrap_or(0);
-                SharedHookOutcome::AdditionalContext {
-                    event_name,
+                Ok(SharedHookOutcome::AdditionalContext {
                     text: format!(
                         "[math-solver] Active objective '{objective_id}' (root: {}, revision {revision}): next action is '{action}'.",
                         root.display()
                     ),
-                }
+                })
             }
-            Err(err) => SharedHookOutcome::AdditionalContext {
-                event_name,
-                text: format!("[math-solver] Unable to query next action: {err}"),
-            },
+            Err(_) => Err(HookIssue::ControllerError("next_action_failed")),
         };
     }
 
@@ -1223,16 +1436,16 @@ fn run_math_lifecycle_hook(ev: &NormalizedEvent, is_stop: bool) -> SharedHookOut
             request_id: None,
             is_check: false,
         };
-        if let Ok(status) = execute_search_command(&root, &status_req) {
-            let exec_status = status
-                .get("execution_status")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if matches!(exec_status, "ended" | "resolved")
-                || (exec_status == "paused" && is_stop_hook_active)
-            {
-                return SharedHookOutcome::Empty;
-            }
+        let status = execute_search_command(&root, &status_req)
+            .map_err(|_| HookIssue::ControllerError("status_failed"))?;
+        let exec_status = status
+            .get("execution_status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(exec_status, "ended" | "resolved")
+            || (exec_status == "paused" && is_stop_hook_active)
+        {
+            return Ok(SharedHookOutcome::Empty);
         }
     }
 
@@ -1259,29 +1472,28 @@ fn run_math_lifecycle_hook(ev: &NormalizedEvent, is_stop: bool) -> SharedHookOut
         request_id: Some(&req_id),
         is_check: false,
     };
-    match execute_search_command(&root, &req) {
-        Ok(response) => {
-            let decision = response.get("result").and_then(|r| r.get("decision"));
-            let kind = decision
-                .and_then(|d| d.get("kind"))
-                .and_then(Value::as_str)
-                .unwrap_or("allow");
-            let reason = decision
-                .and_then(|d| d.get("reason"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if matches!(kind, "continue" | "summary_then_stop") {
-                SharedHookOutcome::BlockStop {
-                    reason: format!("[math-solver] {reason}"),
-                }
-            } else {
-                SharedHookOutcome::Empty
-            }
-        }
-        Err(err) => SharedHookOutcome::AdditionalContext {
-            event_name,
-            text: format!("[math-solver] Unable to record stop accounting: {err}"),
-        },
+    let response = execute_search_command(&root, &req)
+        .map_err(|_| HookIssue::ControllerError("stop_accounting_failed"))?;
+    let decision = &response["result"]["decision"];
+    let code = match decision["kind"].as_str() {
+        Some("continue") => "continue",
+        Some("summary_then_stop") => "summary_then_stop",
+        Some("allow") => return Ok(SharedHookOutcome::Empty),
+        _ => return Err(HookIssue::ControllerError("invalid_stop_decision")),
+    };
+    let reason = decision["reason"]
+        .as_str()
+        .ok_or(HookIssue::ControllerError("missing_stop_reason"))?;
+    Ok(SharedHookOutcome::BlockStop {
+        reason: format!("[math-solver] {reason}"),
+        code,
+    })
+}
+
+fn map_gate_decision(decision: GateDecision) -> SharedHookOutcome {
+    match decision {
+        GateDecision::Allow => SharedHookOutcome::Empty,
+        GateDecision::Deny { rule, reason } => SharedHookOutcome::DenyPreTool { rule, reason },
     }
 }
 
@@ -1290,60 +1502,38 @@ fn dispatch_single_event(
     target: HookTarget,
     plugin_root: Option<&Path>,
     ev: &NormalizedEvent,
-) -> CoreResult<SharedHookOutcome> {
+) -> Result<SharedHookOutcome, HookIssue> {
     let outcome = match target {
         HookTarget::SessionStart => {
             let root = plugin_root.unwrap_or_else(|| Path::new("."));
             SharedHookOutcome::AdditionalContext {
-                event_name: "SessionStart".to_string(),
                 text: build_session_start_message(host, root),
             }
         }
         HookTarget::FlushAdvisories => SharedHookOutcome::Empty,
         HookTarget::GuardAttackFiles => {
-            match evaluate_attack_files_gate(&ev.cwd, &to_tool_action(ev)) {
-                GateDecision::Allow => SharedHookOutcome::Empty,
-                GateDecision::Deny { reason, .. } => SharedHookOutcome::DenyPreTool { reason },
-            }
+            map_gate_decision(evaluate_attack_files_gate(&ev.cwd, &to_tool_action(ev)))
         }
-        HookTarget::GuardExperimentExec => {
+        HookTarget::GuardExperimentExec | HookTarget::EnforceDecisionLog => {
             if ev.tool_name.as_deref() != Some("Bash") {
                 SharedHookOutcome::Empty
             } else {
-                let cmd = ev
-                    .tool_input
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                match evaluate_experiment_exec_gate(&ev.cwd, cmd) {
-                    GateDecision::Allow => SharedHookOutcome::Empty,
-                    GateDecision::Deny { reason, .. } => SharedHookOutcome::DenyPreTool { reason },
-                }
-            }
-        }
-        HookTarget::EnforceDecisionLog => {
-            if ev.tool_name.as_deref() != Some("Bash") {
-                SharedHookOutcome::Empty
-            } else {
-                let cmd = ev
-                    .tool_input
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                match evaluate_decision_log_gate(&ev.cwd, cmd) {
-                    GateDecision::Allow => SharedHookOutcome::Empty,
-                    GateDecision::Deny { reason, .. } => SharedHookOutcome::DenyPreTool { reason },
-                }
+                let cmd = ev.tool_input["command"]
+                    .as_str()
+                    .ok_or(HookIssue::InvalidInput("invalid_command"))?;
+                map_gate_decision(if target == HookTarget::GuardExperimentExec {
+                    evaluate_experiment_exec_gate(&ev.cwd, cmd)
+                } else {
+                    evaluate_decision_log_gate(&ev.cwd, cmd)
+                })
             }
         }
         HookTarget::EnforceUnitFlow => {
-            if !matches!(ev.tool_name.as_deref(), Some("Write" | "Edit")) {
-                SharedHookOutcome::Empty
-            } else if let Some(path) = ev.tool_input.get("file_path").and_then(Value::as_str) {
-                match evaluate_unit_flow_gate(&ev.cwd, Path::new(path)) {
-                    GateDecision::Allow => SharedHookOutcome::Empty,
-                    GateDecision::Deny { reason, .. } => SharedHookOutcome::DenyPreTool { reason },
-                }
+            if matches!(ev.tool_name.as_deref(), Some("Write" | "Edit")) {
+                let path = ev.tool_input["file_path"]
+                    .as_str()
+                    .ok_or(HookIssue::InvalidInput("invalid_file_path"))?;
+                map_gate_decision(evaluate_unit_flow_gate(&ev.cwd, Path::new(path)))
             } else {
                 SharedHookOutcome::Empty
             }
@@ -1357,7 +1547,6 @@ fn dispatch_single_event(
                 SharedHookOutcome::Empty
             } else {
                 SharedHookOutcome::AdditionalContext {
-                    event_name: ev.event_name.clone(),
                     text: format!(
                         "[exactory-check] Offline bibliography findings:\n- {}",
                         findings.join("\n- ")
@@ -1374,26 +1563,35 @@ fn dispatch_single_event(
             SharedHookOutcome::Empty
         }
         HookTarget::RecordAttackActivity => {
-            record_attack_activity(ev);
+            record_attack_activity(ev)?;
             SharedHookOutcome::Empty
         }
-        HookTarget::ResumeAttack => run_math_lifecycle_hook(ev, false),
-        HookTarget::ContinueAttack => run_math_lifecycle_hook(ev, true),
+        HookTarget::ResumeAttack => return run_math_lifecycle_hook(ev, false),
+        HookTarget::ContinueAttack => return run_math_lifecycle_hook(ev, true),
         HookTarget::ContinueAutopilot => {
             let is_assigned =
                 std::env::var("EXACTORY_ASSIGNED_SESSION").is_ok_and(|val| !val.is_empty());
             let max_advances = match std::env::var("EXACTORY_AUTOPILOT_MAX") {
-                Ok(raw_max) => raw_max.trim().parse::<i64>().map_err(|_| {
-                    CoreError::Validation(format!(
-                        "Invalid EXACTORY_AUTOPILOT_MAX integer: '{raw_max}'"
-                    ))
-                })?,
-                Err(_) => DEFAULT_AUTOPILOT_MAX_COUNT,
+                Ok(raw_max) => raw_max
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| HookIssue::InvalidInput("invalid_autopilot_max"))?,
+                Err(std::env::VarError::NotPresent) => DEFAULT_AUTOPILOT_MAX_COUNT,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(HookIssue::InvalidInput("invalid_autopilot_max"));
+                }
             };
             let is_stop_hook_active = ev.stop_hook_active != Some(false);
             match evaluate_autopilot_stop(&ev.cwd, max_advances, is_stop_hook_active, is_assigned) {
                 StopDecision::Allow => SharedHookOutcome::Empty,
-                StopDecision::Block { reason } => SharedHookOutcome::BlockStop { reason },
+                StopDecision::Block { reason } => SharedHookOutcome::BlockStop {
+                    code: if reason.starts_with("[ai-science] Reached") {
+                        "autopilot_cap"
+                    } else {
+                        "autopilot_continue"
+                    },
+                    reason,
+                },
             }
         }
     };
@@ -1404,97 +1602,125 @@ fn format_host_response(
     host: PluginHost,
     event: HookEvent,
     raw_obj: &Map<String, Value>,
-    outcome: SharedHookOutcome,
+    outcome: &SharedHookOutcome,
 ) -> HookResponse {
-    match host {
-        PluginHost::Antigravity => match (event, outcome) {
-            (HookEvent::PreToolUse, SharedHookOutcome::DenyPreTool { reason })
-            | (HookEvent::PreToolUse, SharedHookOutcome::BlockStop { reason }) => HookResponse {
-                exit_code: 0,
-                stdout: Some(
-                    json!({
-                        "decision": "deny",
-                        "reason": append_antigravity_guidance(&reason),
-                    })
-                    .to_string(),
-                ),
-                stderr: None,
-            },
-            (HookEvent::PreToolUse, _) => HookResponse {
-                exit_code: 0,
-                stdout: Some(json!({"decision": "allow"}).to_string()),
-                stderr: None,
-            },
-            (HookEvent::PostToolUse, SharedHookOutcome::AdditionalContext { text, .. }) => {
-                queue_antigravity_advisory(raw_obj, &text);
-                HookResponse {
-                    exit_code: 0,
-                    stdout: Some("{}".to_string()),
-                    stderr: None,
+    use SharedHookOutcome::{AdditionalContext, BlockStop, DenyPreTool, Empty};
+    let stdout = match (host, outcome) {
+        (PluginHost::Antigravity, DenyPreTool { reason, .. }) => Some(
+            json!({"decision": "deny", "reason": append_antigravity_guidance(reason)}).to_string(),
+        ),
+        (PluginHost::Antigravity, BlockStop { reason, .. }) => {
+            Some(json!({"decision": "continue", "reason": reason}).to_string())
+        }
+        (PluginHost::Antigravity, AdditionalContext { text })
+            if event == HookEvent::SessionStart =>
+        {
+            Some(build_antigravity_system_message(text))
+        }
+        (PluginHost::Antigravity, AdditionalContext { text })
+            if event == HookEvent::PostToolUse =>
+        {
+            queue_antigravity_advisory(raw_obj, text);
+            Some("{}".into())
+        }
+        (PluginHost::Antigravity, Empty) if event == HookEvent::PreToolUse => {
+            Some(json!({"decision": "allow"}).to_string())
+        }
+        (PluginHost::Antigravity, _) => Some("{}".into()),
+        (_, Empty) => None,
+        (_, DenyPreTool { reason, .. }) => Some(
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
                 }
-            }
-            (HookEvent::SessionStart, SharedHookOutcome::AdditionalContext { text, .. }) => {
-                HookResponse {
-                    exit_code: 0,
-                    stdout: Some(build_antigravity_system_message(&text)),
-                    stderr: None,
+            })
+            .to_string(),
+        ),
+        (_, BlockStop { reason, .. }) => {
+            Some(json!({"decision": "block", "reason": reason}).to_string())
+        }
+        (_, AdditionalContext { text }) => Some(
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": event.as_wire_name(),
+                    "additionalContext": text,
                 }
-            }
-            (HookEvent::Stop, SharedHookOutcome::BlockStop { reason }) => HookResponse {
-                exit_code: 0,
-                stdout: Some(json!({"decision": "continue", "reason": reason}).to_string()),
-                stderr: None,
-            },
-            (HookEvent::Stop, SharedHookOutcome::AdditionalContext { text, .. }) => HookResponse {
-                exit_code: 0,
-                stdout: Some("{}".to_string()),
-                stderr: Some(text),
-            },
-            _ => HookResponse {
-                exit_code: 0,
-                stdout: Some("{}".to_string()),
-                stderr: None,
-            },
-        },
-        PluginHost::Claude | PluginHost::Codex => match outcome {
-            SharedHookOutcome::Empty => HookResponse {
-                exit_code: 0,
-                stdout: None,
-                stderr: None,
-            },
-            SharedHookOutcome::DenyPreTool { reason } => HookResponse {
-                exit_code: 0,
-                stdout: Some(
-                    json!({
-                        "hookSpecificOutput": {
-                            "hookEventName": "PreToolUse",
-                            "permissionDecision": "deny",
-                            "permissionDecisionReason": reason,
-                        }
-                    })
-                    .to_string(),
+            })
+            .to_string(),
+        ),
+    };
+    HookResponse {
+        exit_code: 0,
+        stdout,
+        stderr: None,
+    }
+}
+
+impl HookContext {
+    fn fail(self, issue: HookIssue, cwd: Option<&Path>) -> HookResponse {
+        let invalid_transport = matches!(
+            issue,
+            HookIssue::InvalidInput("invalid_json" | "invalid_stdin") | HookIssue::ProcessError(_)
+        );
+        let (response, rule) = if self.event == HookEvent::PreToolUse
+            && !(self.host == PluginHost::Codex && invalid_transport)
+        {
+            let reason = match issue {
+                HookIssue::PolicyDenial(_) => {
+                    "Run check-unit after editing unit.json or evidence, then write the draft or evaluation in a separate patch."
+                }
+                HookIssue::InvalidInput("invalid_registration") => {
+                    "The hook event and target are incompatible."
+                }
+                HookIssue::InvalidInput("invalid_patch" | "missing_patch") => {
+                    "Cannot check this patch. Supply a valid apply_patch command."
+                }
+                _ => "Cannot check this tool call. Supply a valid tool name and input.",
+            };
+            let denial = SharedHookOutcome::DenyPreTool {
+                reason: format!("[exactory] {reason} {CANNOT_CHECK_GUIDANCE_MSG}"),
+                rule: self.target.as_cli_str().into(),
+            };
+            (
+                format_host_response(self.host, self.event, &Map::new(), &denial),
+                Some(self.target.as_cli_str()),
+            )
+        } else if let HookIssue::ControllerError(code) = issue {
+            let context = SharedHookOutcome::AdditionalContext {
+                text: format!(
+                    "[math-solver] Controller error ({code}). Check the objective and session focus."
                 ),
-                stderr: None,
-            },
-            SharedHookOutcome::BlockStop { reason } => HookResponse {
-                exit_code: 0,
-                stdout: Some(json!({"decision": "block", "reason": reason}).to_string()),
-                stderr: None,
-            },
-            SharedHookOutcome::AdditionalContext { event_name, text } => HookResponse {
-                exit_code: 0,
-                stdout: Some(
-                    json!({
-                        "hookSpecificOutput": {
-                            "hookEventName": event_name,
-                            "additionalContext": text,
-                        }
-                    })
-                    .to_string(),
-                ),
-                stderr: None,
-            },
-        },
+            };
+            (
+                format_host_response(self.host, self.event, &Map::new(), &context),
+                None,
+            )
+        } else {
+            let exit_code = match self.host {
+                PluginHost::Claude
+                    if !matches!(issue, HookIssue::InvalidInput("invalid_registration")) =>
+                {
+                    i32::from(matches!(
+                        self.target,
+                        HookTarget::ResumeAttack
+                            | HookTarget::ContinueAttack
+                            | HookTarget::ContinueAutopilot
+                    ))
+                }
+                _ => 2,
+            };
+            (
+                HookResponse {
+                    exit_code,
+                    stdout: None,
+                    stderr: None,
+                },
+                None,
+            )
+        };
+        self.diagnose(response, issue, cwd, rule)
     }
 }
 
@@ -1505,84 +1731,64 @@ pub fn format_stdin_read_error(
     target: HookTarget,
     message: &str,
 ) -> HookResponse {
-    format_hook_failure(host, event, target, message, &[])
+    let issue = if message.starts_with("failed to read hook stdin") {
+        HookIssue::ProcessError("stdin_read_failed")
+    } else {
+        HookIssue::InvalidInput("invalid_stdin")
+    };
+    HookContext {
+        host,
+        event,
+        target,
+    }
+    .fail(issue, None)
 }
 
-fn format_hook_failure(
-    host: PluginHost,
-    event: HookEvent,
-    target: HookTarget,
-    message: &str,
-    events: &[NormalizedEvent],
-) -> HookResponse {
-    match host {
-        PluginHost::Antigravity => {
-            if event == HookEvent::PreToolUse {
-                let reason = append_antigravity_guidance(&format!(
-                    "[exactory] Antigravity hook failed: {message}. {CANNOT_CHECK_GUIDANCE_MSG}"
-                ));
-                HookResponse {
-                    exit_code: 0,
-                    stdout: Some(json!({"decision": "deny", "reason": reason}).to_string()),
-                    stderr: Some(format!("[exactory] Antigravity hook failed: {message}")),
-                }
-            } else {
-                HookResponse {
-                    exit_code: 2,
-                    stdout: None,
-                    stderr: Some(format!("[exactory] Antigravity hook failed: {message}")),
-                }
-            }
-        }
-        PluginHost::Codex => HookResponse {
-            exit_code: 2,
-            stdout: None,
-            stderr: Some(format!("[exactory] Codex hook failed: {message}")),
-        },
-        PluginHost::Claude => {
-            if event == HookEvent::PreToolUse {
-                if target == HookTarget::GuardAttackFiles
-                    && !events.is_empty()
-                    && events
-                        .iter()
-                        .all(|ev| is_read_only_fallback_action(&to_tool_action(ev)))
-                {
-                    return HookResponse {
-                        exit_code: 0,
-                        stdout: None,
-                        stderr: None,
-                    };
-                }
-                return format_host_response(
-                    host,
-                    event,
-                    &Map::new(),
-                    SharedHookOutcome::DenyPreTool {
-                        reason: format!(
-                            "[exactory] Cannot check tool call: {message}. {CANNOT_CHECK_GUIDANCE_MSG}"
-                        ),
-                    },
-                );
-            }
-            if matches!(
-                target,
-                HookTarget::ResumeAttack
-                    | HookTarget::ContinueAttack
-                    | HookTarget::ContinueAutopilot
-            ) {
-                HookResponse {
-                    exit_code: 1,
-                    stdout: None,
-                    stderr: Some(format!("[exactory] Hook failed: {message}")),
-                }
-            } else {
-                HookResponse {
-                    exit_code: 0,
-                    stdout: None,
-                    stderr: None,
-                }
-            }
-        }
+#[must_use]
+pub fn format_hook_argument_error(identity: Option<(PluginHost, HookEvent, HookTarget)>) -> String {
+    let context = identity.map(|(host, event, target)| HookContext {
+        host,
+        event,
+        target,
+    });
+    build_hook_diagnostic(
+        context,
+        HookIssue::InvalidInput("invalid_arguments"),
+        None,
+        None,
+        2,
+    )
+}
+
+#[must_use]
+pub fn format_hook_output_error(host: PluginHost, event: HookEvent, target: HookTarget) -> String {
+    build_hook_diagnostic(
+        Some(HookContext {
+            host,
+            event,
+            target,
+        }),
+        HookIssue::OutputError,
+        None,
+        None,
+        2,
+    )
+}
+
+fn classify_gate_denial(rule: &str, reason: &str) -> HookIssue {
+    if rule == "guard-shell-parse" || reason.starts_with("fail-closed: cannot parse shell") {
+        HookIssue::InvalidInput("shell_parse_failed")
+    } else if reason.starts_with("cannot check target path:")
+        || reason.starts_with("cannot check command:")
+        || reason.starts_with("cannot check tool '")
+    {
+        HookIssue::ControllerError("registry_discovery_failed")
+    } else if reason.starts_with("cannot verify managed search root")
+        || reason.starts_with("managed search root ")
+    {
+        HookIssue::ControllerError("controller_verification_failed")
+    } else {
+        HookIssue::PolicyDenial("gate_denied")
     }
 }
 
@@ -1594,150 +1800,131 @@ pub fn execute_plugin_hook(
     plugin_root: Option<&Path>,
     raw_stdin: &str,
 ) -> HookResponse {
-    if host == PluginHost::Antigravity
-        && event == HookEvent::PreInvocation
-        && target == HookTarget::FlushAdvisories
-    {
-        let trimmed = raw_stdin.trim();
-        let parsed = if trimmed.is_empty() {
-            Ok(Value::Object(Map::new()))
-        } else {
-            serde_json::from_str::<Value>(trimmed)
-        };
-        return match parsed {
-            Ok(Value::Object(map)) => HookResponse {
-                exit_code: 0,
-                stdout: Some(flush_antigravity_advisories(&map)),
-                stderr: None,
-            },
-            Ok(_) => HookResponse {
-                exit_code: 0,
-                stdout: Some("{}".to_string()),
-                stderr: None,
-            },
-            Err(err) => format_hook_failure(host, event, target, &err.to_string(), &[]),
-        };
-    }
-
-    if target == HookTarget::SessionStart {
-        let root = plugin_root.unwrap_or_else(|| Path::new("."));
-        return format_host_response(
-            host,
-            event,
-            &Map::new(),
-            SharedHookOutcome::AdditionalContext {
-                event_name: "SessionStart".to_string(),
-                text: build_session_start_message(host, root),
-            },
-        );
-    }
-
-    let raw_obj = match serde_json::from_str::<Value>(raw_stdin) {
-        Ok(Value::Object(map)) => map,
-        Ok(_) => {
-            return format_hook_failure(
-                host,
-                event,
-                target,
-                "Expected a JSON object on stdin",
-                &[],
-            );
-        }
-        Err(err) => return format_hook_failure(host, event, target, &err.to_string(), &[]),
+    let ctx = HookContext {
+        host,
+        event,
+        target,
     };
+    if !ctx.is_registered() {
+        return ctx.fail(HookIssue::InvalidInput("invalid_registration"), None);
+    }
+    let raw_obj = if raw_stdin.trim().is_empty()
+        && matches!(
+            target,
+            HookTarget::SessionStart | HookTarget::FlushAdvisories
+        ) {
+        Map::new()
+    } else {
+        match parse_strict_json(raw_stdin, DEFAULT_JSON_MAX_DEPTH) {
+            Ok(Value::Object(map)) => map,
+            _ => return ctx.fail(HookIssue::InvalidInput("invalid_json"), None),
+        }
+    };
+    if raw_obj
+        .get("hook_event_name")
+        .is_some_and(|name| name.as_str() != Some(event.as_wire_name()))
+    {
+        return ctx.fail(HookIssue::InvalidInput("event_mismatch"), None);
+    }
 
+    if target == HookTarget::FlushAdvisories {
+        return HookResponse {
+            exit_code: 0,
+            stdout: Some(flush_antigravity_advisories(&raw_obj)),
+            stderr: None,
+        };
+    }
     if host == PluginHost::Antigravity {
-        if event == HookEvent::PostToolUse
+        let failed_tool = event == HookEvent::PostToolUse
             && raw_obj
                 .get("error")
-                .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
-        {
-            return HookResponse {
-                exit_code: 0,
-                stdout: Some("{}".to_string()),
-                stderr: None,
-            };
-        }
-        if event == HookEvent::Stop {
-            let is_busy = raw_obj.get("fullyIdle").and_then(Value::as_bool) == Some(false);
-            let is_bypass_reason = raw_obj
-                .get("terminationReason")
-                .and_then(Value::as_str)
-                .is_some_and(|reason| STOP_BYPASS_REASONS.contains(&reason));
-            if is_busy || is_bypass_reason {
-                return HookResponse {
-                    exit_code: 0,
-                    stdout: Some("{}".to_string()),
-                    stderr: None,
-                };
-            }
+                .is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+        let bypass_stop = event == HookEvent::Stop
+            && (raw_obj.get("fullyIdle").and_then(Value::as_bool) == Some(false)
+                || raw_obj
+                    .get("terminationReason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|reason| STOP_BYPASS_REASONS.contains(&reason)));
+        if failed_tool || bypass_stop {
+            return format_host_response(host, event, &raw_obj, &SharedHookOutcome::Empty);
         }
     }
 
-    let normalized_res = match host {
+    let normalized = match host {
         PluginHost::Antigravity => parse_antigravity_event(event, &raw_obj),
-        PluginHost::Claude | PluginHost::Codex => parse_standard_event(host, event, &raw_obj),
+        PluginHost::Claude | PluginHost::Codex => parse_standard_event(host, &raw_obj),
     };
-    let normalized = match normalized_res {
-        Ok(ev) => ev,
-        Err(err) => return format_hook_failure(host, event, target, &err.to_string(), &[]),
+    let Ok(normalized) = normalized else {
+        return ctx.fail(HookIssue::InvalidInput("invalid_payload"), None);
     };
-
+    if event == HookEvent::PreToolUse
+        && let Err(issue) = validate_pre_tool_input(&normalized)
+    {
+        return ctx.fail(issue, Some(&normalized.cwd));
+    }
     let events = if host == PluginHost::Codex {
+        let cwd = normalized.cwd.clone();
         match expand_codex_patch_events(event, target, normalized) {
             Ok(list) => list,
-            Err(err) if event == HookEvent::PreToolUse => {
-                return format_host_response(
-                    host,
-                    event,
-                    &raw_obj,
-                    SharedHookOutcome::DenyPreTool {
-                        reason: format!(
-                            "[exactory] Cannot check this patch: {err}. {CANNOT_CHECK_GUIDANCE_MSG}"
-                        ),
-                    },
-                );
-            }
-            Err(err) => return format_hook_failure(host, event, target, &err.to_string(), &[]),
+            Err(issue) => return ctx.fail(issue, Some(&cwd)),
         }
     } else {
         vec![normalized]
     };
 
     let mut contexts = Vec::new();
-    let mut context_event_name = event.as_wire_name().to_string();
     for item in &events {
-        match dispatch_single_event(host, target, plugin_root, item) {
-            Ok(SharedHookOutcome::Empty) => {}
-            Ok(deny @ SharedHookOutcome::DenyPreTool { .. })
-            | Ok(deny @ SharedHookOutcome::BlockStop { .. }) => {
-                return format_host_response(host, event, &raw_obj, deny);
+        let outcome = match dispatch_single_event(host, target, plugin_root, item) {
+            Ok(outcome) => outcome,
+            Err(issue) => return ctx.fail(issue, Some(&item.cwd)),
+        };
+        match &outcome {
+            SharedHookOutcome::Empty => {}
+            SharedHookOutcome::DenyPreTool { rule, reason } => {
+                let issue = classify_gate_denial(rule, reason);
+                let response = format_host_response(host, event, &raw_obj, &outcome);
+                return ctx.diagnose(response, issue, Some(&item.cwd), Some(rule));
             }
-            Ok(SharedHookOutcome::AdditionalContext { event_name, text }) => {
-                context_event_name = event_name;
-                contexts.push(text);
+            SharedHookOutcome::BlockStop { code, .. } => {
+                let issue = HookIssue::ControllerDecision(code);
+                let response = format_host_response(host, event, &raw_obj, &outcome);
+                return ctx.diagnose(response, issue, Some(&item.cwd), None);
             }
-            Err(err) => {
-                return format_hook_failure(host, event, target, &err.to_string(), &events);
-            }
+            SharedHookOutcome::AdditionalContext { text } => contexts.push(text.clone()),
         }
     }
-
-    let final_outcome = if contexts.is_empty() {
+    let outcome = if contexts.is_empty() {
         SharedHookOutcome::Empty
     } else {
         SharedHookOutcome::AdditionalContext {
-            event_name: context_event_name,
             text: contexts.join("\n\n"),
         }
     };
-    format_host_response(host, event, &raw_obj, final_outcome)
+    format_host_response(host, event, &raw_obj, &outcome)
 }
 
 fn build_posix_hook_command(host: PluginHost, event: HookEvent, target: HookTarget) -> String {
     let cli_host = host.as_str();
     let cli_event = event.as_cli_str();
     let cli_target = target.as_cli_str();
+    // A missing wrapper cannot inspect stdin. Use a stable unknown cwd marker
+    // so generation is reproducible across installations.
+    let exit_code = if host == PluginHost::Antigravity {
+        0
+    } else {
+        event.missing_wrapper_exit_code()
+    };
+    let diagnostic = build_hook_diagnostic(
+        Some(HookContext {
+            host,
+            event,
+            target,
+        }),
+        HookIssue::ResolutionError,
+        Some(Path::new(".")),
+        None,
+        exit_code,
+    );
     match host {
         PluginHost::Antigravity => {
             let path = format!("\"./{HOOK_WRAPPER_REL_PATH}\"");
@@ -1747,9 +1934,9 @@ fn build_posix_hook_command(host: PluginHost, event: HookEvent, target: HookTarg
                 "{}".to_string()
             };
             format!(
-                "[ -x {path} ] || {{ printf '%s\\n' {} >&2; printf '%s\\n' {}; exit 0; }}; exec {path} {cli_host} {cli_event} {cli_target}",
-                quote_posix(UPDATE_RESTART_MSG),
+                "[ -x {path} ] || {{ printf '%s\\n' {} || exit 2; printf '%s\\n' {} >&2; exit 0; }}; exec {path} {cli_host} {cli_event} {cli_target}",
                 quote_posix(&missing_stdout),
+                quote_posix(&diagnostic),
             )
         }
         PluginHost::Claude | PluginHost::Codex => {
@@ -1762,7 +1949,7 @@ fn build_posix_hook_command(host: PluginHost, event: HookEvent, target: HookTarg
             let missing_exit = event.missing_wrapper_exit_code();
             format!(
                 "[ -x {path} ] || {{ printf '%s\\n' {} >&2; exit {missing_exit}; }}; exec {path} {cli_host} {cli_event} {cli_target}",
-                quote_posix(UPDATE_RESTART_MSG),
+                quote_posix(&diagnostic),
             )
         }
     }
@@ -2010,8 +2197,70 @@ fn build_codex_skill_wrappers(repo_root: &Path) -> CoreResult<BTreeMap<PathBuf, 
     Ok(wrappers)
 }
 
+fn is_current_wrapper(path: &Path, launcher: &[u8]) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    if meta.permissions().mode() & 0o111 != 0o111 {
+        return false;
+    }
+    read_regular_file(path).is_ok_and(|bytes| bytes == launcher)
+}
+
+fn write_multicall_wrapper(path: &Path, launcher: &[u8]) -> CoreResult<()> {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(CoreError::format_io(path, err)),
+        Ok(meta)
+            if meta.file_type().is_symlink()
+                && fs::read_link(path).is_ok_and(|target| target == Path::new("exactory")) =>
+        {
+            // The regular atomic writer refuses symlinks. Stage the executable next to
+            // the legacy link and replace the directory entry without following it.
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let staging = path.with_extension(format!("{}.{}.tmp", std::process::id(), nanos));
+            fs::create_dir(&staging).map_err(|e| CoreError::format_io(&staging, e))?;
+            let staged = staging.join("launcher");
+            let result = write_atomic_executable_bytes(&staged, launcher).and_then(|()| {
+                fs::rename(&staged, path).map_err(|e| CoreError::format_io(path, e))
+            });
+            if result.is_err() {
+                let _ = fs::remove_file(&staged);
+            }
+            let _ = fs::remove_dir(&staging);
+            return result;
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(CoreError::Validation(format!(
+                "Unexpected wrapper type or link at {}",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
+    }
+    write_atomic_executable_bytes(path, launcher)
+}
+
 pub fn generate_plugin_files(repo_root: &Path, is_check_only: bool) -> CoreResult<Vec<PathBuf>> {
     validate_plugin_manifest_versions(repo_root)?;
+    let bin = repo_root.join("bin");
+    if !fs::symlink_metadata(&bin).is_ok_and(|meta| meta.is_dir()) {
+        return Err(CoreError::Validation(
+            "Expected a real bin directory".into(),
+        ));
+    }
+    let launcher = read_regular_file(&bin.join("exactory"))?;
+    read_regular_file(&bin.join("_resolve_exactory.sh"))?;
+    let wrappers = MULTICALL_WRAPPER_NAMES
+        .iter()
+        .map(|name| bin.join(name))
+        .collect::<Vec<_>>();
     let mut files = build_codex_skill_wrappers(repo_root)?;
     files.insert(
         repo_root.join("hooks/hooks.json"),
@@ -2027,6 +2276,20 @@ pub fn generate_plugin_files(repo_root: &Path, is_check_only: bool) -> CoreResul
     );
 
     let mut stale = Vec::new();
+    for path in &wrappers {
+        if is_check_only {
+            if !is_current_wrapper(path, &launcher) {
+                stale.push(
+                    path.strip_prefix(repo_root)
+                        .unwrap_or(path)
+                        .display()
+                        .to_string(),
+                );
+            }
+        } else {
+            write_multicall_wrapper(path, &launcher)?;
+        }
+    }
     for (path, expected) in &files {
         if is_check_only {
             let current = read_regular_file(path)
@@ -2079,5 +2342,5 @@ pub fn generate_plugin_files(repo_root: &Path, is_check_only: bool) -> CoreResul
             stale.join(", ")
         )));
     }
-    Ok(files.into_keys().collect())
+    Ok(files.into_keys().chain(wrappers).collect())
 }

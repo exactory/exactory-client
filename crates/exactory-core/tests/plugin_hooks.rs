@@ -241,6 +241,335 @@ fn formats_bibtex_advisories_and_preserves_pretty_authorship() -> Result<(), Box
     Ok(())
 }
 
+const HOSTS: [PluginHost; 3] = [
+    PluginHost::Codex,
+    PluginHost::Claude,
+    PluginHost::Antigravity,
+];
+
+fn check_diagnostic(
+    response: &exactory_core::plugin::HookResponse,
+    host: PluginHost,
+    event: HookEvent,
+    target: HookTarget,
+    classification: &str,
+) -> Result<Value, Box<dyn Error>> {
+    let raw = response.stderr.as_deref().ok_or("missing diagnostic")?;
+    assert!(raw.len() < 1024 && raw.lines().count() == 1);
+    assert!(!raw.contains("PRIVATE") && !raw.contains('/'));
+    let diagnostic: Value = serde_json::from_str(raw)?;
+    assert_eq!(diagnostic["component"], "exactory-hook");
+    assert_eq!(diagnostic["version"], CLI_VERSION_STR);
+    assert_eq!(diagnostic["host"], host.as_str());
+    assert_eq!(diagnostic["event"], event.as_wire_name());
+    assert_eq!(diagnostic["target"], target.as_cli_str());
+    assert_eq!(diagnostic["classification"], classification);
+    assert_eq!(diagnostic["exit_code"], response.exit_code);
+    assert!(
+        diagnostic["code"]
+            .as_str()
+            .is_some_and(|code| !code.is_empty())
+    );
+    assert!(diagnostic.get("rule").is_some());
+    let cwd_id = diagnostic["cwd_id"].as_str().ok_or("missing cwd id")?;
+    assert!(cwd_id.len() >= 16 && cwd_id.bytes().all(|b| b.is_ascii_hexdigit()));
+    Ok(diagnostic)
+}
+
+fn check_pre_tool_denial(
+    host: PluginHost,
+    target: HookTarget,
+    payload: Value,
+    classification: &str,
+) -> Result<Value, Box<dyn Error>> {
+    let response = execute_plugin_hook(
+        host,
+        HookEvent::PreToolUse,
+        target,
+        None,
+        &payload.to_string(),
+    );
+    assert_eq!(response.exit_code, 0);
+    let body: Value = serde_json::from_str(response.stdout.as_deref().ok_or("missing denial")?)?;
+    if host == PluginHost::Antigravity {
+        assert_eq!(body["decision"], "deny");
+    } else {
+        assert_eq!(body["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+        assert_eq!(body["hookSpecificOutput"]["permissionDecision"], "deny");
+    }
+    check_diagnostic(
+        &response,
+        host,
+        HookEvent::PreToolUse,
+        target,
+        classification,
+    )
+}
+
+#[test]
+fn allows_benign_commands_and_reports_stdin_read_failures_on_all_hosts()
+-> Result<(), Box<dyn Error>> {
+    let ws = tempdir()?;
+    for host in HOSTS {
+        for target in [
+            HookTarget::GuardAttackFiles,
+            HookTarget::GuardExperimentExec,
+            HookTarget::EnforceDecisionLog,
+            HookTarget::EnforceUnitFlow,
+        ] {
+            let payload = json!({
+                "cwd": ws.path(),
+                "tool_name": "Bash",
+                "tool_input": {"command": "pwd"},
+                "toolCall": {"name":"run_command","args":{"CommandLine":"pwd"}}
+            });
+            let response = execute_plugin_hook(
+                host,
+                HookEvent::PreToolUse,
+                target,
+                None,
+                &payload.to_string(),
+            );
+            assert_eq!(response.exit_code, 0);
+            assert!(response.stderr.is_none());
+            if host == PluginHost::Antigravity {
+                assert_eq!(
+                    serde_json::from_str::<Value>(
+                        response.stdout.as_deref().ok_or("missing allow")?
+                    )?,
+                    json!({"decision":"allow"})
+                );
+            } else {
+                assert!(response.stdout.is_none());
+            }
+        }
+        let failed = exactory_core::plugin::format_stdin_read_error(
+            host,
+            HookEvent::PreToolUse,
+            HookTarget::GuardAttackFiles,
+            "failed to read hook stdin: PRIVATE",
+        );
+        check_diagnostic(
+            &failed,
+            host,
+            HookEvent::PreToolUse,
+            HookTarget::GuardAttackFiles,
+            "process_error",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_unregistered_hooks_before_special_cases_or_tool_dispatch() -> Result<(), Box<dyn Error>>
+{
+    for host in HOSTS {
+        for target in [
+            HookTarget::SessionStart,
+            HookTarget::ContinueAttack,
+            HookTarget::RecordAttackActivity,
+            HookTarget::FlushAdvisories,
+        ] {
+            check_pre_tool_denial(
+                host,
+                target,
+                json!({"tool_name":"Bash","tool_input":{"command":"pwd"},"toolCall":{"name":"run_command","args":{"CommandLine":"pwd"}}}),
+                "invalid_input",
+            )?;
+        }
+        if host != PluginHost::Antigravity {
+            let response = execute_plugin_hook(
+                host,
+                HookEvent::PreInvocation,
+                HookTarget::FlushAdvisories,
+                None,
+                "{}",
+            );
+            assert_ne!(response.exit_code, 0);
+            check_diagnostic(
+                &response,
+                host,
+                HookEvent::PreInvocation,
+                HookTarget::FlushAdvisories,
+                "invalid_input",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn denies_missing_null_empty_and_mistyped_pre_tool_fields() -> Result<(), Box<dyn Error>> {
+    for host in HOSTS {
+        let fields: &[(&str, &str)] = if host == PluginHost::Antigravity {
+            &[
+                ("run_command", "CommandLine"),
+                ("write_file", "Path"),
+                ("edit_file", "Path"),
+            ]
+        } else {
+            &[
+                ("Bash", "command"),
+                ("run_command", "CommandLine"),
+                ("exec_command", "cmd"),
+                ("functions.exec_command", "cmd"),
+                ("Write", "file_path"),
+                ("Edit", "file_path"),
+                ("NotebookEdit", "notebook_path"),
+                ("NotebookEdit", "file_path"),
+            ]
+        };
+        for value in [
+            None,
+            Some(Value::Null),
+            Some(json!("")),
+            Some(json!("  ")),
+            Some(json!(123)),
+        ] {
+            let mut missing_name = json!({"toolCall":{}});
+            if let Some(v) = &value {
+                missing_name["tool_name"] = v.clone();
+                missing_name["toolCall"]["name"] = v.clone();
+            }
+            check_pre_tool_denial(
+                host,
+                HookTarget::GuardAttackFiles,
+                missing_name,
+                "invalid_input",
+            )?;
+            for &(name, field) in fields {
+                let mut args = json!({});
+                if let Some(v) = &value {
+                    args[field] = v.clone();
+                }
+                let payload = if host == PluginHost::Antigravity {
+                    json!({"toolCall":{"name":name,"args":args}})
+                } else {
+                    json!({"tool_name":name,"tool_input":args})
+                };
+                check_pre_tool_denial(
+                    host,
+                    HookTarget::GuardAttackFiles,
+                    payload,
+                    "invalid_input",
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn accepts_consistent_notebook_paths_and_rejects_conflicting_tool_fields()
+-> Result<(), Box<dyn Error>> {
+    let ws = tempdir()?;
+    for host in [PluginHost::Codex, PluginHost::Claude] {
+        for field in ["notebook_path", "file_path"] {
+            let response = execute_plugin_hook(
+                host,
+                HookEvent::PreToolUse,
+                HookTarget::GuardAttackFiles,
+                None,
+                &json!({
+                    "cwd": ws.path(),
+                    "tool_name":"NotebookEdit",
+                    "tool_input": { (field): "work.ipynb" }
+                })
+                .to_string(),
+            );
+            assert_eq!(response.exit_code, 0);
+            assert!(response.stdout.is_none() && response.stderr.is_none());
+        }
+        for payload in [
+            json!({"tool_name":"NotebookEdit","tool_input":{"file_path":"file","notebook_path":"other"}}),
+            json!({"tool_name":"Bash","tool_input":{"cmd":"pwd","command":null}}),
+            json!({"tool_name":"exec_command","tool_input":{"cmd":"pwd","command":"other"}}),
+        ] {
+            check_pre_tool_denial(host, HookTarget::GuardAttackFiles, payload, "invalid_input")?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn preserves_gate_rules_and_redacts_cwd_session_paths_and_patch_text() -> Result<(), Box<dyn Error>>
+{
+    let dir = tempdir()?;
+    let cwd = dir.path().join("PRIVATE");
+    fs::create_dir(&cwd)?;
+    for host in HOSTS {
+        let diagnostic = check_pre_tool_denial(
+            host,
+            HookTarget::GuardAttackFiles,
+            json!({"cwd":cwd, "session_id":"PRIVATE", "conversationId":"PRIVATE",
+                "tool_name":"Write","tool_input":{"file_path":".exactory/PRIVATE"},
+                "toolCall":{"name":"write_file","args":{"Path":".exactory/PRIVATE"}}}),
+            "policy_denial",
+        )?;
+        assert_eq!(diagnostic["rule"], "guard-workspace-state");
+    }
+    let diagnostic = check_pre_tool_denial(
+        PluginHost::Codex,
+        HookTarget::GuardAttackFiles,
+        json!({"cwd":cwd, "tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Add File: .exactory/PRIVATE\n+PRIVATE\n*** End Patch"}}),
+        "policy_denial",
+    )?;
+    assert_eq!(diagnostic["rule"], "guard-workspace-state");
+    check_pre_tool_denial(
+        PluginHost::Codex,
+        HookTarget::GuardAttackFiles,
+        json!({"tool_name":"apply_patch","tool_input":{"command":"PRIVATE"}}),
+        "invalid_input",
+    )?;
+    init_study_workspace(&cwd, "test-study", None)?;
+    let diagnostic = check_pre_tool_denial(
+        PluginHost::Claude,
+        HookTarget::GuardExperimentExec,
+        json!({"cwd":cwd,"tool_name":"Bash","tool_input":{"command":"echo 'PRIVATE"}}),
+        "invalid_input",
+    )?;
+    assert_eq!(diagnostic["rule"], "guard-shell-parse");
+    Ok(())
+}
+
+#[test]
+fn distinguishes_controller_discovery_and_accounting_errors() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::create_dir_all(dir.path().join(".search"))?;
+    fs::write(dir.path().join(".search/tree.json"), b"PRIVATE")?;
+    for host in HOSTS {
+        let mut codes = Vec::new();
+        for payload in [
+            json!({"cwd":dir.path()}),
+            json!({"cwd":dir.path(),"session_id":"PRIVATE","conversationId":"PRIVATE", "delivery_id":"PRIVATE"}),
+        ] {
+            let response = execute_plugin_hook(
+                host,
+                HookEvent::Stop,
+                HookTarget::ContinueAttack,
+                None,
+                &payload.to_string(),
+            );
+            let diag = check_diagnostic(
+                &response,
+                host,
+                HookEvent::Stop,
+                HookTarget::ContinueAttack,
+                "controller_error",
+            )?;
+            codes.push(diag["code"].clone());
+            let _: Value = serde_json::from_str(
+                response
+                    .stdout
+                    .as_deref()
+                    .ok_or("missing controller response")?,
+            )?;
+        }
+        assert_ne!(codes[0], codes[1]);
+    }
+    Ok(())
+}
+
 #[test]
 fn parses_codex_apply_patch_and_blocks_combined_unit_and_draft_edit() -> Result<(), Box<dyn Error>>
 {
@@ -303,6 +632,70 @@ fn parses_codex_apply_patch_and_blocks_combined_unit_and_draft_edit() -> Result<
     assert_eq!(resp.exit_code, 0);
     let body: Value = serde_json::from_str(resp.stdout.as_deref().ok_or("missing stdout")?)?;
     assert_eq!(body["hookSpecificOutput"]["permissionDecision"], "deny");
+    Ok(())
+}
+
+#[test]
+fn blocks_combined_evidence_edits_moves_and_deletes_for_the_referencing_unit()
+-> Result<(), Box<dyn Error>> {
+    let ws = tempdir()?;
+    let attack = ws.path().join("attack/demo");
+    let unit = attack.join("units/1");
+    fs::create_dir_all(&unit)?;
+    fs::create_dir_all(attack.join("deterministic/step-1"))?;
+    fs::write(
+        attack.join("deterministic/step-1/result.json"),
+        br#"{"status":"pass"}"#,
+    )?;
+    fs::write(attack.join("problem.json"), b"{}")?;
+    fs::write(attack.join("units/INVENTORY.md"), b"# inv")?;
+    fs::write(unit.join("proof.md"), b"proof")?;
+    fs::write(attack.join("lemma.md"), b"lemma")?;
+    let raw = br#"{"evidence":[" units/1/proof.md ","lemma.md","step-1"]}"#;
+    fs::write(unit.join("unit.json"), raw)?;
+    fs::write(
+        unit.join("check-unit.json"),
+        json!({"unit_sha256":compute_sha256_hex(raw)}).to_string(),
+    )?;
+    let run = |doc: &str, change: &str| {
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: attack/demo/units/1/{doc}\n+text\n{change}\n*** End Patch"
+        );
+        execute_plugin_hook(
+            PluginHost::Codex,
+            HookEvent::PreToolUse,
+            HookTarget::EnforceUnitFlow,
+            None,
+            &json!({"cwd":ws.path(), "tool_name":"apply_patch","tool_input":{"command":patch}})
+                .to_string(),
+        )
+    };
+    for doc in ["draft.md", "evaluation.md"] {
+        let unrelated = run(doc, "*** Update File: attack/demo/notes.md\n+other");
+        assert_eq!(unrelated.exit_code, 0);
+        assert!(unrelated.stdout.is_none());
+        for change in [
+            "*** Update File: attack/demo/units/1/proof.md\n+proof",
+            "*** Delete File: attack/demo/lemma.md",
+            "*** Update File: attack/demo/notes.md\n*** Move to: attack/demo/units/1/proof.md",
+            "*** Update File: attack/demo/units/1/proof.md\n*** Move to: other.md",
+            "*** Update File: attack/demo/deterministic/step-1/result.json\n+{}",
+        ] {
+            let response = run(doc, change);
+            let body: Value =
+                serde_json::from_str(response.stdout.as_deref().ok_or("missing denial")?)?;
+            assert_eq!(body["hookSpecificOutput"]["permissionDecision"], "deny");
+            assert!(
+                body["hookSpecificOutput"]["permissionDecisionReason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("check-unit"))
+            );
+            let diagnostic: Value =
+                serde_json::from_str(response.stderr.as_deref().ok_or("missing diagnostic")?)?;
+            assert_eq!(diagnostic["classification"], "policy_denial");
+            assert_eq!(diagnostic["rule"], "enforce-unit-flow");
+        }
+    }
     Ok(())
 }
 
@@ -433,6 +826,13 @@ fn translates_antigravity_pre_post_preinvocation_and_stop_contracts() -> Result<
     let stop_json: Value =
         serde_json::from_str(active_stop.stdout.as_deref().ok_or("missing stop stdout")?)?;
     assert_eq!(stop_json["decision"], "continue");
+    check_diagnostic(
+        &active_stop,
+        PluginHost::Antigravity,
+        HookEvent::Stop,
+        HookTarget::ContinueAutopilot,
+        "controller_decision",
+    )?;
 
     // SessionStart emits injectSteps referencing Rust plugin bin path without Python requirement.
     let plugin_root = tempdir()?;
@@ -454,6 +854,57 @@ fn translates_antigravity_pre_post_preinvocation_and_stop_contracts() -> Result<
 }
 
 #[test]
+fn excludes_only_inspection_segments_with_custom_roots_and_reports_failed_log_writes()
+-> Result<(), Box<dyn Error>> {
+    let ws = tempdir()?;
+    let root = ws.path().join("custom dir/attacks");
+    let demo = root.join("demo");
+    fs::create_dir_all(root.join(".search"))?;
+    fs::write(root.join(".search/tree.json"), b"{}")?;
+    fs::create_dir(&demo)?;
+    fs::write(demo.join("problem.json"), b"{}")?;
+    let log = demo.join("activity.jsonl");
+    let record = |cmd: &str| {
+        let payload = json!({
+            "cwd": ws.path(),
+            "session_id": "PRIVATE",
+            "tool_name": "exec_command",
+            "tool_input": {"cmd": cmd}
+        });
+        execute_plugin_hook(
+            PluginHost::Codex,
+            HookEvent::PostToolUse,
+            HookTarget::RecordAttackActivity,
+            None,
+            &payload.to_string(),
+        )
+    };
+    let mutation = "exactory --verbose math --workspace-root 'custom dir' --attack-root attacks task add demo 'test'";
+    assert!(record(mutation).stderr.is_none());
+    let first = fs::read_to_string(&log)?;
+    assert!(record("exactory math --workspace='custom dir' --attack-root=attacks status demo; exactory-math audit --markdown 'custom dir/attacks/demo/file.md'").stderr.is_none());
+    assert_eq!(fs::read_to_string(&log)?, first);
+    // A command mentioning the CLI as ordinary data still counts as shell activity.
+    let response = record("echo exactory math audit 'custom dir/attacks/demo/notes.md'");
+    assert!(response.stderr.is_none());
+    let contents = fs::read_to_string(&log)?;
+    assert_eq!(contents.lines().count(), 2);
+    let last: Value = serde_json::from_str(contents.lines().last().ok_or("missing activity")?)?;
+    assert_eq!(last["harness_command"], false);
+    fs::remove_file(&log)?;
+    fs::create_dir(&log)?;
+    let response = record(mutation);
+    check_diagnostic(
+        &response,
+        PluginHost::Codex,
+        HookEvent::PostToolUse,
+        HookTarget::RecordAttackActivity,
+        "process_error",
+    )?;
+    Ok(())
+}
+
+#[test]
 fn records_attack_activity_and_runs_in_process_math_resume_and_stop() -> Result<(), Box<dyn Error>>
 {
     let ws = tempdir()?;
@@ -462,55 +913,34 @@ fn records_attack_activity_and_runs_in_process_math_resume_and_stop() -> Result<
     fs::create_dir_all(&attack_ws)?;
     fs::write(attack_ws.join("problem.json"), b"{}")?;
 
-    // Non-harness Bash command before any harness command is ignored.
-    let pre_bash = json!({
-        "cwd": ws.path(),
-        "session_id": "sess-1",
-        "tool_name": "Bash",
-        "tool_input": { "command": "ls attack/demo" }
-    })
-    .to_string();
-    let _ = execute_plugin_hook(
-        PluginHost::Claude,
-        HookEvent::PostToolUse,
-        HookTarget::RecordAttackActivity,
-        None,
-        &pre_bash,
-    );
-    assert!(!attack_ws.join("activity.jsonl").exists());
-
-    // Harness command with --check leaves no entry.
-    let check_bash = json!({
-        "cwd": ws.path(),
-        "session_id": "sess-1",
-        "tool_name": "Bash",
-        "tool_input": { "command": "exactory-math status demo --check" }
-    })
-    .to_string();
-    let _ = execute_plugin_hook(
-        PluginHost::Claude,
-        HookEvent::PostToolUse,
-        HookTarget::RecordAttackActivity,
-        None,
-        &check_bash,
-    );
-    assert!(!attack_ws.join("activity.jsonl").exists());
-
-    // Real harness command records entry; failed response is skipped.
-    let harness_bash = json!({
-        "cwd": ws.path(),
-        "session_id": "sess-1",
-        "tool_name": "Bash",
-        "tool_input": { "command": "exactory-math status demo" }
-    })
-    .to_string();
-    let _ = execute_plugin_hook(
-        PluginHost::Claude,
-        HookEvent::PostToolUse,
-        HookTarget::RecordAttackActivity,
-        None,
-        &harness_bash,
-    );
+    let log = attack_ws.join("activity.jsonl");
+    let record = |command: &str| {
+        let response = execute_plugin_hook(
+            PluginHost::Claude,
+            HookEvent::PostToolUse,
+            HookTarget::RecordAttackActivity,
+            None,
+            &json!({
+                "cwd": ws.path(), "session_id": "sess-1",
+                "tool_name": "Bash", "tool_input": { "command": command }
+            })
+            .to_string(),
+        );
+        assert_eq!(response.exit_code, 0);
+        assert!(response.stderr.is_none());
+    };
+    for cmd in [
+        "ls attack/demo",
+        "exactory-math status demo",
+        "exactory math status demo",
+        "exactory math audit",
+        "exactory math audit --markdown attack/demo/proof.md",
+        "exactory math search reconcile --check",
+    ] {
+        record(cmd);
+        assert!(!log.exists(), "{cmd}");
+    }
+    record(r#"exactory math task add demo "x""#);
     let failed_write = json!({
         "cwd": ws.path(),
         "session_id": "sess-1",
@@ -532,6 +962,46 @@ fn records_attack_activity_and_runs_in_process_math_resume_and_stop() -> Result<
     let entry: Value = serde_json::from_str(lines[0])?;
     assert_eq!(entry["harness_command"], true);
     assert_eq!(entry["session_id"], "claude:sess-1");
+
+    // A prior marker enables ordinary shell activity, even for path arguments.
+    for prefix in ["exactory math", "exactory-math"] {
+        for operation in [
+            "skill-dir",
+            "check-problem demo",
+            "status demo",
+            "budget demo",
+            "audit",
+            "task list demo",
+            "search status",
+            "search guard-status",
+            "search next",
+            "search strategy-context",
+            "search review-packet",
+            "search audit",
+        ] {
+            let cmd = format!("{prefix} --verbose --workspace . --attack-root=attack {operation}");
+            record(&cmd);
+            assert_eq!(fs::read_to_string(&log)?, log_raw, "{cmd}");
+        }
+        record(&format!("{prefix} audit --markdown attack/demo/notes.md"));
+        record(&format!("{prefix} --workspace-root=attack/demo skill-dir"));
+        record(&format!(
+            "{prefix} search review-packet --spec attack/demo/spec.json"
+        ));
+        assert_eq!(fs::read_to_string(&log)?, log_raw);
+    }
+    record("exactory math audit --markdown attack/demo/a.md && ls attack/demo/b.md");
+    record("exactory-math status demo; exactory math journal add demo --file moves.json");
+    record("exactory math search begin demo && exactory-math audit");
+    let entries = fs::read_to_string(&log)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<Value>, _>>()?;
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[1]["target"], "b.md");
+    assert_eq!(entries[1]["harness_command"], false);
+    assert_eq!(entries[2]["harness_command"], true);
+    assert_eq!(entries[3]["harness_command"], true);
 
     // In-process SessionStart resume-attack returns [math-solver] context.
     let resume_in = json!({ "cwd": ws.path(), "session_id": "sess-1" }).to_string();
@@ -570,6 +1040,13 @@ fn records_attack_activity_and_runs_in_process_math_resume_and_stop() -> Result<
     let stop_json: Value =
         serde_json::from_str(stop_resp.stdout.as_deref().ok_or("missing stop stdout")?)?;
     assert_eq!(stop_json["decision"], "block");
+    check_diagnostic(
+        &stop_resp,
+        PluginHost::Claude,
+        HookEvent::Stop,
+        HookTarget::ContinueAttack,
+        "controller_decision",
+    )?;
     Ok(())
 }
 
@@ -590,8 +1067,29 @@ fn generates_and_checks_all_host_manifests_and_codex_skills() -> Result<(), Box<
         "---\nname: demo-skill\ndescription: Run the demo workflow.\n---\n\nBody.\n",
     )?;
 
+    let bin = repo.path().join("bin");
+    fs::create_dir(&bin)?;
+    let launcher = b"#!/bin/sh\nexit 0\n";
+    fs::write(bin.join("exactory"), launcher)?;
+    fs::write(bin.join("_resolve_exactory.sh"), b"# helper\n")?;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(bin.join("exactory"), fs::Permissions::from_mode(0o755))?;
+        symlink("exactory", bin.join("exactory-math"))?;
+    }
     let generated = generate_plugin_files(repo.path(), false)?;
-    assert_eq!(generated.len(), 4);
+    assert_eq!(generated.len(), 13);
+    for suffix in [
+        "check", "cohort", "derive", "draft", "lab", "math", "problem", "research", "review",
+    ] {
+        let path = bin.join(format!("exactory-{suffix}"));
+        assert!(generated.contains(&path));
+        let metadata = fs::symlink_metadata(&path)?;
+        assert!(metadata.is_file());
+        assert_eq!(fs::read(&path)?, launcher);
+        #[cfg(unix)]
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o755);
+    }
     assert!(repo.path().join("hooks/hooks.json").is_file());
     assert!(repo.path().join("codex/hooks.json").is_file());
     assert!(repo.path().join("hooks.json").is_file());
@@ -608,8 +1106,66 @@ fn generates_and_checks_all_host_manifests_and_codex_skills() -> Result<(), Box<
         assert!(content.contains("exactory-hook"));
     }
 
-    // Fresh tree passes --check.
-    let _ = generate_plugin_files(repo.path(), true)?;
+    // Checking even a fresh tree must not replace any of its files.
+    #[cfg(unix)]
+    let inodes = || {
+        generated
+            .iter()
+            .map(|path| {
+                use std::os::unix::fs::MetadataExt;
+                fs::symlink_metadata(path).map(|meta| meta.ino())
+            })
+            .collect::<Result<Vec<_>, _>>()
+    };
+    #[cfg(unix)]
+    let before_check = inodes()?;
+    assert_eq!(generate_plugin_files(repo.path(), true)?, generated);
+    #[cfg(unix)]
+    assert_eq!(before_check, inodes()?);
+
+    let snapshot = || {
+        generated
+            .iter()
+            .map(fs::read)
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let before = snapshot()?;
+    assert_eq!(generate_plugin_files(repo.path(), false)?, generated);
+    assert_eq!(before, snapshot()?);
+    let wrapper = bin.join("exactory-review");
+    for name in ["exactory", "_resolve_exactory.sh", "exactory-review"] {
+        let source = bin.join(name);
+        let backup = bin.join("backup");
+        fs::rename(&source, &backup)?;
+        assert!(generate_plugin_files(repo.path(), true).is_err());
+        assert!(!source.exists());
+        fs::rename(&backup, source)?;
+    }
+    fs::write(&wrapper, b"drift")?;
+    assert!(generate_plugin_files(repo.path(), true).is_err());
+    assert_eq!(fs::read(&wrapper)?, b"drift");
+    generate_plugin_files(repo.path(), false)?;
+    #[cfg(unix)]
+    {
+        for mode in [0o644, 0o754] {
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(mode))?;
+            assert!(generate_plugin_files(repo.path(), true).is_err());
+            assert_eq!(fs::metadata(&wrapper)?.permissions().mode() & 0o777, mode);
+        }
+        fs::remove_file(&wrapper)?;
+        symlink("exactory", &wrapper)?;
+        assert!(generate_plugin_files(repo.path(), true).is_err());
+        assert!(fs::symlink_metadata(&wrapper)?.is_symlink());
+        generate_plugin_files(repo.path(), false)?;
+        assert!(fs::symlink_metadata(&wrapper)?.is_file());
+        fs::remove_file(&wrapper)?;
+        symlink("_resolve_exactory.sh", &wrapper)?;
+        assert!(generate_plugin_files(repo.path(), false).is_err());
+        assert_eq!(fs::read_link(&wrapper)?, Path::new("_resolve_exactory.sh"));
+        fs::remove_file(&wrapper)?;
+        generate_plugin_files(repo.path(), false)?;
+    }
+    assert_eq!(before, snapshot()?);
 
     // Drift fails --check.
     fs::write(repo.path().join("hooks.json"), "{}\n")?;
