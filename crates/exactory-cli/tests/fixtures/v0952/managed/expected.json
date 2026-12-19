@@ -1,0 +1,336 @@
+{
+  "release": "exactory 0.95.2",
+  "source_revision": "db60c4215e7e378d8369780df48dd82340effa4e",
+  "binary_sha256": "413039a3947f0ce30b167bf0c31c2fa03333331290e9af28fcd9188d736fba2f",
+  "attack_root": "projects/graphs/attacks",
+  "slug": "demo",
+  "node_id": "node-000001",
+  "proposal_id": "proposal-000002",
+  "research record-check": {
+    "checked_artifacts": 1,
+    "checked_records": 1,
+    "issues": [],
+    "ready": true,
+    "revision": 1
+  },
+  "research next --summary": {
+    "action": "collect_cohort",
+    "reason": "no cohort collection or works recorded yet"
+  },
+  "research status --summary": {
+    "has_active_bundle": false,
+    "revision": 1,
+    "total_records": 1
+  },
+  "search status": {
+    "acceptances": 0,
+    "contract_digest": "6d7d6ff54c18e7aab1d3aa2028c84a8fcc7f49b51b0cf17038817725b9ef4d91",
+    "execution_status": "running",
+    "focus": "unrelated",
+    "handoffs": 0,
+    "nodes": 1,
+    "objective_id": "objective-000001",
+    "obligations": 1,
+    "pivot_literature_checks": 0,
+    "proof_status": "open",
+    "review_standings": {
+      "by_independence_standing": {
+        "single_family_degraded": 1
+      },
+      "closure_review_standing": null,
+      "counts": {
+        "isolated_same_family_review": 1,
+        "local_unattested_review": 0,
+        "verified_assignment": 0
+      },
+      "supporting_reviews_standing": {
+        "by_independence_standing": {
+          "single_family_degraded": 1
+        },
+        "isolated_same_family_review": 1,
+        "local_unattested_review": 0,
+        "total": 1,
+        "verified_assignment": 0
+      },
+      "total_reviews": 1
+    },
+    "revision": 6,
+    "used_moves": 1,
+    "used_runs": 0
+  },
+  "search next": {
+    "action": "execute_node",
+    "execution_status": "running",
+    "objective_id": "objective-000001",
+    "proof_status": "open",
+    "revision": 6
+  },
+  "search guard-status": {
+    "acceptances": 0,
+    "contract_digest": "6d7d6ff54c18e7aab1d3aa2028c84a8fcc7f49b51b0cf17038817725b9ef4d91",
+    "execution_status": "running",
+    "focus": "unrelated",
+    "handoffs": 0,
+    "nodes": 1,
+    "objective_id": "objective-000001",
+    "obligations": 1,
+    "proof_status": "open",
+    "revision": 6,
+    "used_moves": 1,
+    "used_runs": 0
+  },
+  "search strategy-context": {
+    "nodes": {
+      "node-000001": {
+        "account_id": "account-000001",
+        "approval_review_ids": [
+          "review-000001"
+        ],
+        "authors": [
+          "writer"
+        ],
+        "cashout_action": null,
+        "category": "main",
+        "claim": {
+          "assumption_ids": [],
+          "proof_policy": "reviewed",
+          "quantifiers": [
+            "all finite simple graphs of minimum degree two"
+          ],
+          "scope": {
+            "kind": "named",
+            "name": "cycle"
+          },
+          "statement": "Every finite graph of minimum degree two contains a cycle."
+        },
+        "finish_receipt": null,
+        "id": "node-000001",
+        "logical_parent": null,
+        "method": "prove-the-barrier-first",
+        "native_parent": null,
+        "obligation_id": "obligation-000001",
+        "opened_after_move": 0,
+        "proposal_id": "proposal-000001",
+        "slug": "demo",
+        "status": "active"
+      }
+    },
+    "objective_id": "objective-000001",
+    "retreats": [],
+    "revision": 6
+  },
+  "search review-packet proposal-000002": {
+    "contract_digest": "6d7d6ff54c18e7aab1d3aa2028c84a8fcc7f49b51b0cf17038817725b9ef4d91",
+    "objective_id": "objective-000001",
+    "packet": {
+      "contract_digest": "6d7d6ff54c18e7aab1d3aa2028c84a8fcc7f49b51b0cf17038817725b9ef4d91",
+      "objective_id": "objective-000001",
+      "proposal": {
+        "account": {
+          "historical_usage": "known",
+          "mode": "new"
+        },
+        "category": "main",
+        "claim": {
+          "assumption_ids": [],
+          "proof_policy": "reviewed",
+          "quantifiers": [
+            "all finite simple graphs of minimum degree two"
+          ],
+          "scope": {
+            "kind": "named",
+            "name": "cycle"
+          },
+          "statement": "Every finite graph of minimum degree two contains a cycle."
+        },
+        "id": "proposal-000002",
+        "limits": {
+          "max_moves": 24,
+          "max_runs": 5,
+          "timeout_seconds": 120,
+          "workers": 1
+        },
+        "method": "prove-the-barrier-first",
+        "obligation_id": "obligation-000001",
+        "relationship": "main",
+        "role": "research",
+        "schema_version": 3,
+        "slug": "alternate",
+        "studies": {
+          "novelty": "782ea7b348ea965860291da713b81696d01c62a7488bccc62de914a23b59d634",
+          "problem": "2c0f0e8f2892cdad612ef9ed5e84ded65ddd307cff79a2dcf01672a2323994ce",
+          "strategies": [
+            {
+              "digest": "6236a203899cd9d8fb5f06f09bdb7a1948b6d94b02d814a931e24c30fd69a36c",
+              "method": "prove-the-barrier-first"
+            }
+          ]
+        },
+        "task": {
+          "kind": "proof"
+        }
+      },
+      "target_id": "proposal-000002"
+    },
+    "packet_sha256": "76e051cf2b4c9cdd5e17550e7340d4c41a2e1a2cb2c54e077cc6b71212f7883a",
+    "protocol": "native-math-review-v1",
+    "subject_envelope": {
+      "contract_digest": "6d7d6ff54c18e7aab1d3aa2028c84a8fcc7f49b51b0cf17038817725b9ef4d91",
+      "objective_id": "objective-000001",
+      "packet_sha256": "76e051cf2b4c9cdd5e17550e7340d4c41a2e1a2cb2c54e077cc6b71212f7883a",
+      "schema_version": 2,
+      "target_id": "proposal-000002"
+    },
+    "target": "proposal-000002",
+    "target_id": "proposal-000002"
+  },
+  "search review-packet": {
+    "contract_digest": "6d7d6ff54c18e7aab1d3aa2028c84a8fcc7f49b51b0cf17038817725b9ef4d91",
+    "objective_id": "objective-000001",
+    "packet_sha256": "02785a5da6207700102d2b9d02ce04146c21e60f71b6235c12ed36816a2e8f0d",
+    "protocol": "native-math-review-v1",
+    "subject_envelope": {
+      "contract_digest": "6d7d6ff54c18e7aab1d3aa2028c84a8fcc7f49b51b0cf17038817725b9ef4d91",
+      "objective_id": "objective-000001",
+      "packet_sha256": "02785a5da6207700102d2b9d02ce04146c21e60f71b6235c12ed36816a2e8f0d",
+      "schema_version": 2,
+      "target_id": "objective-000001"
+    },
+    "target": null,
+    "target_id": "objective-000001"
+  },
+  "search audit": {
+    "command": "audit",
+    "findings": [],
+    "ok": true
+  },
+  "math status": {
+    "ancestors": [],
+    "budget": {
+      "cashout_due": false,
+      "cashout_triggers": [],
+      "consecutive_failures": 0,
+      "current_pass": 1,
+      "moves_in_pass": 1,
+      "moves_remaining": 23,
+      "moves_used": 1,
+      "slug": "demo"
+    },
+    "children": [],
+    "depth": 0,
+    "parent": null,
+    "slug": "demo",
+    "stage": "stage 5 (attack)"
+  },
+  "math budget": {
+    "cashout_due": false,
+    "cashout_triggers": [],
+    "consecutive_failures": 0,
+    "current_pass": 1,
+    "moves_in_pass": 1,
+    "moves_remaining": 23,
+    "moves_used": 1,
+    "slug": "demo"
+  },
+  "math task list": {
+    "slug": "demo",
+    "tasks": [
+      {
+        "done": true,
+        "id": 1,
+        "text": "Test the local argument"
+      },
+      {
+        "done": false,
+        "id": 2,
+        "text": "Apply maximality of a longest path"
+      }
+    ]
+  },
+  "math check-problem": {
+    "claim_set": true,
+    "problem_digest": "074c7c927b799954b3af61e4d11b5b8a8564983a3b8d9723c62f6e6dcf8a7f7c",
+    "slug": "demo",
+    "valid": true
+  },
+  "files": {
+    ".exactory/store-v2.json": "db2b01173cd4524b549e2ece5e12d8cb804cece8756a587e779c5ebe13377031",
+    "projects/graphs/attacks/.search/tree.json": "966a79bf6f05eea8306c76fe59fdc8f3ed2192e9e94a51ffc13bc362360bce65",
+    "projects/graphs/attacks/demo/journal.jsonl": "4b130071ee5dbe15c8604bb4fab577732962e008fb842225dc17d376e0611fdf",
+    "projects/graphs/attacks/demo/novelty.md": "782ea7b348ea965860291da713b81696d01c62a7488bccc62de914a23b59d634",
+    "projects/graphs/attacks/demo/openings.json": "4dda24cb27da840300687e2a066cc4eeab7dd4b4ec64ff8791ef2eb8ebf7d62d",
+    "projects/graphs/attacks/demo/preconditions.json": "6bcf0335b0379207711821fcfc50febde072640f86178c1afd907c31a0ad13f0",
+    "projects/graphs/attacks/demo/problem.json": "074c7c927b799954b3af61e4d11b5b8a8564983a3b8d9723c62f6e6dcf8a7f7c",
+    "projects/graphs/attacks/demo/proof/near-miss.md": "3218f567fef02b3c7362bbfe890a0f40053de7a7f8b6af7e84d376a18c437dbf",
+    "projects/graphs/attacks/demo/ranking.json": "5946d1f5020c5db4e255fa3091537f69ec9fc36402b6f101043b9ebeb0d0eaf1",
+    "projects/graphs/attacks/demo/study/problem.md": "2c0f0e8f2892cdad612ef9ed5e84ded65ddd307cff79a2dcf01672a2323994ce",
+    "projects/graphs/attacks/demo/study/prove-the-barrier-first.md": "6236a203899cd9d8fb5f06f09bdb7a1948b6d94b02d814a931e24c30fd69a36c",
+    "projects/graphs/attacks/demo/tasks.json": "f49dfb7e2d5e8686fce50f46f969a08b779ff70a3705a7574d0ba9e8f7bb1fa1",
+    "research/sources/objects/3218f567fef02b3c7362bbfe890a0f40053de7a7f8b6af7e84d376a18c437dbf": "3218f567fef02b3c7362bbfe890a0f40053de7a7f8b6af7e84d376a18c437dbf",
+    "work/approval.json": "bfaba59074a95478119889e03490524efaf5d40a8449ecd20d32ed9377ae874f",
+    "work/begin.json": "8197e82d78779149be671b5b34d87da57c5b5a40e8e65c4e05f3da424e02bc59",
+    "work/contract.json": "8d057b0e09f0522056eedbe4613ab17db5ece6d1880de7b7904a5b8d64a6e6e4",
+    "work/main.json": "5ad8645eac036ae7d128aacf721777ade0761be829f29f8a51d70ca734e5d299",
+    "work/observation.md": "3218f567fef02b3c7362bbfe890a0f40053de7a7f8b6af7e84d376a18c437dbf",
+    "work/pending.json": "2d937c7a84c94b8fe94829e30359ff1fb36d9682ffddfd67ad158bd6a3488378",
+    "work/review.json": "d9eeeffc5f526274e5c5319604049e543e4a7e68993b3c46fc4f6055fbd19f2f"
+  },
+  "control_variants": {
+    "pause": {
+      "event": {
+        "kind": "service_operation",
+        "payload": {
+          "command": "pause",
+          "policy_version": 2,
+          "result": {
+            "execution_status": "paused",
+            "reason": "Pause the path argument."
+          },
+          "spec": {
+            "reason": "Pause the path argument."
+          },
+          "spec_digest": "925b6fda0a68c631e33047791da891475acc80274262a1f4955b1f981a47991b",
+          "target": null
+        },
+        "request_id": "fixture-pause",
+        "sequence": 7
+      },
+      "next": {
+        "action": "paused",
+        "execution_status": "paused",
+        "objective_id": "objective-000001",
+        "proof_status": "open",
+        "revision": 7
+      }
+    },
+    "end-objective": {
+      "event": {
+        "kind": "service_operation",
+        "payload": {
+          "command": "end-objective",
+          "policy_version": 2,
+          "result": {
+            "execution_status": "ended"
+          },
+          "spec": {
+            "instruction": "End the cycle objective.",
+            "message_id": "msg-end",
+            "objective_id": "objective-000001",
+            "session_id": "claude:fixture"
+          },
+          "spec_digest": "71fe69aa5e78904795c28e94c6696c182376bc7a31f36e64a77ed6b6e184a438",
+          "target": null
+        },
+        "request_id": "fixture-end-objective",
+        "sequence": 7
+      },
+      "next": {
+        "action": "ended",
+        "execution_status": "ended",
+        "objective_id": "objective-000001",
+        "proof_status": "open",
+        "revision": 7
+      }
+    }
+  }
+}

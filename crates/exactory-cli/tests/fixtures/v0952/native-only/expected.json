@@ -1,0 +1,68 @@
+{
+  "release": "exactory 0.95.2",
+  "source_revision": "db60c4215e7e378d8369780df48dd82340effa4e",
+  "binary_sha256": "413039a3947f0ce30b167bf0c31c2fa03333331290e9af28fcd9188d736fba2f",
+  "attack_root": "attack",
+  "slug": "demo",
+  "math status": {
+    "ancestors": [],
+    "budget": {
+      "cashout_due": false,
+      "cashout_triggers": [],
+      "consecutive_failures": 0,
+      "current_pass": 1,
+      "moves_in_pass": 1,
+      "moves_remaining": 23,
+      "moves_used": 1,
+      "slug": "demo"
+    },
+    "children": [],
+    "depth": 0,
+    "parent": null,
+    "slug": "demo",
+    "stage": "stage 5 (attack)"
+  },
+  "math budget": {
+    "cashout_due": false,
+    "cashout_triggers": [],
+    "consecutive_failures": 0,
+    "current_pass": 1,
+    "moves_in_pass": 1,
+    "moves_remaining": 23,
+    "moves_used": 1,
+    "slug": "demo"
+  },
+  "math task list": {
+    "slug": "demo",
+    "tasks": [
+      {
+        "done": true,
+        "id": 1,
+        "text": "Test the local argument"
+      },
+      {
+        "done": false,
+        "id": 2,
+        "text": "Apply maximality of a longest path"
+      }
+    ]
+  },
+  "math check-problem": {
+    "claim_set": true,
+    "problem_digest": "074c7c927b799954b3af61e4d11b5b8a8564983a3b8d9723c62f6e6dcf8a7f7c",
+    "slug": "demo",
+    "valid": true
+  },
+  "files": {
+    "attack/demo/journal.jsonl": "4b130071ee5dbe15c8604bb4fab577732962e008fb842225dc17d376e0611fdf",
+    "attack/demo/novelty.md": "782ea7b348ea965860291da713b81696d01c62a7488bccc62de914a23b59d634",
+    "attack/demo/openings.json": "4dda24cb27da840300687e2a066cc4eeab7dd4b4ec64ff8791ef2eb8ebf7d62d",
+    "attack/demo/preconditions.json": "6bcf0335b0379207711821fcfc50febde072640f86178c1afd907c31a0ad13f0",
+    "attack/demo/problem.json": "074c7c927b799954b3af61e4d11b5b8a8564983a3b8d9723c62f6e6dcf8a7f7c",
+    "attack/demo/proof/near-miss.md": "3218f567fef02b3c7362bbfe890a0f40053de7a7f8b6af7e84d376a18c437dbf",
+    "attack/demo/ranking.json": "5946d1f5020c5db4e255fa3091537f69ec9fc36402b6f101043b9ebeb0d0eaf1",
+    "attack/demo/study/problem.md": "2c0f0e8f2892cdad612ef9ed5e84ded65ddd307cff79a2dcf01672a2323994ce",
+    "attack/demo/study/prove-the-barrier-first.md": "6236a203899cd9d8fb5f06f09bdb7a1948b6d94b02d814a931e24c30fd69a36c",
+    "attack/demo/tasks.json": "f49dfb7e2d5e8686fce50f46f969a08b779ff70a3705a7574d0ba9e8f7bb1fa1"
+  }
+}

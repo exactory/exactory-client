@@ -1,0 +1,11 @@
+{
+  "order": [
+    {
+      "strategy": "prove-the-barrier-first",
+      "cites": [
+        "shape.known_bounds"
+      ],
+      "reason": "Identify where local counting stops."
+    }
+  ]
+}

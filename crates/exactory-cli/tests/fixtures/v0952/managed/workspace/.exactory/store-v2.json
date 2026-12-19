@@ -1,0 +1,95 @@
+{
+  "schema_version": 2,
+  "revision": 1,
+  "runtime": {
+    "kind": "exactory-rust",
+    "version": "0.95.2",
+    "constitution_sha256": "fe3aa96dfa7935a2c50d92f85336f951b28e5af27b5b8820c4d017841ef4bd92"
+  },
+  "records": {
+    "local_artifact": {
+      "near-miss": {
+        "value": {
+          "artifact": {
+            "media_type": "text/markdown",
+            "path": "research/sources/objects/3218f567fef02b3c7362bbfe890a0f40053de7a7f8b6af7e84d376a18c437dbf",
+            "sha256": "3218f567fef02b3c7362bbfe890a0f40053de7a7f8b6af7e84d376a18c437dbf",
+            "size": 88
+          },
+          "id": "near-miss",
+          "media_type": "text/markdown",
+          "source_name": "observation.md"
+        },
+        "digest": "6464640f60abf3015c003b1ffd94798b2a5fa57d4e026ef9fc54a3a68c508399"
+      }
+    }
+  },
+  "events": [
+    {
+      "revision": 1,
+      "request_id": "fixture-artifact",
+      "operation": "artifact.record",
+      "payload": {
+        "artifact": {
+          "media_type": "text/markdown",
+          "path": "research/sources/objects/3218f567fef02b3c7362bbfe890a0f40053de7a7f8b6af7e84d376a18c437dbf",
+          "sha256": "3218f567fef02b3c7362bbfe890a0f40053de7a7f8b6af7e84d376a18c437dbf",
+          "size": 88
+        },
+        "id": "near-miss",
+        "media_type": "text/markdown",
+        "source_name": "observation.md"
+      },
+      "changes": [
+        {
+          "kind": "local_artifact",
+          "key": "near-miss",
+          "value": {
+            "artifact": {
+              "media_type": "text/markdown",
+              "path": "research/sources/objects/3218f567fef02b3c7362bbfe890a0f40053de7a7f8b6af7e84d376a18c437dbf",
+              "sha256": "3218f567fef02b3c7362bbfe890a0f40053de7a7f8b6af7e84d376a18c437dbf",
+              "size": 88
+            },
+            "id": "near-miss",
+            "media_type": "text/markdown",
+            "source_name": "observation.md"
+          }
+        }
+      ],
+      "result": {
+        "artifact": {
+          "media_type": "text/markdown",
+          "path": "research/sources/objects/3218f567fef02b3c7362bbfe890a0f40053de7a7f8b6af7e84d376a18c437dbf",
+          "sha256": "3218f567fef02b3c7362bbfe890a0f40053de7a7f8b6af7e84d376a18c437dbf",
+          "size": 88
+        },
+        "id": "near-miss",
+        "media_type": "text/markdown",
+        "source_name": "observation.md"
+      },
+      "digest": "523e420edafc4a17d051ee02a6124d1b499d96f9085ea491085dbb6f533d46c3"
+    }
+  ],
+  "receipts": {
+    "fixture-artifact": {
+      "revision": 1,
+      "response": {
+        "request_id": "fixture-artifact",
+        "result": {
+          "artifact": {
+            "media_type": "text/markdown",
+            "path": "research/sources/objects/3218f567fef02b3c7362bbfe890a0f40053de7a7f8b6af7e84d376a18c437dbf",
+            "sha256": "3218f567fef02b3c7362bbfe890a0f40053de7a7f8b6af7e84d376a18c437dbf",
+            "size": 88
+          },
+          "id": "near-miss",
+          "media_type": "text/markdown",
+          "source_name": "observation.md"
+        },
+        "revision": 1
+      },
+      "digest": "b790f3f4b86f110cd4073eb1b96dcc4230214cd30d986400f3fd56707546a88b"
+    }
+  }
+}

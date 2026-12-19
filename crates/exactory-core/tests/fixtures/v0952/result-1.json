@@ -1,0 +1,13 @@
+{
+  "decision": "revise",
+  "target_id": "checkpoint-000001",
+  "objective_id": "objective-000001",
+  "contract_digest": "6d7d6ff54c18e7aab1d3aa2028c84a8fcc7f49b51b0cf17038817725b9ef4d91",
+  "packet_sha256": "77d9108711bd57dd0802e8866c1172983a3510f9a5d952694478d7e60c27aa64",
+  "reviewer_id": "reviewer-1",
+  "subagent_id": "observer-1",
+  "blocking_objections": [],
+  "findings": {
+    "statement": "Explain why finiteness matters."
+  }
+}

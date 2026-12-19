@@ -1,0 +1,13 @@
+{
+  "decision": "approve",
+  "target_id": "checkpoint-000002",
+  "objective_id": "objective-000001",
+  "contract_digest": "6d7d6ff54c18e7aab1d3aa2028c84a8fcc7f49b51b0cf17038817725b9ef4d91",
+  "packet_sha256": "bfece6fce89a6ec305451cb7f289405e3a2a2542ff41a4233eb395604420c8de",
+  "reviewer_id": "reviewer-2",
+  "subagent_id": "observer-2",
+  "blocking_objections": [],
+  "findings": {
+    "statement": "The scope of the obstruction is clear."
+  }
+}

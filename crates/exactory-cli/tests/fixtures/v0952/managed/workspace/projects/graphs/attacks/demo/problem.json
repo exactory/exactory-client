@@ -1,0 +1,29 @@
+{
+  "claim": "Every finite graph of minimum degree two contains a cycle.",
+  "quadruple": {
+    "statement": "Every finite graph of minimum degree two contains a cycle.",
+    "stage": "attack",
+    "direction": "true",
+    "mode": "existence"
+  },
+  "shape": {
+    "objects": "finite simple graphs",
+    "quantifiers": "every graph of minimum degree two",
+    "target_quantity": "length of a shortest cycle",
+    "ambient_structure": "undirected graphs",
+    "symmetries": "vertex permutations",
+    "configuration": "longest path",
+    "extremal_candidate": "cycle graph",
+    "finite_certificates": "a list of distinct vertices on a cycle",
+    "monotonicity": "preserved by adding edges",
+    "uniformity_parameter": "number of vertices",
+    "proof_shape": "local degree counting alone does not use finiteness",
+    "neighbours": "an infinite path has no cycle",
+    "known_bounds": "local counting gives degree two but no cycle length",
+    "missing_input": "use finiteness",
+    "base_theory": "finite graph theory"
+  },
+  "known": [
+    "An endpoint of a longest path has no neighbour outside it."
+  ]
+}
