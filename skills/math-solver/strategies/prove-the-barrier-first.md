@@ -123,4 +123,4 @@ nothing: a direction move follows any other move.
   for the class.
 - An entry dispatched before the study record exists. Check:
   `journal add` refuses a move whose `study/prove-the-barrier-first.md` is missing
-  or empty (`../harness/README.md`).
+  or empty ([study before dispatch](../SKILL.md#the-walk)).

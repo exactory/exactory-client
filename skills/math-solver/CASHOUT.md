@@ -1,6 +1,19 @@
 # Cash-out: from the state of an attack to publishable units
 
-The unit of publication is a new, correct, non-trivial claim. The inventory produced by declare-the-stall-and-inventory-what-stands lists candidate claims; this document converts each into a unit of one of the forms below, or discards it.
+A publishable unit makes a new, correct, non-trivial claim. Use the
+[Stage 7 inventory](SKILL.md#stage-7-cash-out) to decide which claims stand.
+For a managed node, follow `search next`. At `action: "local_cashout"`, finish
+any closing consolidation before the `inventory` step. Run `exactory math stall SLUG`
+only when a [native trigger](SKILL.md#the-budget) applies. The Stage 7 command
+writes `units/INVENTORY.md` and advances the local record to Stage 8.
+
+Leave the generated walk, journal digest, failure and closing flags, move tables
+and cost ledger between `<!-- exactory:inventory:v1 begin -->` and
+`<!-- exactory:inventory:v1 end -->` intact. Write claims, evidence and unresolved
+questions in **Candidate units and evidence**. Under **Used probes** give each
+probe's `id`, `question` and actual `elapsed_seconds`, including failed attempts,
+or write `None`. Regeneration preserves these authored sections. Probe results
+remain exploratory.
 
 ## What every unit contains
 
@@ -8,18 +21,92 @@ A unit is the directory `units/<n>/` in the attack workspace. Its `unit.json` ho
 
 1. `statement`: one sentence, every quantifier explicit, every hypothesis named.
 2. `form`: one of the labels below.
-3. `evidence`: a path relative to the workspace that exists: the proof text, or the deterministic step directory (code, inputs, outputs, certificate, `README.md`, `result.json`). Every claim in the unit points to one of these.
+3. `evidence` is a required JSON array of nonempty strings relative to `<attack-root>/<slug>/`. Name each proof file or deterministic step that supports the claim.
 4. `novelty`: the queries and hits for this statement, citing `study/problem.md` and the unit-level queries run at stage 7 with the unit's statement as the query.
 5. `moves`: the journal move numbers that produced it.
-6. `costs`: the ledger the evidence carries, the `costs_paid` of those moves summed, from the cost vocabulary in `strategies/README.md`.
+6. `costs` is the sorted unique union of `costs_paid` across the listed moves.
 
-Beside `unit.json` the directory holds the position note (on the path to the target or off to the side, and the prior best result it improves, with its reference) and the journal excerpt (the moves under `moves`, copied from `journal.jsonl`, with their failure signals). `check-unit` writes `check-unit.json` there when the record passes, the digest of the `unit.json` it checked; stage 8 adds `draft.md` and `evaluation.md`; `finish` refuses a unit without all three, or whose `unit.json` changed after its check.
+For example, from a workspace with `attack/root/problem.json`, save the following
+as `attack/root/units/1/unit.json` if move 1 paid no costs and both files exist.
+
+```json
+{
+  "statement": "Every object in the stated class satisfies the improved bound.",
+  "form": "quantitative-improvement",
+  "evidence": ["units/1/proof.md", "proof/appendix.md"],
+  "novelty": "See study/problem.md and the comparison in novelty.md.",
+  "moves": [1],
+  "costs": []
+}
+```
+
+Run `exactory math check-unit root 1` from the workspace root. A proof beside
+`unit.json` needs `units/1/proof.md`. A copy only in `work/` cannot satisfy
+this path. Use confined regular files without absolute paths, empty components,
+`.` or `..` segments, backslashes, symlinks or special files.
+
+For a deterministic result, list `deterministic/step-1`. A bare `step-1` selects
+the step when present, otherwise an existing direct file. Do not list
+`deterministic/step-1/result.json` directly. The step needs a readable
+`result.json` with a nonempty `status`. Any status other than `pass` requires
+`counterexample-or-computational-evidence`. For compatibility `[]` is valid
+and binds zero files. It supplies no proof-content assurance.
+
+### Check the evidence before drafting
+
+Keep a position note and a journal excerpt with failure signals beside the unit.
+A successful check writes and prints the following fields of `check-unit.json`.
+
+| Field | What it binds |
+|---|---|
+| `unit_sha256` | Exact raw `unit.json` bytes, including whitespace and the final newline. |
+| `evidence_manifest` | One `{path, sha256, size_bytes}` per resolved file, deduplicated and sorted by normalized attack-relative path. Hash the raw bytes. Steps include `result.json` and existing `inspection.log` and `verification-receipt.json` files. |
+| `evidence_sha256` | SHA-256 of canonical compact JSON for that manifest, with sorted object keys and no trailing newline. |
+
+Editing only a proof changes the evidence digest while the metadata digest stays
+the same. **Re-run `check-unit` after any change to metadata or bound evidence.**
+Write `draft.md` and `evaluation.md` separately from evidence edits, after the
+check. `finish` revalidates the units, drafts, evaluations and descendants.
+A finish receipt records the outcome and unit numbers. It does not pin a
+specific proof version after a later recheck.
+
+A legacy stamp with only a matching `unit_sha256` has metadata-only standing.
+Read-only inspection leaves it unchanged. Only an explicit successful
+`check-unit` upgrades it. A partial, malformed or stale evidence stamp fails.
+Keep legacy unit semantics and verify them again at finish.
+
+### Inspect evidence without changing it
+
+```sh
+exactory math --workspace-root . --attack-root attack audit --slug root \
+  --markdown attack/SEARCH_TREE.md --index work/COMPILATION.md --json
+exactory math audit --slug root --source attack/root/units/1/proof.md work/original.md \
+  --expect attack/root/units/1/proof.md "$SHA256" --human
+```
+
+Supply an independent lowercase SHA-256 in `SHA256`. Repeat `--slug` to select
+subtrees, or omit it for all native attacks. Repeat `--markdown` (alias `--index`)
+to include authored indexes. Each `--source` pairs listed evidence with an
+original for byte comparison. Each `--expect` pairs evidence with a reference
+digest. All these file arguments are workspace-relative. Markdown links resolve
+from the containing document. The audit checks local targets without fetching
+external links or crawling arbitrary documents.
+
+`exactory math audit` makes zero writes, including activity logs. It launches
+no interpreter or verifier and leaves the interpreter guard unchanged. Use
+`--json` for compact output or `--human` for a table and findings. Check `ok`
+and `complete`. A legacy `not_recorded` digest cannot prove unchanged bytes.
+Use `exactory math search audit --json` separately for the managed objective.
 
 These are native local checks. They do not accept controller evidence or close the
 original objective. A result contributes to an obligation only through the exact
 checkpoint, independent result review, manifest and policy audit, and acceptance
-in `SEARCH.md#checkpoints-and-accepted-results`. A locally finished package enters
-root completion only through `SEARCH.md#final-closure-and-local-delivery`.
+in [Checkpoints and accepted results](SEARCH.md#checkpoints-and-accepted-results).
+For an analytical result supply `analytical_artifacts` entries with `path`, `size`
+and `sha256` and matching raw `evidence_digests`. Review the `analytical_evidence`
+bytes exported by `search review-packet CHECKPOINT`. The unit manifest digest
+cannot substitute for a checkpoint artifact digest. Follow
+[Final closure](SEARCH.md#final-closure-and-local-delivery) for the original objective.
 
 The form labels `check-unit` accepts: `conditional-or-special-case`, `quantitative-improvement`, `reduction-or-equivalence`, `barrier`, `counterexample-or-computational-evidence`, `new-machinery`, `survey-or-problem-paper` (the seven publication forms, numbered 1 to 7 in this order), `counterexample`, `algorithm`, `formalisation`, `formal-proof-write-up` (the standalone units), and `full-proof` and `second-proof` (the closing forms).
 
@@ -38,7 +125,10 @@ A statement of the shape "we studied", "we tried", "we explored", or "we attempt
 
 ## What the ledger decides
 
-The `costs` of a unit are the sum of the `costs_paid` of the journal moves the unit lists, and `check-unit` refuses a unit whose `costs` is anything else. It is what this unit's own evidence gave up, not what the strategies behind it declared they might. A move that closes an argument pays nothing, so a unit can carry an empty ledger even under a strategy that declares five costs.
+The inventory counts a cost once per move that paid it. A unit instead lists
+each cost once across its cited moves, in sorted order. `check-unit` rejects
+mismatches. Use actual payments even when a strategy declares more possible
+costs. An empty union gives `costs: []`.
 
 The ledger decides the form the unit takes and what its statement says. The rules compose: a unit carrying two costs answers to both.
 
@@ -160,7 +250,7 @@ Write `summary.md` and `command.txt`, and for a partial result `statement.md`, u
 
 1. `statement.md`: for a partial result, the unit's `statement` in TeX, 20 to 5,000 characters, self-contained, every quantifier and hypothesis explicit, the problem's notation defined or referenced.
 2. `summary.md`: the brief explanation, 100 to 20,000 characters: what the result establishes, how it bears on the problem, and where its evidence is.
-3. `command.txt`: the exact commands, one per line, in order, every file they read named by its quoted absolute path, so that no command depends on the current directory. When the unit has neither a deposited write-up nor a Lean solution, the first line is the deposit of its write-up, under the `deposit` skill and the deposit section of the `math-section` skill: `cd "<draft workspace root>" && exactory-draft deposit ... --math-problem <problem-id>`, where the root is the directory of the write-up's draft workspace that holds `.exactory/draft.json`, and `--pdf` and `--abstract-file` name their files by absolute path; a production deposit is permanent and keeps its own approval rule (`--confirm-publish`). The next line is `exactory post-proof <problem-id>` with `--claim`, `--method`, `--statement-file "<absolute path>/statement.md"` for a partial result, `--summary-file "<absolute path>/summary.md"`, both this unit's prepared files, and `--writeup <arxiv-id-with-version-or-DOI>`, or `--lean-url <commit-pinned-url>` with `--lean-theorem <name>` for a partial result and with `--formal-statement-version <n>` for a complete claim.
+3. `command.txt`: the exact commands, one per line, in order, every file they read named by its quoted absolute path, so that no command depends on the current directory. When the unit has neither a deposited write-up nor a Lean solution, the first line is the deposit of its write-up, under the `deposit` skill and the deposit section of the `math-section` skill: `cd "<draft workspace root>" && exactory draft deposit --creator "<creator>" --pdf "<absolute path>/paper.pdf" --abstract-file "<absolute path>/abstract.txt" --math-problem <problem-id>`, where the root is the directory of the write-up's draft workspace that holds `.exactory/draft.json`, and `--pdf` and `--abstract-file` name their files by absolute path; a production deposit is permanent and keeps its own approval rule (`--confirm-publish`). The next line is `exactory post-proof <problem-id>` with `--claim`, `--method`, `--statement-file "<absolute path>/statement.md"` for a partial result, `--summary-file "<absolute path>/summary.md"`, both this unit's prepared files, and `--writeup <arxiv-id-with-version-or-DOI>`, or `--lean-url <commit-pinned-url>` with `--lean-theorem <name>` for a partial result and with `--formal-statement-version <n>` for a complete claim.
 
 The claim follows what the unit's evidence proves, read against the exact posted statement:
 

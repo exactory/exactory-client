@@ -127,4 +127,4 @@ statement move composes with any component.
   a journal line, and a skipped step's condition fails on record.
 - An entry dispatched before the study record exists. Check:
   `journal add` refuses a move whose `study/reduce-and-translate.md` is missing
-  or empty (`../harness/README.md`).
+  or empty ([study before dispatch](../SKILL.md#the-walk)).

@@ -122,4 +122,4 @@ Excludes nothing: a direction move follows any change.
   loss; the third without a higher exponent ends the strategy.
 - An entry dispatched before the study record exists. Check:
   `journal add` refuses a move whose `study/split-structure-from-randomness.md` is missing
-  or empty (`../harness/README.md`).
+  or empty ([study before dispatch](../SKILL.md#the-walk)).

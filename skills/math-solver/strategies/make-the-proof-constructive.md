@@ -149,4 +149,4 @@ mode move follows any other change.
   necessity and outcome map bind the analytical amplification route before launch.
 - An entry dispatched before the study record exists. Check:
   `journal add` refuses a move whose `study/make-the-proof-constructive.md` is missing
-  or empty (`../harness/README.md`).
+  or empty ([study before dispatch](../SKILL.md#the-walk)).

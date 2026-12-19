@@ -128,4 +128,4 @@ it moves no quadruple component.
   stage 7.
 - An entry dispatched before the study record exists. Check:
   `journal add` refuses a move whose `study/work-conditionally-then-discharge.md` is missing
-  or empty (`../harness/README.md`).
+  or empty ([study before dispatch](../SKILL.md#the-walk)).

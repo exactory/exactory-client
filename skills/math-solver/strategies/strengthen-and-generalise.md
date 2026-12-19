@@ -123,4 +123,4 @@ statement move composes with any other component.
   interpretation remains bounded evidence and the strengthened claim stays open.
 - An entry dispatched before the study record exists. Check:
   `journal add` refuses a move whose `study/strengthen-and-generalise.md` is missing
-  or empty (`../harness/README.md`).
+  or empty ([study before dispatch](../SKILL.md#the-walk)).
