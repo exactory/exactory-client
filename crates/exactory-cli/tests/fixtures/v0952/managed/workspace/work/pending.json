@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "method": "prove-the-barrier-first",
+  "category": "main",
+  "relationship": "main",
+  "role": "research",
+  "slug": "alternate",
+  "claim": {
+    "statement": "Every finite graph of minimum degree two contains a cycle.",
+    "quantifiers": [
+      "all finite simple graphs of minimum degree two"
+    ],
+    "assumption_ids": [],
+    "proof_policy": "reviewed",
+    "scope": {
+      "kind": "named",
+      "name": "cycle"
+    }
+  },
+  "task": {
+    "kind": "proof"
+  },
+  "studies": {
+    "problem": "2c0f0e8f2892cdad612ef9ed5e84ded65ddd307cff79a2dcf01672a2323994ce",
+    "novelty": "782ea7b348ea965860291da713b81696d01c62a7488bccc62de914a23b59d634",
+    "strategies": [
+      {
+        "method": "prove-the-barrier-first",
+        "digest": "6236a203899cd9d8fb5f06f09bdb7a1948b6d94b02d814a931e24c30fd69a36c"
+      }
+    ]
+  },
+  "limits": {
+    "max_moves": 24,
+    "max_runs": 5,
+    "timeout_seconds": 120,
+    "workers": 1
+  },
+  "account": {
+    "mode": "new",
+    "historical_usage": "known"
+  }
+}

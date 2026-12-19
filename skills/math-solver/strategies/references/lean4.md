@@ -1,8 +1,8 @@
 # Lean 4 reference for the formal check
 
-The toolchain facts behind `../verify-formally-with-lean4.md` and the harness's
-`verify lean` command. Every statement about the tools cites the official
-page it was read from; the URLs are collected at the end. Read on
+This reference covers the toolchain for `../verify-formally-with-lean4.md`
+and `exactory math verify lean`. Each tool description cites an official
+source listed at the end. Read on
 2026-09-01, when `latest` in the reference manual served version
 4.34.0-rc2 and the stable toolchain was 4.33.1. A version, a flag, or a
 command name in this file is a snapshot; the cited page is the authority.
@@ -80,7 +80,8 @@ one; the templates are `std` (library and executable, the default), `exe`,
 configuration file format is TOML unless the template is suffixed
 `.lean` [ref-lake].
 
-The smoke fixture at `../../harness/fixtures/lean-smoke/` was created with
+To recreate the small library used in the smoke run below, start in an
+empty directory and run
 
 ```sh
 lake init smoke lib
@@ -90,11 +91,11 @@ lake init smoke lib
 `lakefile.toml`, `lean-toolchain` (`leanprover/lean4:v4.33.1`, the
 toolchain Lake itself belongs to [lake-readme]), `.gitignore` containing
 `/.lake`, `Smoke.lean`, `Smoke/Basic.lean`, a `README.md`, and a GitHub
-workflow. The fixture keeps `lakefile.toml`, `lean-toolchain`,
-`.gitignore`, and `Smoke.lean`, the root module that holds the theorems;
-the other generated files were removed. The first
-`lake build` added `lake-manifest.json`, which the Lake reference lists as
-part of the workspace [ref-lake]; it is committed.
+workflow. For the smoke run, replace the contents of `Smoke.lean` with the
+theorems so the root module no longer imports `Smoke/Basic.lean`. Keep
+`lakefile.toml`, `lean-toolchain`, `.gitignore` and `Smoke.lean`. The first
+`lake build` adds `lake-manifest.json`, which the Lake reference lists as
+part of the workspace [ref-lake]. Commit it with the project.
 
 `lakefile.toml` as generated:
 
@@ -337,13 +338,16 @@ attempts per lemma.
 ## 7. The step directory
 
 The editable logical step lives in
-`attack/<slug>/deterministic/formal-check-<n>/` (`../../harness/SPEC.md`).
+`attack/<slug>/deterministic/formal-check-<n>/`. Follow
+[stage 6 of the math solver](../../SKILL.md#stage-6-verify-under-frozen-inputs)
+and run `exactory math verify lean <slug> formal-check-<n>` from the workspace root.
 For a managed objective, an independent input review binds the exact logical
 project, source modes, environment, dependencies, requested declaration, requested
 type, installed toolchain inventory and generated inspection source. The controller
-then executes immutable input and build snapshots under one bounded workload; see
-`../../SEARCH.md#metered-execution-and-native-integration`. The editable directory
-is a Lake package:
+then executes immutable input and build snapshots under one bounded workload.
+See [metered execution and native integration](../../SEARCH.md#metered-execution-and-native-integration).
+
+The editable directory contains the Lake package and the step records.
 
 ```
 formal-check-<n>/
@@ -367,8 +371,9 @@ The result records the complete printed type, the requested-type correspondence,
 both axiom lists, exact source and toolchain provenance, and captured outputs.
 Pretty-printed type equality alone is not a general equivalence proof. A terminal
 result is computational evidence until exact claim correspondence, dependencies
-and policy are independently accepted. The fixture
-`../../harness/fixtures/lean-smoke/` is the smallest test project.
+and policy are independently accepted. For a minimal project, use the
+[Lake library from section 2](#2-create-a-project) and set `file` in
+`step.json` to `Smoke.lean`.
 
 ## 8. Encoding a lemma chain
 

@@ -1,0 +1,22 @@
+{
+  "target_id": "proposal-000001",
+  "kind": "proposal",
+  "decision": "approve",
+  "blocking_objections": [],
+  "reviewer": {
+    "id": "reader",
+    "attestation_id": "isolated-same-family:fixture",
+    "isolated_subagent": {
+      "host": "antigravity",
+      "model_family": "google",
+      "subagent_id": "review-session",
+      "blind_packet_sha256": "1270ca03da5f4bc853cdeb1ffecf481d5003b488a15b62f6bf639e97a24d5ed3",
+      "artifact_path": "work/approval.json",
+      "artifact_sha256": "bfaba59074a95478119889e03490524efaf5d40a8449ecd20d32ed9377ae874f",
+      "author_context_excluded": true
+    }
+  },
+  "findings": {
+    "statement": "The local obstruction is relevant."
+  }
+}

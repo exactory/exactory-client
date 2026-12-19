@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "original_claim": {
+    "statement": "Every finite graph of minimum degree two contains a cycle.",
+    "quantifiers": [
+      "all finite simple graphs of minimum degree two"
+    ],
+    "assumption_ids": [],
+    "proof_policy": "reviewed",
+    "scope": {
+      "kind": "named",
+      "name": "cycle"
+    }
+  },
+  "assumption_ids": [],
+  "root_obligation": "obligation-000001",
+  "root_attack_slug": "demo",
+  "requested_outcome": "proof",
+  "proof_policy": "reviewed",
+  "required_deliverables": [
+    "proof.md"
+  ],
+  "resource_policy": {
+    "max_total_moves": 48,
+    "max_total_runs": 10,
+    "max_workers": 1
+  }
+}

@@ -123,4 +123,4 @@ the statement. Excludes nothing.
   journal moves under this strategy.
 - An entry dispatched before the study record exists. Check:
   `journal add` refuses a move whose `study/transport-to-a-tractable-category.md` is missing
-  or empty (`../harness/README.md`).
+  or empty ([study before dispatch](../SKILL.md#the-walk)).

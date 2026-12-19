@@ -44,9 +44,9 @@ fn make_proposal(
         "claim": claim,
         "task": {"kind": "proof"},
         "studies": {
-            "problem": "a".repeat(64),
-            "novelty": "b".repeat(64),
-            "strategies": [{"method": method, "digest": "c".repeat(64)}]
+            "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+            "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+            "strategies": [{"method": method, "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
         },
         "limits": {"max_moves": 12, "max_runs": 10, "timeout_seconds": 120, "workers": 1},
         "account": {"mode": "new", "historical_usage": "known"}
@@ -260,6 +260,7 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
     let prob_ws = tempdir()?;
     let workspace_root = prob_ws.path();
     let attack_root = workspace_root.join("attack");
+    seed_study_blobs(&attack_root)?;
     let stmt = "Every 5-regular girth-seven bipartite graph satisfies spectral bound S(G) >= 2 for all finite orders.";
     let root_claim = make_claim(
         stmt,
@@ -536,7 +537,7 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
     let beg = run_cmd(
         "begin",
         Some(&node_id),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 2}),
+        json!({"move": 1, "author_id": "author-1"}),
         Some(rev),
         Some("req-beg-1"),
         false,
@@ -562,7 +563,7 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
             "kind": "proof",
             "obligation_id": "obligation-000001",
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [result_digest]
         }),
         Some(rev),
@@ -828,5 +829,23 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
         "pa-ok",
     )?;
     assert_eq!(ok_att["result"]["id"], "pa-ok");
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
+    }
     Ok(())
 }

@@ -333,6 +333,7 @@ fn setup_search_checkpoint(
         "proof_policy": "reviewed",
         "scope": {"kind": "named", "name": "wave-a1-scope"}
     });
+    seed_study_blobs(attack_root)?;
     let mut init_spec = json!({
         "schema_version": 1,
         "original_claim": claim,
@@ -385,9 +386,9 @@ fn setup_search_checkpoint(
             "claim": claim,
             "task": {"kind": "proof"},
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "spectral", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "spectral", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 12, "max_runs": 10, "timeout_seconds": 120, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -479,9 +480,9 @@ fn setup_search_checkpoint(
                 },
                 "task": {"kind": "proof"},
                 "studies": {
-                    "problem": "a".repeat(64),
-                    "novelty": "b".repeat(64),
-                    "strategies": [{"method": "spectral", "digest": "c".repeat(64)}]
+                    "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                    "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                    "strategies": [{"method": "spectral", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
                 },
                 "limits": {"max_moves": 12, "max_runs": 10, "timeout_seconds": 120, "workers": 1},
                 "account": {"mode": "new", "historical_usage": "known"}
@@ -500,7 +501,7 @@ fn setup_search_checkpoint(
     rev = extract_rev(&run(
         "begin",
         Some(&node_id),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "req-begin",
     )?)?;
@@ -526,7 +527,7 @@ fn setup_search_checkpoint(
         "kind": checkpoint_kind,
         "obligation_id": "obligation-000001",
         "claim": claim,
-        "origin": {"kind": "journal_move", "move": 1},
+        "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
         "evidence_digests": evidence_digests
     });
     if checkpoint_kind == "reduction"
@@ -1949,5 +1950,23 @@ fn explicit_workspace_without_store_returns_workspace_store_missing() -> TestRes
         audit_err.to_string().contains("workspace_store_missing"),
         "{audit_err}"
     );
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
+    }
     Ok(())
 }

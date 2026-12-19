@@ -129,4 +129,4 @@ walk. Excludes nothing: a mode change follows any earlier change.
   the claim sentence, repeated at cash-out by a second reader.
 - An entry dispatched before the study record exists. Check:
   `journal add` refuses a move whose `study/verify-formally-with-lean4.md` is missing
-  or empty (`../harness/README.md`).
+  or empty ([study before dispatch](../SKILL.md#the-walk)).

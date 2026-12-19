@@ -202,7 +202,7 @@ The link cannot be attached again. The command changes nothing and exits with co
 
 ## Deposit a write-up for a problem
 
-`exactory-draft deposit` takes `--math-problem <problem-id>`.
+`exactory draft deposit` takes `--math-problem <problem-id>`.
 The Zenodo record names the problem page in its related identifiers.
 A published production record attaches to the problem as a related paper.
 A production publish still needs the user's approval and
@@ -216,7 +216,7 @@ The message explains how to remove that settled journal. Do not retry the remove
 
 For other attachment failures after publication, the record also stays published.
 Causes include an expired key, an unlinked iD, a removed problem, or a lost response.
-Run `exactory-draft attach-problem`, or the same deposit command again.
+Run `exactory draft attach-problem`, or the same deposit command again.
 Either one attaches the recorded record with the recorded application origin and publishes nothing.
 
 If the publish response itself was lost, on either path, run the same deposit command again.
@@ -252,7 +252,7 @@ If it cannot read that history, resolve the store error before retrying.
 If a failure leaves a fresh draft without a problem journal, delete it with the Delete button before retrying.
 A plain retry creates another draft. Do not finish a draft by hand.
 
-Run one `exactory-draft deposit`, `attach-problem`, or `reconcile` at a time in a workspace.
+Run only one `exactory draft deposit` or `exactory draft attach-problem` at a time in a workspace.
 If another run owns the workspace, the new run stops with `remote_operation_owned` and sends
 nothing. Run it again after the other run ends. Never publish the paper a second time by another route.
 

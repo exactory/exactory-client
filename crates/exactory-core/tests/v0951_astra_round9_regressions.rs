@@ -80,10 +80,11 @@ fn build_proposal(
         "native_parent": native_parent,
         "claim": claim,
         "task": {"kind": "proof"},
+        "retreat_criteria": ["switch methods"],
         "studies": {
-            "problem": "a".repeat(64),
-            "novelty": "b".repeat(64),
-            "strategies": [{"method": method, "digest": "c".repeat(64)}]
+            "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+            "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+            "strategies": [{"method": method, "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
         },
         "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
         "account": {"mode": "new", "historical_usage": "known"}
@@ -924,6 +925,7 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
     let stmt = "For every positive integer n >= 1, upgraded proof property P0B(n) holds.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt)?;
     let attack_root = td.path().join("attack-p0b");
+    seed_study_blobs(&attack_root)?;
 
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
         execute_search_command_in_verifier_dir(
@@ -1093,7 +1095,7 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
     rev = run(
         "begin",
         Some(&nid_dep),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-dep",
     )?["revision"]
@@ -1118,7 +1120,7 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
             "kind": "proof",
             "obligation_id": "obligation-000002",
             "claim": claim_dep,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_dep_weak]
         }),
         rev,
@@ -1180,7 +1182,7 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
     rev = run(
         "retreat",
         Some(&nid_dep),
-        json!({"reason": "switch to root"}),
+        json!({"criterion_id":"switch methods","reason": "switch to root"}),
         rev,
         "ret-dep",
     )?["revision"]
@@ -1191,7 +1193,7 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
     rev = run(
         "begin",
         Some(&nid_root),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-root",
     )?["revision"]
@@ -1216,7 +1218,7 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
             "standard": "certificate",
             "classification": "analytical",
             "dependency_ids": [aid_dep_weak],
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_root_cert]
         }),
         rev,
@@ -1281,7 +1283,7 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
             "formal_target": ft_root_lean,
             "classification": "analytical",
             "dependency_ids": [aid_dep_weak],
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_root_lean]
         }),
         rev,
@@ -1343,6 +1345,21 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
             .contains("dependency_policy_mismatch"),
         "expected dependency_policy_mismatch, got: {lean_dep_err}"
     );
+    rev = run(
+        "set-aside",
+        Some(&cid_root_lean),
+        json!({
+            "objective_id": "objective-000001",
+            "session_id": "antigravity:p0b",
+            "message_id": "defer-root-lean",
+            "instruction": "Set aside the rejected Lean proof with a reviewed-only dependency.",
+            "provenance": {"source": "reported_by_agent"}
+        }),
+        rev,
+        "defer-root-lean",
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
 
     // Accept root proof at `certificate` standard depending on analytical `aid_dep_weak`.
     let acc_root_1 = run(
@@ -1443,6 +1460,7 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
     // Now build a clean upgraded tree where the dependency has passing certificate evidence,
     // proving ALL FOUR consumers (complete, deliver-closure, deliver-attempt, audit) succeed!
     let attack_ok = td.path().join("attack-p0b-upgraded");
+    seed_study_blobs(&attack_ok)?;
     let run_ok = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
         execute_search_command_in_verifier_dir(
             &attack_ok,
@@ -1592,7 +1610,7 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
     r2 = run_ok(
         "begin",
         Some(&nid_d2),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         r2,
         "b-d2",
     )?["revision"]
@@ -1617,7 +1635,7 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
             "kind": "proof",
             "obligation_id": "obligation-000002",
             "claim": claim_dep,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_d2]
         }),
         r2,
@@ -1679,7 +1697,7 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
     r2 = run_ok(
         "retreat",
         Some(&nid_d2),
-        json!({"reason": "back"}),
+        json!({"criterion_id":"switch methods","reason": "back"}),
         r2,
         "ret-d2",
     )?["revision"]
@@ -1689,7 +1707,7 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
     r2 = run_ok(
         "begin",
         Some(&nid_r2),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         r2,
         "b-r2",
     )?["revision"]
@@ -1714,7 +1732,7 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
             "standard": "certificate",
             "classification": "analytical",
             "dependency_ids": [aid_d2],
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_r2]
         }),
         r2,
@@ -1891,6 +1909,7 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
     let stmt = "For every positive integer n >= 1, live review property P0C(n) holds.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt)?;
     let attack_root = td.path().join("attack-p0c");
+    seed_study_blobs(&attack_root)?;
 
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
         execute_search_command_in_verifier_dir(
@@ -2051,7 +2070,7 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
     rev = run(
         "begin",
         Some(&nid_d),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "b-d",
     )?["revision"]
@@ -2075,7 +2094,7 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
             "claim": claim_dep,
             "standard": "lean-kernel",
             "formal_target": ft_d,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_d]
         }),
         rev,
@@ -2137,7 +2156,7 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
     rev = run(
         "retreat",
         Some(&nid_d),
-        json!({"reason": "root"}),
+        json!({"criterion_id":"switch methods","reason": "root"}),
         rev,
         "ret-d",
     )?["revision"]
@@ -2148,7 +2167,7 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
     rev = run(
         "begin",
         Some(&nid_r),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "b-r",
     )?["revision"]
@@ -2174,7 +2193,7 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
             "formal_target": ft_r,
             "classification": "analytical",
             "dependency_ids": [aid_d],
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_r]
         }),
         rev,
@@ -4001,5 +4020,23 @@ fn round9_p2_a_complete_solver_and_literature_outcome_validation() -> TestResult
         rev,
         "lit-ok",
     )?;
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
+    }
     Ok(())
 }

@@ -131,4 +131,4 @@ component.
   interpretation leaves the interface and passage obligations explicit.
 - An entry dispatched before the study record exists. Check:
   `journal add` refuses a move whose `study/ladder-the-parameter.md` is missing
-  or empty (`../harness/README.md`).
+  or empty ([study before dispatch](../SKILL.md#the-walk)).

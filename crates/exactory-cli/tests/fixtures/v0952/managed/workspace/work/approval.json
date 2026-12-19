@@ -1,0 +1,8 @@
+{
+  "decision": "approve",
+  "target_id": "proposal-000001",
+  "packet_sha256": "1270ca03da5f4bc853cdeb1ffecf481d5003b488a15b62f6bf639e97a24d5ed3",
+  "reviewer_id": "reader",
+  "subagent_id": "review-session",
+  "blocking_objections": []
+}

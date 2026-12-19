@@ -49,12 +49,12 @@ effective attack on LLM reviewers.
 ### 1. Citation integrity
 
 ```
-exactory-check lookup
+exactory check lookup
 ```
 
 Pass `--bib <path>` for a references file outside the workspace default. For a paper
 outside a draft workspace with no BibTeX, build a JSON list in the shape
-`exactory-check` reads, one object per reference:
+`exactory check` reads, one object per reference:
 
 ```json
 [{"referenceString": "the reference exactly as the paper prints it",
@@ -64,7 +64,7 @@ outside a draft workspace with no BibTeX, build a JSON list in the shape
 
 A reference with no DOI needs at least a `title` or an `arxivId` to be checkable;
 without one its status is `no_query`, an incomplete result that fails the lookup. Run
-`exactory-check lookup --refs-json <path>`. Inside a workspace this path does not
+`exactory check lookup --refs-json <path>`. Inside a workspace this path does not
 apply: `draft/references.bib` is the contract the gate hashes.
 
 The report lands in `.exactory/citation-check.json` as a version 2 report:
@@ -76,9 +76,9 @@ release wrote is produced again with `lookup`. Act on the statuses:
 
 - **Blocking** (`not_found`, `unresolved`, `title_mismatch`, `author_mismatch`): the
   reference itself is wrong. Fix it at the reference: replace the entry with one the
-  registry writes (`exactory-check add --doi <doi>` or `--arxiv-id <id>`), correct a
+  registry writes (`exactory check add --doi <doi>` or `--arxiv-id <id>`), correct a
   mistyped identifier, or drop the citation together with the sentence that leaned on
-  it. Then re-run `exactory-check lookup`. Never fix a blocking entry by editing the report. The
+  it. Then re-run `exactory check lookup`. Never fix a blocking entry by editing the report. The
   report is a measurement; editing it is fabrication.
 - **Warnings** (`year_mismatch`): a judgment call; a lookup can be complete while
   `all_verified` is false.
@@ -108,20 +108,19 @@ release wrote is produced again with `lookup`. Act on the statuses:
 
 When the paper carries substantive math, check that its equation manipulations
 hold, the way step 1 checks that its citations resolve. Read
-`exactory-derive check` for the full procedure; the short form is: for each
+`exactory derive check` for the full procedure; the short form is: for each
 claimed step, write the two sides as evaluable expressions with the variables'
 ranges into a steps JSON, then run
 
 ```
-exactory-derive check --steps-file steps.json
+exactory derive check --steps-file steps.json
 ```
 
 An `invalid` step carries a counterexample: the paper's math does not follow at
 that point. Fix it at the math (or, if the fault was your translation, the step)
 before the score stands, the way a blocking citation is fixed at the reference. A
-`consistent` step is soft evidence, not a proof, and an `unparseable` step was
-not checked — neither is a defect to fix, but a paper whose steps you cannot
-translate is a paper whose math you have not confirmed. This check is local and
+`consistent` step gives numerical evidence. It cannot prove the identity.
+An `unparseable` step remains unchecked. Report that gap. This check is local and
 submits nothing.
 
 ### 2. Quality review
@@ -138,7 +137,7 @@ it, the rubric's soundness scale governs.
 the evidence files its numbers point at (the `evidence/claims.json` targets, in a
 workspace). A measurement reviewer in a managed study also receives the study's
 cohort for its prediction, as stated below. In a managed study the artifact is the
-neutral packet written by `exactory-research export --kind manuscript`; it carries
+neutral packet for the pinned manuscript. It carries
 no plan, author list, revision label, prior score or assessment history, and the
 harness accepts one review per assessor per exact bundle, so a rejection stands
 until the manuscript changes. The reviewer is never told a round or revision
@@ -146,8 +145,7 @@ number and never sees `final/`, `intermediate/`, `learnings/`, a prior score, an
 expected score, the study's Grand Challenge record, a contribution analysis, or
 another reviewer's `changes_for_maximum`. The paper itself must carry no
 revision markers: no "v2",
-no changelog, no response-to-reviewers text. The manuscript export derives a
-separate claims file for the reviewer. It contains current claims and omits their
+no changelog, no response-to-reviewers text. Require a separate claims file for the reviewer. It contains current claims and omits their
 `revised` metadata and all `superseded` entries. Its evidence map contains only
 those current claims. Keep the complete ledger and its markers in the study for
 the round gate. The round assessor receives that original ledger. A score anchored
@@ -241,14 +239,10 @@ measurement in the measurement history.
 `manuscript-review` and `manuscript-prediction` also read the pinned working
 files and refuse with `publication_artifact_changed` when the PDF, the
 abstract, the bibliography, the claims file or the sources differ from the
-pinned bytes. Before you record a review or a prediction, read
-`exactory-research status`: `bundle_drift` names each differing file while
-the measurement is incomplete. If it names one, run
-`exactory-research restore --bundle DIGEST` with the reported `bundle_digest`.
-The command moves each differing file aside and stores its bytes as a backup
-artifact before it writes the pinned bytes, and changes no record. Its output
-names the moved file and the backup (the write skill's WORKSPACE.md, "The
-measurement").
+pinned bytes. The Rust CLI has no bundle restore command. If the working files differ,
+preserve the edits separately and recover the exact pinned bytes from a
+verified copy. Check their digests before resuming. Without a verified
+copy, leave measurement pending.
 
 **Before deposit, run the dual-reviewer gate.** If the `santa-method` skill is
 installed, use it; the essential protocol is stated here in full either way. Launch
@@ -276,21 +270,19 @@ files is not recommended again. A recorded override of the gate
 ([Stops and overrides](../../docs/research-workflow.md#stops-and-overrides)) appears in
 `status` and in the deposit's public description.
 
-For managed publication, pin the exact current `manuscript` and export its actual
-bytes with `exactory-research export --kind manuscript`. Without `--destination`
-the packet goes to `intermediate/reviews/packets/manuscript-r<revision>/` (a
-numeric suffix when that folder exists), and the output names the directory under
-`destination`; `--destination PATH` places it outside the workspace for an
-isolated reviewer.
+For managed publication, pin the exact current manuscript with
+`exactory research manuscript`. The Rust CLI has no manuscript packet export.
+Use a verified route that can deliver the required neutral packet and keep
+the review pending if that delivery is unavailable.
 Deliver that bundle and prescribed evidence through the canonical assignments. Save their unchanged
 original rubric JSON and real provenance with `artifact`, wrap each in
 `manuscript-review` for the exact bundle digest, then run the current whole
-`exactory-research gate publication`. A pair of local accept labels or a historical
+`exactory research gate publication`. A pair of local accept labels or a historical
 receipt does not pass this gate. Changes require applicable fresh review; an
 unavailable independent assessor is a pending condition, not permission to self-review.
 
-**Write mathematics in standard TeX notation** — inline as `$...$`, and
-`$$...$$` only when a formula needs its own line — in review summaries,
+**Write mathematics in standard TeX notation.** Use `$...$` inline and
+`$$...$$` for a formula on its own line in review summaries,
 strengths, and weaknesses, so a review's claims about the paper's math stay
 exact and carry unchanged into a later verdict.
 
@@ -313,7 +305,7 @@ and never see the study's Grand Challenge record.
    investigation evidence when it still answers that question, naming its original
    record and why it remains applicable. Search when a changed question, new
    finding or source gap requires it. Save each new original response in the
-   workspace and pin it with `exactory-research artifact`. Do not import these
+   workspace and pin it with `exactory research artifact`. Do not import these
    responses and do not record them as a `search`: an import changes the record
    of every held work a response returns, and the measured bundle is then no
    longer current. As evidence for a step, cite sources the study has already
@@ -342,7 +334,7 @@ planning. Compare optional improvements by scientific value and opportunity cost
 `changes_for_maximum` is a request for assessment, not an automatic mandate. Keep
 the original objective explicit if the supported consequence has shrunk.
 
-`exactory-research example contribution-analysis` shows the complete payload.
+`exactory research example contribution-analysis` shows the complete payload.
 The next bundle is pinned and the round is decided only after this record;
 `status --summary` reports it as `round.analysis`.
 
@@ -364,16 +356,12 @@ between them and this file tells you how well you judge your own work.
 
 ### 4. The round review
 
-In a managed study, round commands adapt the same canonical post-measurement
-decision. `continue` consumes an approved investigate or pivot decision with its
-next tranche; `stop` distinguishes branch closure, manuscript development and
-authorized limited delivery. `round-review` records or displays that assessment;
-do not commission a second independent approval of the same scientific choice.
-`round-assess` preserves the factual outcome against the admitted round goal.
+Record the post-measurement decision with `exactory research research-decision`.
+Keep the approved tranche or stop reason and the factual outcome against the
+admitted goal. The Rust CLI has no separate round review command or round
+packet export. Preserve the evidence and report any unmet review requirement.
+Do not commission a second approval of the same scientific choice.
 
-`exactory-research export --kind round` preserves the round's evidence view in
-`intermediate/reviews/packets/round-r<revision>/` (a numeric suffix when that
-folder exists), or at `--destination PATH`.
 This assessment is not blind: the packet carries the manuscript, its reviews and
 predictions with their medians, the decision under review, every earlier
 round's goal, assessment and decision, the study's current Grand Challenge record,
@@ -410,9 +398,9 @@ decision has seven checks and a `stop` decision has two:
 
 Use actual source readings, sealed results and review findings to support these
 checks. Preserve contrary evidence and dispositions of all carried work items.
-The adapter must bind the current canonical decision and exact round evidence;
-`exactory-research example round` and `example round-review` show the current
-payloads. Historical round assessments remain readable. Their presence does not
+Bind the decision to the exact round evidence. The templates returned by
+`exactory research example round` and `exactory research example round-review`
+describe legacy payloads. Historical round assessments remain readable. Their presence does not
 fabricate a canonical approval for a new commitment.
 
 ## What not to do

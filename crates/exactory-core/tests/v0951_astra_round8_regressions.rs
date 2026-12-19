@@ -81,10 +81,11 @@ fn build_proposal(
         "native_parent": native_parent,
         "claim": claim,
         "task": {"kind": "proof"},
+        "retreat_criteria": ["switch methods"],
         "studies": {
-            "problem": "a".repeat(64),
-            "novelty": "b".repeat(64),
-            "strategies": [{"method": method, "digest": "c".repeat(64)}]
+            "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+            "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+            "strategies": [{"method": method, "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
         },
         "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
         "account": {"mode": "new", "historical_usage": "known"}
@@ -443,6 +444,7 @@ fn round8_p0_a_open_route_inherited_certificate_policy_parity() -> TestResult {
     let verifier_dir = verifier_td.path().join("verifier");
     let ws = td.path().join("ws");
     let att = td.path().join("attack");
+    seed_study_blobs(&att)?;
     let root_stmt = "For every positive integer n >= 1, property P0A(n) holds.";
     let prem_stmt = "For every positive integer n >= 1, premise Q0A(n) holds.";
     let mut ws_rev = init_problem_with_openai_route(&ws, root_stmt)?;
@@ -630,7 +632,7 @@ fn round8_p0_a_open_route_inherited_certificate_policy_parity() -> TestResult {
     rev = run(
         "begin",
         Some(&nid_prem),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-prem-1",
     )?["revision"]
@@ -652,7 +654,7 @@ fn round8_p0_a_open_route_inherited_certificate_policy_parity() -> TestResult {
             "kind": "proof",
             "obligation_id": oid_prem,
             "claim": prem_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_weak]
         }),
         rev,
@@ -712,7 +714,7 @@ fn round8_p0_a_open_route_inherited_certificate_policy_parity() -> TestResult {
     rev = run(
         "retreat",
         Some(&nid_prem),
-        json!({"reason": "switch to root reduction"}),
+        json!({"criterion_id":"switch methods","reason": "switch to root reduction"}),
         rev,
         "ret-prem-1",
     )?["revision"]
@@ -723,7 +725,7 @@ fn round8_p0_a_open_route_inherited_certificate_policy_parity() -> TestResult {
     rev = run(
         "begin",
         Some(&nid_root),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-root",
     )?["revision"]
@@ -746,7 +748,7 @@ fn round8_p0_a_open_route_inherited_certificate_policy_parity() -> TestResult {
             "route_id": "route-000001",
             "obligation_id": "obligation-000001",
             "claim": contract["original_claim"],
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_red]
         }),
         rev,
@@ -879,18 +881,9 @@ fn round8_p0_a_open_route_inherited_certificate_policy_parity() -> TestResult {
     rev = run(
         "retreat",
         Some(&nid_root),
-        json!({"reason": "upgrade premise to certificate"}),
+        json!({"criterion_id":"switch methods","reason": "upgrade premise to certificate"}),
         rev,
         "ret-root-for-prem",
-    )?["revision"]
-        .as_u64()
-        .ok_or("rev")?;
-    rev = run(
-        "begin",
-        Some(&nid_prem),
-        json!({"move": 2, "author_id": "author-1", "runs_used": 1}),
-        rev,
-        "beg-prem-2",
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
@@ -911,7 +904,7 @@ fn round8_p0_a_open_route_inherited_certificate_policy_parity() -> TestResult {
             "standard": "certificate",
             "obligation_id": oid_prem,
             "claim": prem_claim,
-            "origin": {"kind": "journal_move", "move": 2},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-2"},
             "evidence_digests": [ev_cert]
         }),
         rev,
@@ -1044,6 +1037,7 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt)?;
     let store = ResearchStore::open(&ws, false)?;
     let attack_root = td.path().join("r8-live-attack");
+    seed_study_blobs(&attack_root)?;
     let contract = json!({
         "schema_version": 1,
         "original_claim": {
@@ -1151,7 +1145,7 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
     tree_rev = run_tree(
         "begin",
         Some(&root_nid),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         Some(tree_rev),
         "live-beg",
     )?["revision"]
@@ -1222,7 +1216,7 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
             "standard": "reviewed",
             "obligation_id": "obligation-000001",
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_live_sha]
         }),
         Some(tree_rev),
@@ -3894,6 +3888,7 @@ async fn round8_p1_k_p2_a_p2_b_effective_exec_perms_supervision_and_colab_parity
         if !is_root {
             let td = tempdir()?;
             let attack_root = td.path().join("attack");
+            seed_study_blobs(&attack_root)?;
             let _ = execute_search_command(
                 &attack_root,
                 &SearchCommandRequest {
@@ -4321,6 +4316,24 @@ async fn round8_p1_k_p2_a_p2_b_effective_exec_perms_supervision_and_colab_parity
             "P1-7: clean rescan of Colab failed terminal manifest must produce zero operator_recovery_required errors: {:?}",
             rescan2.skipped_errors
         );
+    }
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
     }
     Ok(())
 }

@@ -6,12 +6,15 @@ print_usage() {
 Usage: install.sh [--version <version>] [--dest <dir> | --plugin-bin] [--help]
 
 Install the native exactory binary for the current OS and CPU architecture.
+Standalone mode installs only exactory. Plugin mode requires an existing
+plugin checkout and repairs missing or legacy compatibility launchers.
 
 Options:
   --version <version>  Release version to install (default: version in .claude-plugin/plugin.json).
   --dest <dir>         Destination directory for the exactory binary
                        (default: $EXACTORY_INSTALL_DIR or $HOME/.local/bin).
-  --plugin-bin         Install to <repo_root>/bin/exactory-native.
+  --plugin-bin         Check the hook and helper, restore the launcher and nine
+                       wrappers to mode 0755, and install bin/exactory-native.
   --help               Show this help text and exit.
 EOF
 }
@@ -41,6 +44,76 @@ resolve_script_dir() {
     esac
   done
   CDPATH= cd -- "$(dirname -- "$script_path")" && pwd -P
+}
+
+has_launcher_mode() {
+  [ -n "$(find "$1" -prune -type f -perm 0755 -print)" ]
+}
+
+# Stage a copy so mode repairs never chmod a link target or a shared inode.
+stage_launcher() {
+  STAGED_PATH=$(mktemp "$DEST_DIR/.exactory-install.XXXXXX")
+  install -m 0755 -- "$launcher" "$STAGED_PATH"
+}
+
+# Check every reserved path before downloading. Repeat these checks at
+# installation time so a change during the download cannot bypass them.
+prepare_plugin_bin() {
+  if [ -L "$DEST_DIR" ] || [ ! -d "$DEST_DIR" ]; then
+    fail_with_msg "Expected a regular plugin bin directory."
+  fi
+  for script in exactory exactory-hook _resolve_exactory.sh; do
+    path="$DEST_DIR/$script"
+    if [ -L "$path" ] || [ ! -f "$path" ] || [ ! -r "$path" ] || [ ! -s "$path" ] || ! sh -n "$path"; then
+      fail_with_msg "Expected a readable, regular shell script at bin/$script."
+    fi
+  done
+  launcher="$DEST_DIR/exactory"
+  if ! has_launcher_mode "$DEST_DIR/exactory-hook"; then
+    fail_with_msg "Expected mode 0755 at bin/exactory-hook."
+  fi
+  if [ -L "$DEST_PATH" ]; then
+    fail_with_msg "Refusing unexpected symlink at bin/exactory-native."
+  elif [ -e "$DEST_PATH" ] && { [ ! -f "$DEST_PATH" ] || [ ! -x "$DEST_PATH" ]; }; then
+    fail_with_msg "Refusing to replace unexpected bin/exactory-native."
+  fi
+
+  for name in check cohort derive draft lab math problem research review; do
+    wrapper="$DEST_DIR/exactory-$name"
+    replace=0
+    if [ -L "$wrapper" ]; then
+      # Keep trailing newlines in the target distinct from the known name.
+      link=$(readlink -n "$wrapper" && printf .) || fail_with_msg "Cannot read bin/exactory-$name."
+      case "$link" in
+        exactory.|./exactory.) replace=1 ;;
+        *) fail_with_msg "Refusing unexpected symlink at bin/exactory-$name." ;;
+      esac
+    elif [ -e "$wrapper" ]; then
+      if [ ! -f "$wrapper" ] || ! cmp -s "$launcher" "$wrapper"; then
+        fail_with_msg "Refusing unexpected file at bin/exactory-$name."
+      fi
+      if has_launcher_mode "$wrapper"; then
+        continue
+      fi
+      replace=1
+    fi
+    if [ "$1" = install ]; then
+      stage_launcher
+      if [ "$replace" -eq 1 ]; then
+        mv -f -- "$STAGED_PATH" "$wrapper"
+      else
+        # Publish missing copies without clobbering a newly created entry.
+        ln -n "$STAGED_PATH" "$wrapper" || fail_with_msg "Cannot create bin/exactory-$name."
+        rm -f -- "$STAGED_PATH"
+      fi
+      STAGED_PATH=""
+    fi
+  done
+  if [ "$1" = install ] && ! has_launcher_mode "$launcher"; then
+    stage_launcher
+    mv -f -- "$STAGED_PATH" "$launcher"
+    STAGED_PATH=""
+  fi
 }
 
 VERSION=""
@@ -103,6 +176,7 @@ esac
 if [ "$USE_PLUGIN_BIN" -eq 1 ]; then
   DEST_DIR="$REPO_ROOT/bin"
   DEST_PATH="$DEST_DIR/exactory-native"
+  prepare_plugin_bin check
 else
   if [ "$HAS_DEST" -eq 0 ]; then
     if [ -n "${EXACTORY_INSTALL_DIR:-}" ]; then
@@ -209,9 +283,9 @@ if [ "${#EXPECTED_SHA}" -ne 64 ]; then
 fi
 
 if [ "$SHA_TOOL" = "sha256sum" ]; then
-  ACTUAL_SHA_LINE=$(sha256sum "$ARCHIVE_PATH")
+  ACTUAL_SHA_LINE=$(sha256sum -- "$ARCHIVE_PATH")
 else
-  ACTUAL_SHA_LINE=$(shasum -a 256 "$ARCHIVE_PATH")
+  ACTUAL_SHA_LINE=$(shasum -a 256 -- "$ARCHIVE_PATH")
 fi
 ACTUAL_SHA=$(printf '%s' "${ACTUAL_SHA_LINE%%[[:space:]]*}" | tr 'ABCDEF' 'abcdef')
 
@@ -221,7 +295,7 @@ fi
 
 EXTRACT_DIR="$TMP_DIR/extract"
 mkdir -p -- "$EXTRACT_DIR"
-tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR"
+(CDPATH= cd -- "$TMP_DIR" && tar -xzf "./$ARCHIVE_NAME" -C "./extract")
 
 NESTED_DIR="$EXTRACT_DIR/exactory-${VERSION}-${TARGET}"
 if [ -f "$EXTRACT_DIR/exactory" ] && [ ! -L "$EXTRACT_DIR/exactory" ]; then
@@ -232,7 +306,11 @@ else
   fail_with_msg "Archive ${ARCHIVE_NAME} does not contain an exactory binary."
 fi
 
-mkdir -p -- "$DEST_DIR"
+if [ "$USE_PLUGIN_BIN" -eq 1 ]; then
+  prepare_plugin_bin install
+else
+  mkdir -p -- "$DEST_DIR"
+fi
 case "$DEST_DIR" in
   -*) STAGED_DIR="./$DEST_DIR" ;;
   *) STAGED_DIR="$DEST_DIR" ;;

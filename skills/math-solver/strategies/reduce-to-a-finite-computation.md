@@ -141,4 +141,4 @@ earlier statement, stage, or direction change.
   domain decides, and refuses when saved evidence already determines it.
 - An entry dispatched before the study record exists. Check:
   `journal add` refuses a move whose `study/reduce-to-a-finite-computation.md` is missing
-  or empty (`../harness/README.md`).
+  or empty ([study before dispatch](../SKILL.md#the-walk)).

@@ -12,11 +12,12 @@ use serde_json::{Value, json};
 use crate::check::{
     BibEntry, extract_entry_arxiv_id, extract_entry_doi, extract_entry_hexagon_id, parse_bibtex,
 };
-use crate::fs_atomic::{compute_sha256_hex, read_regular_file, write_atomic_bytes};
+use crate::fs_atomic::{read_regular_file, write_atomic_bytes};
 use crate::math_search::{SearchCommandRequest, execute_search_command};
 use crate::sources::{find_scholarly_source, find_scholarly_source_by_prefix};
 use crate::validation::{
-    is_valid_persistent_bare_id, parse_persistent_source_abs_url, parse_prefixed_scholarly_work_id,
+    DEFAULT_JSON_MAX_DEPTH, is_valid_persistent_bare_id, parse_persistent_source_abs_url,
+    parse_prefixed_scholarly_work_id, parse_strict_json,
 };
 
 const PAUSED_AUTOPILOT_COUNT: i64 = -1;
@@ -52,7 +53,78 @@ pub enum ToolAction {
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum GateDecision {
     Allow,
-    Deny { rule: String, reason: String },
+    Deny {
+        #[serde(flatten)]
+        rule: GateRule,
+        reason: String,
+    },
+}
+
+/// Keep two-field denial patterns and human-readable rule names while carrying
+/// stable diagnostics independent of the wording of the reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GateRule {
+    #[serde(rename = "rule")]
+    pub name: &'static str,
+    pub classification: &'static str,
+    pub code: &'static str,
+}
+
+impl GateRule {
+    fn attack_failure(classification: &'static str, code: &'static str) -> Self {
+        Self {
+            name: "guard-attack-files",
+            classification,
+            code,
+        }
+    }
+
+    fn registry_failure() -> Self {
+        Self::attack_failure("controller_error", "registry_verification_failed")
+    }
+
+    fn parse_failure() -> Self {
+        Self::attack_failure("invalid_input", "shell_parse_failed")
+    }
+}
+
+impl From<&'static str> for GateRule {
+    fn from(name: &'static str) -> Self {
+        let (classification, code) = match name {
+            "guard-shell-parse" => ("invalid_input", "shell_parse_failed"),
+            "guard-attack-files" => ("policy_denial", "protected_attack_operation"),
+            "guard-verifier-state" => ("policy_denial", "protected_verifier_state"),
+            "guard-workspace-state" => ("policy_denial", "protected_workspace_state"),
+            "guard-output-views" => ("policy_denial", "protected_output_view"),
+            "guard-experiment-exec" => ("policy_denial", "experiment_command_not_allowed"),
+            "enforce-decision-log" => ("policy_denial", "decision_log_required"),
+            "enforce-unit-flow" => ("policy_denial", "unit_inventory_required"),
+            _ => ("policy_denial", "operation_not_allowed"),
+        };
+        Self {
+            name,
+            classification,
+            code,
+        }
+    }
+}
+
+impl std::fmt::Display for GateRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name)
+    }
+}
+
+impl PartialEq<str> for GateRule {
+    fn eq(&self, other: &str) -> bool {
+        self.name == other
+    }
+}
+
+impl PartialEq<&str> for GateRule {
+    fn eq(&self, other: &&str) -> bool {
+        self.name == *other
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -480,7 +552,9 @@ pub fn find_attack_workspace(target: &Path) -> Option<PathBuf> {
         if anc.join("problem.json").is_file()
             && let Some(parent) = anc.parent()
         {
-            let parent_is_attack = parent.file_name().and_then(|n| n.to_str()) == Some("attack");
+            let parent_is_attack = parent
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("attack"));
             let parent_is_tree = parent.join(".search").join("tree.json").exists();
             if parent_is_attack || parent_is_tree {
                 return Some(anc.to_path_buf());
@@ -537,7 +611,7 @@ fn check_output_views_write(abs_path: &Path) -> Option<GateDecision> {
         let Some(first) = parts.first().map(String::as_str) else {
             continue;
         };
-        if first == "final" {
+        if first.eq_ignore_ascii_case("final") {
             return Some(GateDecision::Deny {
                 rule: "guard-output-views".into(),
                 reason: format!(
@@ -546,9 +620,11 @@ fn check_output_views_write(abs_path: &Path) -> Option<GateDecision> {
                 ),
             });
         }
-        if first == "intermediate" {
-            let is_legacy_descendant =
-                parts.get(1).map(String::as_str) == Some("legacy") && parts.len() > 2;
+        if first.eq_ignore_ascii_case("intermediate") {
+            let is_legacy_descendant = parts
+                .get(1)
+                .is_some_and(|part| part.eq_ignore_ascii_case("legacy"))
+                && parts.len() > 2;
             if !is_legacy_descendant {
                 return Some(GateDecision::Deny {
                     rule: "guard-output-views".into(),
@@ -564,6 +640,8 @@ fn check_output_views_write(abs_path: &Path) -> Option<GateDecision> {
 }
 
 fn is_protected_attack_relpath(rel_posix: &str, include_container_dirs: bool) -> bool {
+    let lower = rel_posix.to_ascii_lowercase();
+    let rel_posix = lower.as_str();
     if matches!(
         rel_posix,
         "." | ""
@@ -572,7 +650,7 @@ fn is_protected_attack_relpath(rel_posix: &str, include_container_dirs: bool) ->
             | "parent.json"
             | "tasks.json"
             | "activity.jsonl"
-            | "units/FINISHED.json"
+            | "units/finished.json"
     ) {
         return true;
     }
@@ -614,13 +692,15 @@ fn is_protected_attack_relpath(rel_posix: &str, include_container_dirs: bool) ->
 }
 
 fn is_protected_search_tree_relpath(rel_posix: &str) -> bool {
-    if matches!(rel_posix, "." | "" | ".search" | "SEARCH_TREE.md")
+    let lower = rel_posix.to_ascii_lowercase();
+    let rel_posix = lower.as_str();
+    if matches!(rel_posix, "." | "" | ".search" | "search_tree.md")
         || rel_posix.starts_with(".search/")
     {
         return true;
     }
     let parts: Vec<&str> = rel_posix.split('/').collect();
-    parts.len() == 2 && parts[1] == "LINEAGE.md"
+    parts.len() == 2 && parts[1] == "lineage.md"
 }
 
 fn is_math_search_registry_path(abs_path: &Path) -> bool {
@@ -679,7 +759,10 @@ fn check_protected_file_write(
 fn check_unit_flow_write(abs_path: &Path) -> Option<GateDecision> {
     let attack_ws = find_attack_workspace(abs_path)?;
     let rel = abs_path.strip_prefix(&attack_ws).ok()?;
-    let rel_posix = rel.to_string_lossy().replace('\\', "/");
+    let rel_posix = rel
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     let parts: Vec<&str> = rel_posix.split('/').collect();
     if parts.len() != 3
         || parts[0] != "units"
@@ -690,54 +773,55 @@ fn check_unit_flow_write(abs_path: &Path) -> Option<GateDecision> {
     }
 
     let inventory = attack_ws.join("units").join("INVENTORY.md");
-    if !inventory.is_file() {
+    if !fs::symlink_metadata(inventory).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
         return Some(GateDecision::Deny {
             rule: "enforce-unit-flow".into(),
-            reason:
-                "units/INVENTORY.md is missing; create unit inventory before editing unit files"
-                    .into(),
+            reason: "Create a nonempty regular units/INVENTORY.md file before editing unit files."
+                .into(),
         });
     }
 
     let filename = parts[2];
-    if filename == "draft.md" || filename == "evaluation.md" {
-        let unit_dir = attack_ws.join("units").join(parts[1]);
-        let check_path = unit_dir.join("check-unit.json");
-        let unit_path = unit_dir.join("unit.json");
-        let Ok(check_bytes) = read_regular_file(&check_path) else {
-            return Some(GateDecision::Deny {
-                rule: "enforce-unit-flow".into(),
-                reason: format!(
-                    "missing units/{}/check-unit.json; run check-unit before writing {filename}",
-                    parts[1]
-                ),
-            });
-        };
-        let Ok(unit_bytes) = read_regular_file(&unit_path) else {
-            return Some(GateDecision::Deny {
-                rule: "enforce-unit-flow".into(),
-                reason: format!("missing units/{}/unit.json", parts[1]),
-            });
-        };
-        let expected = compute_sha256_hex(&unit_bytes);
-        let recorded = serde_json::from_slice::<Value>(&check_bytes)
-            .ok()
-            .and_then(|v| {
-                v.get("unit_sha256")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
-        if recorded.as_deref() != Some(expected.as_str()) {
-            return Some(GateDecision::Deny {
-                rule: "enforce-unit-flow".into(),
-                reason: format!(
-                    "units/{}/check-unit.json unit_sha256 does not match current unit.json",
-                    parts[1]
-                ),
-            });
-        }
+    if matches!(filename, "draft.md" | "evaluation.md")
+        && let Err(code) = verify_unit_stamp_for_gate(&attack_ws, parts[1])
+    {
+        return Some(GateDecision::Deny {
+            rule: GateRule {
+                name: "enforce-unit-flow",
+                classification: "policy_denial",
+                code,
+            },
+            reason: format!(
+                "{code}: units/{}/check-unit.json must match unit.json and any bound evidence. Run check-unit before writing {filename}.",
+                parts[1]
+            ),
+        });
     }
     None
+}
+
+fn parse_gate_json(bytes: &[u8]) -> Option<Value> {
+    parse_strict_json(std::str::from_utf8(bytes).ok()?, DEFAULT_JSON_MAX_DEPTH).ok()
+}
+
+fn verify_unit_stamp_for_gate(attack: &Path, number: &str) -> Result<(), &'static str> {
+    let num = number.parse::<u64>().map_err(|_| "invalid_unit_stamp")?;
+    if num.to_string() != number {
+        return Err("invalid_unit_stamp");
+    }
+    crate::math_search::unit_evidence::verify_unit_stamp_read_only(attack, num, false)
+        .map(|_| ())
+        .map_err(|err| {
+            let message = err.to_string();
+            [
+                "stale_unit_metadata",
+                "stale_unit_evidence",
+                "invalid_unit_metadata",
+            ]
+            .into_iter()
+            .find(|code| message.contains(code))
+            .unwrap_or("invalid_unit_stamp")
+        })
 }
 
 fn is_verifier_state_path(abs_path: &Path) -> bool {
@@ -1716,8 +1800,8 @@ type ParsedRegistry = (
 fn parse_and_validate_registry(reg_path: &Path) -> Result<ParsedRegistry, String> {
     let bytes = read_regular_file(reg_path)
         .map_err(|e| format!("cannot read registry {}: {e}", reg_path.display()))?;
-    let doc: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("invalid registry JSON {}: {e}", reg_path.display()))?;
+    let doc = parse_gate_json(&bytes)
+        .ok_or_else(|| format!("invalid registry JSON {}", reg_path.display()))?;
     let obj = doc
         .as_object()
         .ok_or_else(|| format!("registry {} must be a JSON object", reg_path.display()))?;
@@ -2424,6 +2508,312 @@ fn has_glob_meta(token: &str) -> bool {
     token.contains('*') || token.contains('?') || token.contains('[')
 }
 
+fn is_archive_program(word: &str) -> bool {
+    matches!(
+        extract_basename(word).to_ascii_lowercase().as_str(),
+        "tar" | "gtar" | "bsdtar"
+    )
+}
+
+fn contains_archive_word(text: &str) -> bool {
+    text.split(|ch: char| ch.is_whitespace() || "`'\";|&()<>{}$\\".contains(ch))
+        .any(is_archive_program)
+}
+
+fn is_archive_command(tokens: &[ShellToken]) -> bool {
+    // Command substitutions can embed an archive command inside a quoted word.
+    if tokens
+        .iter()
+        .any(|t| t.text.contains('`') || t.text.contains("$("))
+        && tokens.iter().any(|t| contains_archive_word(&t.text))
+    {
+        return true;
+    }
+    tokens.split(is_token_separator).any(|segment| {
+        let mut words = segment.iter();
+        while let Some(token) = words.next() {
+            let word = token.text.as_str();
+            if token.is_operator && ALL_REDIRECTIONS.contains(&word) {
+                words.next();
+                continue;
+            }
+            if is_env_assignment(word) || matches!(word, "{" | "!") {
+                continue;
+            }
+            let base = extract_basename(word).to_ascii_lowercase();
+            if COMMAND_PREFIX_WORDS.contains(&base.as_str()) {
+                // Prefixes (including env -S or eval with quoted payloads) never qualify.
+                return words.any(|t| contains_archive_word(&t.text));
+            }
+            return is_archive_program(word);
+        }
+        false
+    })
+}
+
+// Only short options are recognized. Requiring f last keeps its argument a
+// separate, unambiguous local path, even when flags are grouped differently.
+fn parse_archive_operands(tokens: &[ShellToken]) -> Option<&str> {
+    let mut flags = HashSet::new();
+    let mut args = tokens.iter();
+    loop {
+        let group = args.next()?.text.strip_prefix('-')?;
+        if group.is_empty() {
+            return None;
+        }
+        for flag in group.chars() {
+            if flags.contains(&'f') || !"txOzjJf".contains(flag) || !flags.insert(flag) {
+                return None;
+            }
+        }
+        if flags.contains(&'f') {
+            break;
+        }
+    }
+    let stdout = flags.contains(&'x');
+    if flags.contains(&'t') == stdout
+        || flags.contains(&'O') != stdout
+        || ['z', 'j', 'J']
+            .iter()
+            .filter(|flag| flags.contains(flag))
+            .count()
+            > 1
+    {
+        return None;
+    }
+    let archive = args.next()?.text.as_str();
+    if archive.is_empty() || archive.starts_with('-') || (stdout && args.len() == 0) {
+        return None;
+    }
+    for member in args {
+        let name = member.text.as_str();
+        if name.starts_with(['/', '-']) || name.split('/').any(|s| matches!(s, "" | "." | "..")) {
+            return None;
+        }
+    }
+    Some(archive)
+}
+
+fn is_system_archive_binary(path: &Path) -> bool {
+    matches!(
+        path.parent().and_then(Path::to_str),
+        Some("/bin" | "/usr/bin" | "/usr/local/bin" | "/opt/homebrew/bin")
+    )
+}
+
+fn is_trusted_archive_program(cwd: &Path, command: &str, roots: &[PathBuf]) -> bool {
+    let base = extract_basename(command);
+    let is_tar = is_archive_program(command);
+    let candidate = if command.contains('/') {
+        PathBuf::from(command)
+    } else {
+        let Some(path) = std::env::var_os("PATH") else {
+            return false;
+        };
+        let mut found = None;
+        for dir in std::env::split_paths(&path) {
+            if !dir.is_absolute() {
+                return false;
+            }
+            let file = dir.join(command);
+            match fs::symlink_metadata(&file) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return false,
+                Ok(_) => {
+                    found = Some(file);
+                    break;
+                }
+            }
+        }
+        let Some(file) = found else {
+            // Some tar implementations decompress internally. An absent
+            // optional helper cannot shadow one, but tar itself must resolve.
+            return !is_tar;
+        };
+        file
+    };
+    if !is_system_archive_binary(&candidate) || !is_trusted_system_exec_path(cwd, &candidate, roots)
+    {
+        return false;
+    }
+    let Ok(resolved) = fs::canonicalize(&candidate) else {
+        return false;
+    };
+    let Some(name) = resolved.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    // Some systems install decompression helpers as links to a shared executable.
+    if is_tar {
+        // macOS /usr/bin/tar is a link to /usr/bin/bsdtar.
+        if !matches!(name, "tar" | "gtar" | "bsdtar") {
+            return false;
+        }
+    } else if name != base
+        && !matches!(
+            (base, name),
+            ("lzma", "xz") | ("uncompress", "compress" | "gzip")
+        )
+    {
+        return false;
+    }
+    if is_system_archive_binary(&resolved) {
+        return true;
+    }
+    let package = if is_tar { "gnu-tar" } else { base };
+    ["/opt/homebrew/Cellar", "/usr/local/Cellar"]
+        .iter()
+        .any(|prefix| {
+            resolved
+                .strip_prefix(Path::new(prefix).join(package))
+                .is_ok_and(|rel| {
+                    rel.components().count() == 3
+                        && rel.parent().is_some_and(|p| p.ends_with("bin"))
+                })
+        })
+}
+
+fn resolve_inspection_archive(cwd: &Path, archive: &str) -> Option<Vec<PathBuf>> {
+    let raw = resolve_base_cwd(cwd).join(archive);
+    // Inspect the original components before normalizing any '..'. A link
+    // followed by '..' need not name the lexical parent.
+    for ancestor in raw.ancestors().skip(1) {
+        // macOS exposes the system temporary directory through this fixed alias.
+        #[cfg(target_os = "macos")]
+        if ancestor == Path::new("/tmp")
+            && fs::read_link(ancestor).ok().as_deref() == Some(Path::new("private/tmp"))
+        {
+            continue;
+        }
+        if !fs::symlink_metadata(ancestor).ok()?.is_dir() {
+            return None;
+        }
+    }
+    let meta = fs::symlink_metadata(&raw).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        return None;
+    }
+    let lexical = normalize_lexical_path(cwd, &raw);
+    let resolved = fs::canonicalize(&raw).ok()?;
+    if lexical == resolved {
+        Some(vec![lexical])
+    } else {
+        Some(vec![lexical, resolved])
+    }
+}
+
+fn archive_environment_is_unsafe() -> bool {
+    std::env::vars_os().any(|(key, _)| {
+        let key = key.to_string_lossy().to_ascii_uppercase();
+        key.starts_with("LD_")
+            || key.starts_with("DYLD_")
+            || matches!(
+                key.as_str(),
+                "TAR_OPTIONS"
+                    | "TAPE"
+                    | "GZIP"
+                    | "BZIP"
+                    | "BZIP2"
+                    | "XZ_DEFAULTS"
+                    | "XZ_OPT"
+                    | "LZOP"
+                    | "BASH_ENV"
+                    | "ENV"
+                    | "BASH_FUNC_TAR%%"
+                    | "BASH_FUNC_GTAR%%"
+                    | "BASH_FUNC_BSDTAR%%"
+            )
+    })
+}
+
+fn deny_archive_inspection() -> GateDecision {
+    GateDecision::Deny {
+        rule: GateRule::attack_failure("policy_denial", "archive_inspection_not_allowed"),
+        reason: "archive inspection requires trusted tar, a local unprotected archive and literal members in list or stdout mode".into(),
+    }
+}
+
+fn evaluate_archive_inspection(cwd: &Path, command: &str) -> Option<GateDecision> {
+    let tokens = match split_shell_tokens(command) {
+        Ok(tokens) if is_archive_command(&tokens) => tokens,
+        Err(_) if contains_archive_word(command) => {
+            return Some(GateDecision::Deny {
+                rule: GateRule::parse_failure(),
+                reason: "cannot parse archive inspection command".into(),
+            });
+        }
+        _ => return None,
+    };
+    let denied = Some(deny_archive_inspection());
+    let (exec, args) = tokens.split_first()?;
+    // Restrict raw shell syntax too. Tokenization discards escapes, comments
+    // and quote boundaries, so checking only parsed words would be ambiguous.
+    if !is_archive_program(&exec.text)
+        || tokens.iter().any(|t| t.is_operator)
+        || !command
+            .chars()
+            .all(|c| c.is_alphanumeric() || " \t_./+-'\"".contains(c))
+        || archive_environment_is_unsafe()
+    {
+        return denied;
+    }
+    let Some(archive) = parse_archive_operands(args) else {
+        return denied;
+    };
+    let Some(paths) = resolve_inspection_archive(cwd, archive) else {
+        return denied;
+    };
+    // Member names are never discovery seeds. Verify the roots discovered
+    // from the cwd and the archive itself, even for a list without members.
+    let state = match discover_registries_strict(cwd, &paths) {
+        Ok(state) => state,
+        Err(err) => {
+            return Some(GateDecision::Deny {
+                rule: GateRule::registry_failure(),
+                reason: format!("cannot check archive: {err}. {CANNOT_CHECK_GUIDANCE_MSG}"),
+            });
+        }
+    };
+    // Tar can auto-detect compression and search PATH for a decompressor
+    // even without a compression flag.
+    if !is_trusted_archive_program(cwd, &exec.text, &state.roots)
+        || [
+            "gzip",
+            "bzip2",
+            "xz",
+            "zstd",
+            "lzip",
+            "lzop",
+            "lz4",
+            "lzma",
+            "lrzip",
+            "grzip",
+            "compress",
+            "uncompress",
+        ]
+        .iter()
+        .any(|name| !is_trusted_archive_program(cwd, name, &state.roots))
+        || paths.iter().any(|path| {
+            state.roots.iter().any(|root| path.starts_with(root))
+                || path
+                    .components()
+                    .any(|part| part.as_os_str().eq_ignore_ascii_case(".search"))
+                || check_exactory_file_write(path).is_some()
+                || check_protected_file_write(path, &state.registries, false).is_some()
+                || (path.components().any(|part| {
+                    part.as_os_str().eq_ignore_ascii_case("final")
+                        || part.as_os_str().eq_ignore_ascii_case("intermediate")
+                }) && check_output_views_write(path).is_some())
+        })
+    {
+        return denied;
+    }
+    Some(check_roots_guard_status(&state.roots, &state.identities).unwrap_or(GateDecision::Allow))
+}
+
 fn extract_shell_path_candidates(cwd: &Path, command: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
     let trusted_plugin_roots = resolve_trusted_plugin_roots(cwd, roots, None);
     let stripped = strip_leading_path_export(command, cwd, roots, &trusted_plugin_roots);
@@ -2830,7 +3220,7 @@ fn check_managed_shell_command(
             );
         if !is_read_only && !is_harness && !is_write {
             return Ok(Some(GateDecision::Deny {
-                rule: "guard-attack-files".into(),
+                rule: GateRule::attack_failure("policy_denial", "managed_command_not_allowed"),
                 reason: format!(
                     "command '{raw_exec}' is not allowlisted inside managed search tree"
                 ),
@@ -3016,7 +3406,9 @@ fn collect_unmanaged_segment_write_targets(
     while cmd_idx < clean_args.len()
         && (is_env_assignment(clean_args[cmd_idx])
             || matches!(
-                extract_basename(clean_args[cmd_idx]),
+                extract_basename(clean_args[cmd_idx])
+                    .to_ascii_lowercase()
+                    .as_str(),
                 "env" | "command" | "sudo" | "time" | "nohup"
             ))
     {
@@ -3025,7 +3417,7 @@ fn collect_unmanaged_segment_write_targets(
     let Some(&exec_tok) = clean_args.get(cmd_idx) else {
         return Ok(targets);
     };
-    let base = extract_basename(exec_tok);
+    let base = extract_basename(exec_tok).to_ascii_lowercase();
     let args = &clean_args[cmd_idx + 1..];
 
     let push_path = |raw: &str, out: &mut Vec<PathBuf>| {
@@ -3034,7 +3426,8 @@ fn collect_unmanaged_segment_write_targets(
         }
     };
 
-    match base {
+    match base.as_str() {
+        "tar" | "gtar" | "bsdtar" => return Err(deny_archive_inspection()),
         "tee" | "mv" | "rm" | "rmdir" | "truncate" | "touch" | "mkdir" | "chmod" | "chown"
         | "ln" => {
             let mut after_double_dash = false;
@@ -3191,7 +3584,10 @@ fn check_roots_guard_status(
             Ok(val) => val,
             Err(err) => {
                 return Some(GateDecision::Deny {
-                    rule: "guard-attack-files".into(),
+                    rule: GateRule::attack_failure(
+                        "controller_error",
+                        "managed_root_verification_failed",
+                    ),
                     reason: format!(
                         "cannot verify managed search root {}: {err}. {CANNOT_CHECK_GUIDANCE_MSG}",
                         root.display()
@@ -3206,7 +3602,10 @@ fn check_roots_guard_status(
                 || actual_digest != Some(expected_digest.as_str())
             {
                 return Some(GateDecision::Deny {
-                    rule: "guard-attack-files".into(),
+                    rule: GateRule::attack_failure(
+                        "controller_error",
+                        "managed_root_identity_mismatch",
+                    ),
                     reason: format!(
                         "managed search root {} identity does not match .exactory/math-search.json. {CANNOT_CHECK_GUIDANCE_MSG}",
                         root.display()
@@ -3233,9 +3632,12 @@ fn check_shell_touches_managed(
                     && !Path::new(tok).is_absolute()
                     && HARNESS_EXECUTABLES.contains(&extract_basename(tok))
             });
-            let dir_mut = tokens
-                .iter()
-                .any(|tok| matches!(extract_basename(tok), "rm" | "mv" | "rmdir"));
+            let dir_mut = tokens.iter().any(|tok| {
+                matches!(
+                    extract_basename(tok).to_ascii_lowercase().as_str(),
+                    "rm" | "mv" | "rmdir"
+                )
+            });
             (rel_harness, dir_mut)
         });
     for root in &state.roots {
@@ -3356,7 +3758,7 @@ pub fn evaluate_attack_files_gate_with_plugin_root(
                 Ok(s) => s,
                 Err(err) => {
                     return GateDecision::Deny {
-                        rule: "guard-attack-files".into(),
+                        rule: GateRule::registry_failure(),
                         reason: format!(
                             "cannot check target path: {err}. {CANNOT_CHECK_GUIDANCE_MSG}"
                         ),
@@ -3395,11 +3797,14 @@ pub fn evaluate_attack_files_gate_with_plugin_root(
                         return GateDecision::Allow;
                     }
                     return GateDecision::Deny {
-                        rule: "guard-attack-files".into(),
+                        rule: GateRule::registry_failure(),
                         reason: format!("cannot check command: {err}. {CANNOT_CHECK_GUIDANCE_MSG}"),
                     };
                 }
             };
+            if let Some(decision) = evaluate_archive_inspection(cwd, command) {
+                return decision;
+            }
             let candidates = extract_shell_path_candidates(cwd, command, &base_state.roots);
             let state = match discover_registries_strict(cwd, &candidates) {
                 Ok(s) => s,
@@ -3408,7 +3813,7 @@ pub fn evaluate_attack_files_gate_with_plugin_root(
                         return GateDecision::Allow;
                     }
                     return GateDecision::Deny {
-                        rule: "guard-attack-files".into(),
+                        rule: GateRule::registry_failure(),
                         reason: format!("cannot check command: {err}. {CANNOT_CHECK_GUIDANCE_MSG}"),
                     };
                 }
@@ -3425,7 +3830,7 @@ pub fn evaluate_attack_files_gate_with_plugin_root(
                     Ok(None) => {}
                     Err(err) => {
                         return GateDecision::Deny {
-                            rule: "guard-attack-files".into(),
+                            rule: GateRule::parse_failure(),
                             reason: format!(
                                 "cannot check command in managed search tree: {err}. {CANNOT_CHECK_GUIDANCE_MSG}"
                             ),
@@ -3442,7 +3847,7 @@ pub fn evaluate_attack_files_gate_with_plugin_root(
                 Err(err) => {
                     if has_protected_text_reference(command, cwd, &state.roots) {
                         return GateDecision::Deny {
-                            rule: "guard-attack-files".into(),
+                            rule: GateRule::parse_failure(),
                             reason: format!(
                                 "fail-closed: cannot parse shell command referencing protected path ({err})"
                             ),
@@ -3468,7 +3873,7 @@ pub fn evaluate_attack_files_gate_with_plugin_root(
                 Ok(s) => s,
                 Err(err) => {
                     return GateDecision::Deny {
-                        rule: "guard-attack-files".into(),
+                        rule: GateRule::registry_failure(),
                         reason: format!(
                             "cannot check tool '{name}': {err}. {CANNOT_CHECK_GUIDANCE_MSG}"
                         ),

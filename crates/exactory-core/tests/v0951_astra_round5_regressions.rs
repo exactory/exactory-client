@@ -94,10 +94,11 @@ fn build_proposal(
         "native_parent": native_parent,
         "claim": claim,
         "task": {"kind": "proof"},
+        "retreat_criteria": ["switch methods"],
         "studies": {
-            "problem": "a".repeat(64),
-            "novelty": "b".repeat(64),
-            "strategies": [{"method": method, "digest": "c".repeat(64)}]
+            "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+            "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+            "strategies": [{"method": method, "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
         },
         "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 120, "workers": 1},
         "account": {"mode": "new", "historical_usage": "known"}
@@ -860,6 +861,7 @@ fn round5_p0_3_transitive_policy_four_level_chain_diamond_and_isolated_accept_in
     let verifier_td = tempdir()?;
     let verifier_dir = verifier_td.path().join("verifier");
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     // Root obligation A is "reviewed", B is "lean-kernel", C is "reviewed", D is "reviewed".
     let contract = build_contract("n-a", "reviewed");
     let claim_a = contract["original_claim"].clone();
@@ -959,15 +961,17 @@ fn round5_p0_3_transitive_policy_four_level_chain_diamond_and_isolated_accept_in
                        tag: &str,
                        rev_cur: &mut u64|
      -> Result<Result<String, String>, Box<dyn Error>> {
-        *rev_cur = run(
-            "begin",
-            Some(&nodes[node_idx]),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
-            *rev_cur,
-            &format!("beg-{tag}"),
-        )?["revision"]
-            .as_u64()
-            .ok_or("rev")?;
+        if tag != "c-lean-bad" {
+            *rev_cur = run(
+                "begin",
+                Some(&nodes[node_idx]),
+                json!({"move": 1, "author_id": "author-1"}),
+                *rev_cur,
+                &format!("beg-{tag}"),
+            )?["revision"]
+                .as_u64()
+                .ok_or("rev")?;
+        }
         let (ev, ft) = write_step_evidence(
             &attack_root,
             slug,
@@ -982,7 +986,7 @@ fn round5_p0_3_transitive_policy_four_level_chain_diamond_and_isolated_accept_in
             "dependency_ids": deps,
             "obligation_id": obligations[node_idx],
             "claim": claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev]
         });
         if std_name == "lean-kernel" {
@@ -1037,7 +1041,7 @@ fn round5_p0_3_transitive_policy_four_level_chain_diamond_and_isolated_accept_in
                 *rev_cur = run(
                     "retreat",
                     Some(&nodes[node_idx]),
-                    json!({"reason": "next"}),
+                    json!({"criterion_id":"switch methods","reason": "next"}),
                     *rev_cur,
                     &format!("ret-{tag}"),
                 )?["revision"]
@@ -1046,10 +1050,14 @@ fn round5_p0_3_transitive_policy_four_level_chain_diamond_and_isolated_accept_in
                 Ok(Ok(aid))
             }
             Err(e) => {
+                *rev_cur=run("set-aside",Some(&cid),json!({"objective_id":"objective-000001","session_id":"codex:test","message_id":format!("defer-{tag}"),"instruction":"Set aside the rejected candidate.","provenance":{"source":"reported_by_agent"}}),*rev_cur,&format!("defer-{tag}"))?["revision"].as_u64().ok_or("revision")?;
+                if tag == "c-lean-bad" {
+                    return Ok(Err(e.to_string()));
+                }
                 *rev_cur = run(
                     "retreat",
                     Some(&nodes[node_idx]),
-                    json!({"reason": "failed"}),
+                    json!({"criterion_id":"switch methods","reason": "failed"}),
                     *rev_cur,
                     &format!("ret-{tag}"),
                 )?["revision"]
@@ -1162,15 +1170,6 @@ fn round5_p0_3_transitive_policy_four_level_chain_diamond_and_isolated_accept_in
     )?
     .map_err(|e| format!("A should accept: {e}"))?;
 
-    rev = run(
-        "begin",
-        Some(&nodes[5]),
-        json!({"move": 2, "author_id": "author-1", "runs_used": 1}),
-        rev,
-        "beg-f-cex",
-    )?["revision"]
-        .as_u64()
-        .ok_or("rev")?;
     let (ev_f_cex, _) = write_step_evidence(
         &attack_root,
         "n-f",
@@ -1187,7 +1186,7 @@ fn round5_p0_3_transitive_policy_four_level_chain_diamond_and_isolated_accept_in
             "intended_outcome": "counterexample",
             "obligation_id": obligations[5],
             "claim": build_claim("Lemma F(n) holds.", "claim_f", "reviewed"),
-            "origin": {"kind": "journal_move", "move": 2},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-2"},
             "evidence_digests": [ev_f_cex]
         }),
         rev,
@@ -1214,6 +1213,7 @@ fn round5_p0_3_transitive_policy_four_level_chain_diamond_and_isolated_accept_in
         rev,
     )?;
 
+    rev=run("set-aside",Some(&ck_f_cex_id),json!({"objective_id":"objective-000001","session_id":"codex:test","message_id":"defer-counterexample","instruction":"Defer counterexample acceptance.","provenance":{"source":"reported_by_agent"}}),rev,"defer-counterexample")?["revision"].as_u64().ok_or("revision")?;
     rev = record_iso_review(
         &attack_root,
         ws.path(),
@@ -1410,7 +1410,7 @@ fn round5_p0_4_mixed_version_migration_from_genuine_v0950_golden_refuses_legacy_
             "kind": "proof",
             "obligation_id": "obligation-000001",
             "claim": fixture["tree_before_deliver"]["contract"]["original_claim"],
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step2_sha]
         }),
         rev,
@@ -2066,6 +2066,7 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
         let verifier_td = tempdir()?;
         let verifier_dir = verifier_td.path().join("verifier");
         let attack_root = ws.path().join("attack");
+        seed_study_blobs(&attack_root)?;
         let contract = build_contract("n-root", "certificate");
         let claim_sub = build_claim("Sublemma Q(n) holds.", "sub_q", "certificate");
         let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
@@ -2135,7 +2136,7 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
         rev = run(
             "begin",
             Some(&nid),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg",
         )?["revision"]
@@ -2156,7 +2157,7 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
                 "kind": "proof",
                 "obligation_id": "obligation-000002",
                 "claim": claim_sub,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [ev]
             }),
             rev,
@@ -2249,6 +2250,7 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
     let verifier2_td = tempdir()?;
     let verifier2_dir = verifier2_td.path().join("verifier");
     let attack_root2 = ws2.path().join("attack");
+    seed_study_blobs(&attack_root2)?;
     let mut contract2 = build_contract("n-root", "reviewed");
     contract2["original_claim"]["statement"] = json!("∀ n : Nat, n ≥ 1 → n + 0 = n");
     let claim_root2 = contract2["original_claim"].clone();
@@ -2338,7 +2340,7 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
     rev2 = run2(
         "begin",
         Some(&nr_id),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev2,
         "b-r",
     )?["revision"]
@@ -2363,7 +2365,7 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
             "route_id": "route-000001",
             "claim": claim_root2,
             "formal_target": ft_r,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_r]
         }),
         rev2,
@@ -2377,18 +2379,9 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
     rev2 = run2(
         "retreat",
         Some(&nr_id),
-        json!({"reason": "sub"}),
+        json!({"criterion_id":"switch methods","reason": "sub"}),
         rev2,
         "ret-r",
-    )?["revision"]
-        .as_u64()
-        .ok_or("rev")?;
-    rev2 = run2(
-        "begin",
-        Some(&ns_id),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
-        rev2,
-        "b-s",
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
@@ -2409,7 +2402,7 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
             "obligation_id": "obligation-000002",
             "claim": claim_sub2,
             "formal_target": ft_s,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_s]
         }),
         rev2,
@@ -2547,6 +2540,7 @@ fn round5_p1_3_proposal_only_isolated_node_and_historical_v1_live_evidence_drift
     let verifier_dir = verifier_td.path().join("verifier");
     let mut prob_rev = init_problem_with_openai_route(ws.path(), None)?;
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let contract = build_contract("n-root", "reviewed");
     let claim_root = contract["original_claim"].clone();
     let claim_side = build_claim("Side proposal S(n).", "side_s", "reviewed");
@@ -2608,7 +2602,7 @@ fn round5_p1_3_proposal_only_isolated_node_and_historical_v1_live_evidence_drift
     rev = run(
         "begin",
         Some(&n_root_id),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-r",
     )?["revision"]
@@ -2629,7 +2623,7 @@ fn round5_p1_3_proposal_only_isolated_node_and_historical_v1_live_evidence_drift
             "kind": "proof",
             "obligation_id": "obligation-000001",
             "claim": claim_root,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev]
         }),
         rev,
@@ -2782,6 +2776,7 @@ fn round5_p1_4_p1_5_journal_structure_tampered_retry_result_and_historical_packe
 -> TestResult {
     let ws = tempdir()?;
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let contract = build_contract("n-root", "reviewed");
     let claim_root = contract["original_claim"].clone();
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
@@ -2984,6 +2979,7 @@ fn round5_p1_6_complete_unit_enumeration_semantics_symlinks_literature_and_desce
 -> TestResult {
     let ws = tempdir()?;
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let contract = build_contract("n-parent", "reviewed");
     let claim_p = contract["original_claim"].clone();
     let claim_c = build_claim("Child subcase C(n).", "child_c", "reviewed");
@@ -3574,6 +3570,7 @@ async fn round5_p1_9_p2_2_p2_3_trusted_plugin_root_multicall_probe_and_cross_tre
     let td = tempdir()?;
     let ws_gate = td.path().join("workspace");
     let attack_root = ws_gate.join("attack");
+    seed_study_blobs(&attack_root)?;
     fs::create_dir_all(&ws_gate)?;
     let _ = execute_search_command(
         &attack_root,
@@ -3756,7 +3753,9 @@ async fn round5_p1_9_p2_2_p2_3_trusted_plugin_root_multicall_probe_and_cross_tre
     // leaves math-search.json session pointing at B!
     let ws = tempdir()?;
     let tree_a = ws.path().join("attack-a");
+    seed_study_blobs(&tree_a)?;
     let tree_b = ws.path().join("attack-b");
+    seed_study_blobs(&tree_b)?;
     let rev_a = execute_search_command(
         &tree_a,
         &SearchCommandRequest {
@@ -3830,5 +3829,23 @@ async fn round5_p1_9_p2_2_p2_3_trusted_plugin_root_multicall_probe_and_cross_tre
         Some(canon_b.as_str()),
         "idempotent retry of focus A must never overwrite later focus B: {reg}"
     );
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
+    }
     Ok(())
 }

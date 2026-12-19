@@ -1,5 +1,17 @@
 # Research CLI
 
+Use the unified Rust executable. For installed commands and flags see
+`exactory research --help`, `exactory problem --help`, `exactory review --help`
+and `exactory math search help`. Use the [math reference](#math-workspaces-and-search)
+for native work, the [36-command table](#public-search-commands-in-v0953)
+for managed objectives and [record check](#record-check) for the shared store.
+
+**Compatibility.** Historical payload names, protocol strings, diagnostics
+and recorded command labels in the schema tables describe retained records.
+They are not executable aliases. For example, use `exactory problem init`,
+`exactory review assignment` and `exactory review series --assignment-id ID`
+for the corresponding operations. Preserve recorded identities on replay.
+
 ## Scientific contribution decisions
 
 Managed studies and drafts now use one phase-specific decision at objective,
@@ -81,11 +93,11 @@ All new mutations use the normal `--file`, `--expected-revision` and
 | `strategy` | Freeze a comparative prospective, result or post-measurement dossier, exact dependencies and a bounded question. |
 | `work-item` | Retain one stable reviewer request or development obligation, classification, actual execution state and lineage. |
 | `research-lead` | Preserve an earlier discrepancy and its original provenance, verification status and next check. |
-| `review-route` | Register the explicit instrumented provider, model and resource configuration: `claude_cli_v1` at `claude://local` (the reviewer of a Claude Code session, run as an isolated `claude -p` process on the owner's subscription), `codex_cli_v1` at `codex://local` (the reviewer of a Codex session), `codex_cli_framed_v1` at `codex://local` (an isolated versioned route for lossless openness evidence framing), `codex_cli_visual_v1` at `codex://local` (a Codex route that also receives the rendered pages of a required PDF inspection as images), or `openai_responses_v1` at an HTTPS endpoint with an API credential. The record pins the runtime of the installed adapter. Probes, attempts and output corrections verify against that pin. As a result, a review that was bound earlier stays verifiable after the adapter changes. A route record is stale when the runtime that it pins is not equal to the installed runtime. A new assignment, a run, a probe or an output correction on a stale route record is refused with `review_route_runtime_stale`. The refusal comes before any call and before any record. Record and probe a new route then. While the installed runtime of a route cannot be read, for example while the Codex CLI is missing, a new assignment on it is recorded as before, and `review-run` then refuses it with `review_runtime_missing`. Since 0.75.0 a new probe, invocation and assignment on `codex_cli_v1` or `codex_cli_framed_v1` record `codex_invocation: "codex-invocation-settings-v1"`. Every observation of a call on these routes (an attempt, an output correction or a staged task) records the field too. The child assignment that runs a staged task does not record the field. The response of such a call retains the native rollout of the call under `codex_invocation.native_rollout`, read after the call returns. A response that holds the field authenticates only through the retained rollout. A probe whose record carries the field authenticates only when its response holds the rollout. The same holds for an ordinary attempt whose assignment or attempt record carries the field, and for a staged task whose observation carries it. The rollout must have the recorded `rollout_digest` and hold one `session_meta` and one `turn_context`. The turn's `model` must be the route's model, and its `effort` must be the effort of the route (The configuration of a Codex route, below). The inspection of the retained rollout must give the recorded `context_evidence` again. The answer in the response must be the assistant output of the rollout. When the rollout cannot be read after the call, the response records the error under `codex_invocation.error` instead, and the call does not authenticate. A record without the field keeps its earlier authentication. A record whose `codex_invocation` is another value authenticates nothing. A `status` read or a review preparation observes the installed runtime of the adapters in use at its start and at its end; when it changed in between, the command refuses with `review_runtime_changed` and writes nothing, and the same command run again reads the current runtime. After a plugin update that changes a Codex transport module, record and probe a new Codex route. The audited native declarations of the Codex CLI are in `research_harness/review_codex_declarations.py`. No route record pins that module, so a release that adds an audited declaration makes no route record stale. |
+| `review-route` | Register the explicit instrumented provider, model and resource configuration: `claude_cli_v1` at `claude://local` (the reviewer of a Claude Code session, run as an isolated `claude -p` process on the owner's subscription), `codex_cli_v1` at `codex://local` (the reviewer of a Codex session), `codex_cli_framed_v1` at `codex://local` (an isolated versioned route for lossless openness evidence framing), `codex_cli_visual_v1` at `codex://local` (a Codex route that also receives the rendered pages of a required PDF inspection as images), or `openai_responses_v1` at an HTTPS endpoint with an API credential. The record pins the runtime of the installed adapter. Probes, attempts and output corrections verify against that pin. As a result, a review that was bound earlier stays verifiable after the adapter changes. A route record is stale when the runtime that it pins is not equal to the installed runtime. A new assignment, a run, a probe or an output correction on a stale route record is refused with `review_route_runtime_stale`. The refusal comes before any call and before any record. Record and probe a new route then. While the installed runtime of a route cannot be read, for example while the Codex CLI is missing, a new assignment on it is recorded as before, and `review-run` then refuses it with `review_runtime_missing`. Since 0.75.0 a new probe, invocation and assignment on `codex_cli_v1` or `codex_cli_framed_v1` record `codex_invocation: "codex-invocation-settings-v1"`. Every observation of a call on these routes (an attempt, an output correction or a staged task) records the field too. The child assignment that runs a staged task does not record the field. The response of such a call retains the native rollout of the call under `codex_invocation.native_rollout`, read after the call returns. A response that holds the field authenticates only through the retained rollout. A probe whose record carries the field authenticates only when its response holds the rollout. The same holds for an ordinary attempt whose assignment or attempt record carries the field, and for a staged task whose observation carries it. The rollout must have the recorded `rollout_digest` and hold one `session_meta` and one `turn_context`. The turn's `model` must be the route's model, and its `effort` must be the effort of the route (The configuration of a Codex route, below). The inspection of the retained rollout must give the recorded `context_evidence` again. The answer in the response must be the assistant output of the rollout. When the rollout cannot be read after the call, the response records the error under `codex_invocation.error` instead, and the call does not authenticate. A record without the field keeps its earlier authentication. A record whose `codex_invocation` is another value authenticates nothing. A `status` read or a review preparation observes the installed runtime of the adapters in use at its start and at its end; when it changed in between, the command refuses with `review_runtime_changed` and writes nothing, and the same command run again reads the current runtime. After a plugin update that changes a Codex transport module, record and probe a new Codex route. Keep the exact route and runtime bindings with historical reviews. |
 | `review-probe` | Execute and retain the input-boundary positive-control test. A failed test establishes no independence. The probe binds to the route's pinned runtime; after an adapter change, probe a new route instead of the old one. A probe interrupted after the reviewer answered is finished or reconciled as an interrupted `review-run` is. Since 0.89.2 the payload accepts `capacity: {input_tokens: N}`, where `N` is a positive integer. The probe is then a capacity probe: the same test with a request built for that target size, which gives the route evidence of its input limit (The capacity of a route, below). A probe that finds the reviewer capacity occupied waits for it (the queue, in [Staged problem reviews](#staged-problem-reviews)), and a standing store stop refuses it with `review_chain_stopped` ([Review chains and `review-series`](#review-chains-and-review-series)). Since 0.93.0 the record of a probe holds `unverified_reasons`. The list is empty when the probe verifies its route record. If the list holds an entry, the probe verifies nothing. The route record then takes no review until a later probe verifies it. `capacity_evidence` is null, also when `status` is `completed`. The entries are: `call_incomplete`: the call did not complete. `error` and `provider_diagnostic` hold the detail. `context:<issue>`: one entry for each issue of `context_evidence.issues` of the response. `context:unknown_developer_input` means that the CLI delivered a developer input that the harness did not audit. `context:rollout_unavailable`: the rollout of the call was not read. `context:turn_model`, `context:turn_effort`: the turn of the rollout names another model, or another effort, than the route. `excluded_control`: a control of an excluded source is in the request or in the answer. `control_mismatch`: the answer does not hold the two controls, or it lists an excluded control. `unclassified`: no entry above applies. A larger probe does not remove an entry that starts with `context:`. |
 | `review-assignment` | Freeze the canonical role, exact allowed packet, reviewer identity and current verified route. When a post closes the chain of a new assignment, the assignment is refused with `problem_already_posted` ([Problem creation](#problem-creation)). A packet whose request does not fit one input of a local text route, or whose fitted request withholds an evidence body, is delivered as a series of fresh-input turns when an adapter applies to its role (a problem `result` or `adjudicator` packet, a context repair, a `verification` or readiness `result` packet, a `native_math` packet without an openness minimum; [Reviews in fresh parts](#reviews-in-fresh-parts)) on a `claude_cli_v1`, `codex_cli_v1` or `codex_cli_framed_v1` route with a local input limit; an admitted adjudicator repair on such a route enters parts whatever its size. The next turn is assigned with a new id, the same role, dossier, route, reviewer and author, and the last turn as `context: {prior_assignment_id}`, and the assignment result carries `review_parts_plan`. A recorded 0.69.x result series continues in parts under its own protocol ([Problem evidence in parts](#problem-evidence-in-parts)). A staged review starts only through `context: {staged_upgrade: {assignment_id}}`, which opens one in a recorded slot; `{controller_assignment_id}` alone then plans and assigns its next task and returns the next command, `context: {controller_assignment_id, task_id}` records the child that runs one of its tasks, and `scheduler: {store_limit, route_limits}` records the reviewer capacity ([Staged problem reviews](#staged-problem-reviews)). A turn of a recorded 0.69.x series that the v1 part planner refuses with `review_input_too_large` can instead freeze a reduced replay history of completed earlier series, and since 0.73.0, when the planner refuses the reduced history too, starts one parts v2 successor in the same slot ([Problem evidence in parts](#problem-evidence-in-parts)). Since 0.71.0 an ordinary assignment, one that is neither on a `codex_cli_visual_v1` route nor the controller or a task of a staged review nor a turn of a parts v2 series (whose `history` is `[]`), stores its replayed history as `history_ref` instead of `history`: a version 1 root with `version`, `message_count`, `history_digest` and the ordered `pages`, each page an immutable artifact with `version`, `start` and at most 32 `messages`, and each message with `body` (an artifact that holds the exact content, UTF-8 text or JSON for a native content array), `metadata` (the other fields of the message), `source` (`assignment_id`, `message_index`) and `occurrence` (`session_id`, `index`); the pages and bodies of an unchanged prefix are shared between the turns of a session. Every command reads either form, and the reviewer receives the identical history. A record that carries both fields is refused with `review_history_ambiguous`, and a page or body that does not match its root with `review_history_invalid`, or with `artifact_missing` or `artifact_corrupt` when its artifact is gone or altered; either code means that the artifacts of the store are damaged or a record was edited, so stop and report it. |
-| `review-run` | Execute that assignment once, retaining the output, the usage and the failed or interrupted attempts. When a post closes the chain of the assignment, `review-run` is refused with `problem_already_posted`, except for a replay, an acceptance and a reconciliation ([Problem creation](#problem-creation)). When the reviewer answers, the run commits the answer as one immutable record, `review_call_observation`, before the write that records the run: this capture binds the operation and the invocation, the original request ID and the digest of the payload, the route and the request, the reservation and the calling process, and holds the exact observation with its artifacts. The write that records the run reads the capture and is tried again after `store_busy`, `stale_revision` or `review_task_dependency_changed`, at most 600 times within 600 seconds, without a second call. The run that waited exits with `store_busy`, whose `details.cause` holds the last of those refusals, and the capture stays. A run whose process ended after the capture committed, or whose write is still refused after that wait, is finished by repeating `review-run` with the same payload and the original request ID: that returns the recorded receipt when one exists and otherwise records the run from the capture, without calling the reviewer again. Until then the invocation is pending: a `review-run` of the assignment under another `id` refuses with `review_invocation_pending` and names that step, and `review-attempt` refuses an import under the run's `id`. A run whose process ended before the capture committed leaves an unknown outcome and the invocation pending: a replay with the original request ID and every later `review-run` of the assignment refuse with `review_invocation_pending`, and the refusals say to reconcile it. `review-run` with `{"action": "reconcile", "operation": OPERATION, "invocation_id": ID}`, where the operation is `review.invoke` for a run, `review.route_probe` for a probe or `review.output_correction` for a correction and the id is the `id` of the original payload, releases the capacity of the call once its process and its transport processes have ended; for a call without a capture it also records the unknown outcome as a `failed` attempt, probe or correction with the error `review_invocation_interrupted`, which ends the pending state. For a run that 0.69.x started, which has no reservation, the step is `review-attempt` under the run's `id`: a `failed` attempt with `output: null`, a reason and a `usage` object with null counters (the [route instructions](research-decisions.md#commands-and-shared-state) give the payload), and the refusal carries that payload under `next`. After either step, a `review-run` of the assignment under a new `id` and request ID is permitted. After a refused output, one retry with the same request is permitted. On the Claude route, an answer that withdraws earlier objects, each followed by a line that is exactly `RETRACTED`, is read to its last object. The whole text stays in the response as evidence. Prose or any other content outside the blocks refuses that reading, and the other routes refuse an answer with more than one object. The Claude route also retains every system event of the stream, up to 4,096 events and 4 MiB. A refused context can then be classified again offline with `inspect_retained_system_events` of `research_harness.review_claude_transport`; there is no command for it, and it changes no recorded result. For a part turn of a problem result series ([Problem evidence in parts](#problem-evidence-in-parts)), `review-run` checks the part response when an authenticated run completes and writes the output refusal `invalid_value_review` under `review.shape` when it fails. For a turn of a parts v2 series ([Reviews in fresh parts](#reviews-in-fresh-parts)) it checks a read, combine or check output and the request form of a final the same way, under `review.shape` whatever the role, with `invalid_value_review` for a contract failure and `review_parts_request_no_progress` for a request that makes no progress. For a task of a staged review, `review-run {assignment_id, epoch_id, task_id}` reserves the task, runs it through an owned worker, accepts its committed capture and reconciles the worker; `action: "accept"` resumes an acceptance and `action: "reconcile"` a reconciliation, neither with a reviewer call; a refused capture permits one retry with the same request, and the result names `review-assignment {controller_assignment_id}` as the next step ([Staged problem reviews](#staged-problem-reviews)). Since 0.89.2 a run that finds the reviewer capacity occupied waits for it (the queue, in [Staged problem reviews](#staged-problem-reviews)), and a review stop that stands for the chain or for the store refuses a new call with `review_chain_stopped` ([Review chains and `review-series`](#review-chains-and-review-series)). See the [reviewer delivery contract](research-decisions.md#reviewer-delivery-and-disagreement) and the [route instructions](research-decisions.md#commands-and-shared-state). |
-| `review-series` | `--assignment HEAD`, where any assignment of the chain resolves to the chain's current head, and `--workspace` (default `.`). Execute the planned actions of one review chain in process, through the same operations as the CLI, until the chain is done or needs the agent. It takes no `--file`, `--expected-revision` or `--request-id`, and has no turn limit. `--check` is refused with `check_unsupported` before any workspace or model effect. Every `stop` and `wait` line with a `code` carries `stop_class`, and the last line of a run that ends in a `stop` carries `stop_id`, the id of the `review_series_stop` record that the driver writes for that stop, with `revision_after_stop`, or `stop_record_error`. Since 0.89.2 a run that meets a review stop ends in a `stop` with the code `review_chain_stopped`, whose `stop_id` is the id of the `review_stop` record, and SIGTERM or SIGINT to the command stops its chain in the same way. [Review chains and `review-series`](#review-chains-and-review-series) states the plan of a chain, the exit statuses, the handoffs, the outcomes of a failed reviewer call, the stop record and the review stop. |
+| `review-run` | This historical operation recorded one assignment attempt, including output, usage and interruptions. For an authorized live call in Rust, use `exactory review run --execute --assignment-id ID --id CALL_ID --request-id REQUEST_ID`. The remaining details describe retained records. When a post closes the chain of the assignment, `review-run` is refused with `problem_already_posted`, except for a replay, an acceptance and a reconciliation ([Problem creation](#problem-creation)). When the reviewer answers, the run commits the answer as one immutable record, `review_call_observation`, before the write that records the run: this capture binds the operation and the invocation, the original request ID and the digest of the payload, the route and the request, the reservation and the calling process, and holds the exact observation with its artifacts. The write that records the run reads the capture and is tried again after `store_busy`, `stale_revision` or `review_task_dependency_changed`, at most 600 times within 600 seconds, without a second call. The run that waited exits with `store_busy`, whose `details.cause` holds the last of those refusals, and the capture stays. A run whose process ended after the capture committed, or whose write is still refused after that wait, is finished by repeating `review-run` with the same payload and the original request ID: that returns the recorded receipt when one exists and otherwise records the run from the capture, without calling the reviewer again. Until then the invocation is pending: a `review-run` of the assignment under another `id` refuses with `review_invocation_pending` and names that step, and `review-attempt` refuses an import under the run's `id`. A run whose process ended before the capture committed leaves an unknown outcome and the invocation pending: a replay with the original request ID and every later `review-run` of the assignment refuse with `review_invocation_pending`, and the refusals say to reconcile it. `review-run` with `{"action": "reconcile", "operation": OPERATION, "invocation_id": ID}`, where the operation is `review.invoke` for a run, `review.route_probe` for a probe or `review.output_correction` for a correction and the id is the `id` of the original payload, releases the capacity of the call once its process and its transport processes have ended; for a call without a capture it also records the unknown outcome as a `failed` attempt, probe or correction with the error `review_invocation_interrupted`, which ends the pending state. For a run that 0.69.x started, which has no reservation, the step is `review-attempt` under the run's `id`: a `failed` attempt with `output: null`, a reason and a `usage` object with null counters (the [route instructions](research-decisions.md#commands-and-shared-state) give the payload), and the refusal carries that payload under `next`. After either step, a `review-run` of the assignment under a new `id` and request ID is permitted. After a refused output, one retry with the same request is permitted. On the Claude route, an answer that withdraws earlier objects, each followed by a line that is exactly `RETRACTED`, is read to its last object. The whole text stays in the response as evidence. Prose or any other content outside the blocks refuses that reading, and the other routes refuse an answer with more than one object. The Claude route also retains every system event of the stream, up to 4,096 events and 4 MiB. The retired Python module `research_harness.review_claude_transport` provided `inspect_retained_system_events` for offline reclassification. The Rust CLI has no equivalent. Use `exactory review state --assignment-id ID` to inspect the recorded outcome. For a part turn of a problem result series ([Problem evidence in parts](#problem-evidence-in-parts)), `review-run` checks the part response when an authenticated run completes and writes the output refusal `invalid_value_review` under `review.shape` when it fails. For a turn of a parts v2 series ([Reviews in fresh parts](#reviews-in-fresh-parts)) it checks a read, combine or check output and the request form of a final the same way, under `review.shape` whatever the role, with `invalid_value_review` for a contract failure and `review_parts_request_no_progress` for a request that makes no progress. For a task of a staged review, `review-run {assignment_id, epoch_id, task_id}` reserves the task, runs it through an owned worker, accepts its committed capture and reconciles the worker; `action: "accept"` resumes an acceptance and `action: "reconcile"` a reconciliation, neither with a reviewer call; a refused capture permits one retry with the same request, and the result names `review-assignment {controller_assignment_id}` as the next step ([Staged problem reviews](#staged-problem-reviews)). Since 0.89.2 a run that finds the reviewer capacity occupied waits for it (the queue, in [Staged problem reviews](#staged-problem-reviews)), and a review stop that stands for the chain or for the store refuses a new call with `review_chain_stopped` ([Review chains and `review-series`](#review-chains-and-review-series)). See the [reviewer delivery contract](research-decisions.md#reviewer-delivery-and-disagreement) and the [route instructions](research-decisions.md#commands-and-shared-state). |
+| `review-series` | Historical driver label. In Rust, `exactory review series --assignment-id ID` evaluates the named assignment and reports `done` (exit 0), `stop` or `handoff` (exit 3), or `wait` (exit 4). It does not schedule turns or call a reviewer. Use `exactory review run --execute` only for a separately authorized invocation. See [Review chains and `review-series`](#review-chains-and-review-series) for current commands and historical records. |
 | `review-stop` | `{id, action: "stop", mode, reason}` with exactly one of `assignment_id` and `scope: "store"`, or `{id, action: "release", stop_id, reason}`. Stop the reviewer calls of one review chain or of the whole store, and release that stop later. `mode` is `now`, which ends the running calls, or `after_turn`, which lets them finish. In both modes no new call of the scope starts until the release. Add `--check` to validate the payload without `--request-id` or store mutation. [Review chains and `review-series`](#review-chains-and-review-series) states the scope, the two modes, the settlement of the stopped calls and the release. |
 | `review-attempt` | Preserve imported output or failure history; imported assertions never establish verified independence. |
 | `review-context` | Record evidence of later contamination or other context observations, or retire a route: `kind: "route_retired"` on an assignment of that route, with the owner's instruction as evidence. A retired route accepts no new assignment or run, and an assignment on it without an observed output is dead. The retirement applies to the whole route record, for every assignment on it. A retired route record has the state of its latest probe with an answer. So an observed output on it whose context was unverified only because the latest probe of the record holds no answer becomes ready again when that earlier probe verified the record. The step after a retirement is the step that the plan of the head names: run `review-series` on the head (handoff `review_route_retired`, [Review chains and review-series](#review-chains-and-review-series)). For a preserved slot of a `bar`, a `slate` or a `result` that step is a context repair that names the retirement as its cause. An assignment on a retired route keeps its observed output. This includes an output that an accepted output correction completed, and it holds for the route of the assignment and for the route of the correction. When the retirement names an assignment in the lineage of a context repair, that repair becomes stale, as after every cause event that is recorded later in its lineage. The state then shows `review_context_repair_stale`. |
@@ -686,20 +698,19 @@ place.
 
 ### Review chains and `review-series`
 
-A review chain is one assignment with the turns, runs, replacements and
-recording steps that follow it: a source-request session, a reading chain, a
-parts series, a staged review or a single assignment. Since 0.73.0 one
-function, `plan_next`, plans the next action of a chain from its head, and
-`exactory-research review-series` executes those actions. `status` and the
-`gate` command attach this plan to every obligation that names a review
-assignment, after every report digest is computed, as the fields `state`,
-`command`, `payload`, `request_id`, `not_before`, `code` and `details` of its
-`next` entries. `status` also lists a chain head that ended without an
-output, with the obligations of its own state (for example
-`review_output_pending`), each with its planned action. It adds no obligation
-for a failed `native_math` head unless the head is an openness chain: the
-math-solver controller names the native reviews it still needs
-(`exactory-math search next`).
+Use `exactory review state --workspace W --assignment-id ID` for assignment
+readiness and obligations. `exactory review series --workspace W --assignment-id ID`
+evaluates the assignment. Exit 0 means `done`, 3 means `stop` or `handoff`,
+and 4 means `wait` for a pending invocation. Respect stops and pending calls.
+Use `exactory review run --execute` for an authorized live call. Evaluating
+series state never launches another reviewer. For managed mathematical
+work consult `exactory math search next --json` separately.
+
+**Compatibility with historical review chains.** The driver actions, step
+names and refusal records below describe retained series protocols.
+Read `review-series` and `review-run` in those records as historical labels.
+Do not infer automatic scheduling, new execution rights or additional
+`record-check` output from those records.
 
 The plan. `plan_next` returns `state`, `chain` (the chain kind), `head_id`,
 `progress` and, per state, `command`, `payload`, `request_id` (`resume`),
@@ -799,7 +810,7 @@ between the turns of one run, and they show a running ordinary call as a run
 with the status `pending`, while each render succeeds. A render that fails
 or is deferred does not stop the run and does not hold a request back:
 `status` and `next` then list the advisory `output_views_stale`, and
-`export --kind outputs` renders every view again.
+`exactory research export` renders every view again.
 `--check` is refused with `check_unsupported`
 before any workspace or model effect. Every `stop` and `wait` line that has a
 `code` carries `stop_class`, the class that the harness derives from the
@@ -1013,19 +1024,12 @@ The handoffs:
 | `openness_carried_turn_unverified` | The command of `details.step` | Since 0.93.0, for a chain under `exactory-openness-reading-v7` or under the math protocol v2 that carries reading turns of earlier chains. The finding of the chain needs a verified context for each carried turn and for each turn before it in its earlier chain, and the review records no longer give it for at least one such turn. The harness sends no request of the chain while this state lasts; `review-run` on the head is refused with the same code and details. `details` hold `assignment_id`, `message`, `turns` and `step`. Each item of `turns` is one earlier chain: `chain` (its first assignment), `count` (its turns without a verified context), `assignment_id` (the turn that decides the recovery), `events` (the contamination events that name that turn), `route` (`{id, context_status}`) and `recovery`. `recovery: "probe"`: the route record lacks a probe that verifies it; the step is `review-probe` on it, and a probe that verifies it ends the state. `recovery: "retire"`: the route record pins another reviewer runtime than the installed one and takes no probe; the step is `review-context` with `kind: "route_retired"` on the turn that the item names. `recovery: "export"`: neither ends the state; the step is the export of a new packet, and the new chain carries no turn of this chain. The step follows the first item whose recovery is `export`, and otherwise the first item. When `details.own_turn` is present, a contamination event names a turn of this chain too, and the step is the export whatever the items state. A probe or retirement step ends, in its `then`, with `review-series` on the chain. |
 
 After a handoff, the agent performs the step that the handoff names.
-`review-series` sees a chain as done only through a final recorded in the
-research store (`value_review`, `review_adjudication`, `verdict_assessment`,
-`manuscript_review`, `problem_openness`). A native acceptance (`search accept`)
-is recorded by the math-solver controller, and a standalone `export --kind
-outputs` completes that delivery; neither makes the chain done for
-`review-series`, so after them the agent continues with the controller
-(`search next`) or the delivery, and does not run `review-series` on that head
-again. The agent runs `review-series` again only when the step leaves more
-work in the chain (for example `bind-verdict`), and with the new assignment id
-when the step starts a new chain.
+A native acceptance belongs to the math controller. After recording a review,
+follow `exactory math search next --json`. Rendering shared outputs with
+`exactory research export` does not record a native approval or acceptance.
 
 In this table an openness chain is a problem-creation openness chain, whose
-packets come from `export --kind problem-openness`. A math-solver openness reading chain (`exactory-openness-reading-math-v1` or
+packets come from `exactory problem openness-export`. A math-solver openness reading chain (`exactory-openness-reading-math-v1` or
 `exactory-openness-reading-math-v2`, packets from `search review-packet`) is
 another native mathematical review: its `review_slot_exhausted`,
 `native_review_attestation_required`, `native_review_not_approved`,
@@ -1033,10 +1037,7 @@ another native mathematical review: its `review_slot_exhausted`,
 `search review-packet`, and its head belongs to the math-solver controller
 (The math protocol v2, under [Problem creation](#problem-creation)).
 
-The next step of a code. Since 0.90.0 one registry (`STOP_REGISTRY` in
-`research_harness/stop_classes.py`) gives each code that can end a series its
-class and its next step, and `plan_next`, `review-series` and `record-check`
-read it. The last line of a run of `review-series` carries the step. For the
+Historical stop records include a class and a next step. For the
 state `handoff` or `wait` it is `details.step`: `command`, `arguments` (the
 options of the command, for example `--workspace`), `payload` (the fields that
 the harness knows), `chooses` (the fields that the agent sets) and
@@ -1074,9 +1075,8 @@ the harness does not read, a bound on a size or a count, or the way the code of
 the harness uses the store. The decision is `How should the cause that the
 refusal names be answered?`, with the answers `Check the retained record`
 (`record-check`) and `List what the workspace owes` (`status`). Both commands
-are inspections and change nothing: `record-check` reports the retained ending
-and the present content of the store, and `status` lists the obligations of the
-workspace. Neither answer is a recovery. Read the cause from `code` and
+are inspections. Check artifact integrity separately from assignment state.
+Neither command repairs a stopped review. Read the cause from `code` and
 `details`. When the driver ends on a refusal that it caught, `error` also holds
 the code, the message and the details of that refusal; a planned ending need
 not hold `error`. A plan of `plan_next` whose code belongs to a group is a
@@ -1088,8 +1088,7 @@ inspections.
 
 A code without a row of the registry is a decision stop with `details.unlisted:
 true`, the decision `How should the retained error be resolved?` and the answer
-`Inspect the record` (`record-check`). `record-check` reports such a code as
-the finding `record_unlisted_stop` ([Record check](#record-check)). The agent
+`Inspect the record` ([record check](#record-check)). The agent
 reports the code and `details.refused_action` in its summary, because the
 harness has no reviewed step for the code.
 
@@ -1122,8 +1121,8 @@ cannot be written, the driver writes the line as a JSON file under
 place: `{place: "store", id, retained_at}`, `{place: "workspace", path,
 retained_at}`, or `{place: null, errors: {store, workspace}}` when both places
 failed; no place then retains the ending. `stop_id`, `revision_after_stop` and
-`stop_record_error` keep their meanings. No command removes the files, and
-`record-check` reads them ([Record check](#record-check)). The automatic pass
+`stop_record_error` keep their meanings. Preserve the ending separately
+from the shared artifact check. The historical automatic pass
 accepts only a retained ending whose state is `stop` ([The automatic
 pass](research-workflow.md#the-automatic-pass)).
 
@@ -1307,8 +1306,7 @@ most four, each with `assignment_id`, `attempt_id`, `output_digest`,
 `check`, `path`, `message` and `details`. An entry with the status
 `not_refused` is an earlier output that the installed checks no longer refuse,
 and it adds nothing. `details` holds the detail keys that the registry of
-checks permits for the check (`notice_fields` in `CONTRACT_CHECKS`,
-`review_refusal.py`); every other detail is replaced by `{sha256}`, its digest.
+checks permits. Other details are replaced by `{sha256}`, their digest.
 An entry has at most 6,000 characters in its JSON form, and details longer than
 4,000 characters keep their start as `{head, sha256, characters, complete:
 false}`. A notice holds values of the reviewer's own output, values of the
@@ -2209,20 +2207,23 @@ review it ends with the handoff `verification_verdict_body_required` or
 `bind-verdict` or the math-solver command of the role. `review-adjudication`
 refuses every other turn with `review_parts_pending`.
 
-What a series delivers. `research_harness.review_parts.verify_series`
-authenticates every turn (its selected attempt is instrumented, completed and
-ready, its actual request carries the frozen packet, and its output passes the
-contract of its kind) and reports whether the series is complete: every
-occurrence of every unit of the final inventory was credited by a read turn
-(the item whole or by item segments, and every owned body complete in one turn
-or covered by segments); every read turn has one card per delivered unit and
-every target borne or `unborne`; every card was read by a combine turn, unless
-the series has at most one card, and every pair of blocks met once; every
-combination has a finding; and the final
-turn is observed with the role's ordinary output. `read_series_delivery`
-builds what the series delivered from its actual packets: complete
-attachments, segments with their exact offsets, and the bodies whose segments
-cover them. A final cites what any turn of its series delivered; the result
+The Rust CLI evaluates an assignment with `exactory review series --assignment-id ID`.
+It cannot authenticate a historical multipart series.
+The retired Python function `research_harness.review_parts.verify_series`
+authenticated each turn. The selected attempt had to be instrumented,
+completed and ready. Its actual request had to carry the frozen packet and
+its output had to satisfy the contract for that turn.
+
+For a series to count as complete, read turns had to cover every occurrence
+of every unit in the final inventory, including each owned body, either in
+full or by segments. Each read turn had to return a card for each delivered
+unit and mark every target as borne or `unborne`. If there was more than one
+card, combine turns had to read every card and bring each pair of blocks
+together once. Each combination needed a finding. The final turn had to
+return the role's ordinary output. The historical `read_series_delivery`
+function reconstructed complete attachments, segments with exact offsets
+and the bodies they covered from the packets actually delivered.
+A final can cite material delivered in any turn of its series. The result
 coverage check, the citation check and the adjudicator source checks read
 that delivery, so a body delivered in three segments is citable and counts
 for coverage ([Problem creation](#problem-creation)). For a focused
@@ -2238,7 +2239,7 @@ verification series; the math-solver harness accepts the final of a complete
 native series as it accepts a reading chain's final, with the series receipts
 as `reading_turns`.
 
-Views. `export --kind outputs` places the outputs of read, combine and check
+Views. `exactory research export` places the outputs of read, combine and check
 turns, and the request form of a final, under
 `intermediate/reviews/<role>/<series assignment id>/<NN>-<assignment id>.<run
 id>.json`, and the selected final output of a complete series under
@@ -2816,8 +2817,12 @@ with `context_roots_count`, `context_roots_digest`, `coverage_count` and
 `coverage_digest`; `complete` is true when `issues` is empty. Completeness is
 decided from the exact set, never from a sample, and the missing claim cells
 are counted without being listed one by one.
-`research_harness.review_staged.iter_completion_issues(epoch, selection,
-code=, offset=, limit=)` reads the exact rows of an authenticated selection.
+
+The retired Python function `research_harness.review_staged.iter_completion_issues`
+read the exact rows of an authenticated selection for an epoch. It accepted
+`code`, `offset` and `limit` to filter or page through those rows.
+The Rust CLI cannot page through those historical rows. For current assignment
+obligations, use `exactory review state --assignment-id ID`.
 The issue codes are `review_task_pending`, `review_source_coverage_pending`,
 `review_claim_cell_pending`, `review_card_pending`,
 `review_card_question_pending`, `review_frame_unresolved`,
@@ -3307,7 +3312,7 @@ entry, and the details add `refused_indexes`, `refused_count` and `notice`,
 which are described with the member `output_refusal`. A refusal recorded before
 0.67.0 keeps its `details` as recorded, `null` when its validator gave none,
 and its receipt is not rewritten. A `native_math`
-review is recorded by `exactory-math`, not by this harness, so `review-run`
+review is recorded by `exactory math`, not by this harness, so `review-run`
 checks its output when an authenticated run completes. A proposal review and an
 approval of a result or a recovery have the closed fields of the native review,
 with the packet's exact `subject_digest` and `reviewer`; a proposal review and a
@@ -3497,14 +3502,11 @@ assurances are retained in the canonical independent findings.
 
 The manuscript claim registry must match every accepted claim ID, statement, polarity, assumption, evidence mapping and public limitation. Each claim uses `claim` for its statement plus `polarity`, `assumptions`, `limitation_ids`, and the associated exact `public_limitations`. Manuscript reviews, three paired measurements and contribution analysis retain their scientific requirements. Managed research consumes the canonical post-measurement decision at the round and publication boundaries.
 
-Selected source-limited publication commands always retain these flags on retries:
-
-```sh
-exactory-draft deposit --managed-only --scope-contract-id CONTRACT --scope-target-digest TARGET --production --publish --confirm-publish --pdf draft/paper.pdf --abstract-file draft/abstract.txt --creator AUTHOR
-exactory submit --doi RECORD_DOI --managed-only --scope-contract-id CONTRACT --scope-target-digest TARGET
-```
-
-The paired scope arguments require `--managed-only`. Native state failures, stale scopes, declined reviews, changed manuscripts and round refusals stop before remote writes. Never retry a refused scoped command without its strict flags. Existing ordinary commands without flags retain their established direct fallback. Scope identities are retained in managed intents and historical receipts. Later source recovery invalidates current eligibility without erasing historical publication.
+Bind the selected contract and target digest to the reviewed publication
+record. The Rust `exactory draft deposit` and `exactory submit` parsers have
+no scope-contract flags. If publication requires a binding that the installed
+path cannot enforce, preserve the approved scope and stop before publication.
+Never drop a required review or use a direct write to bypass it.
 
 An optional immutable `scientific_delivery` array declares `{original_sha256, disposition, projection}`. Author artifacts require `disposition: project` with checked JSON locators, text spans or archive members; a `public` label cannot authorize raw authored bytes or override internal roles. Exact public source originals retain their provenance. Exact manuscript PDF, abstract, bibliography and claim registry are delivered as pinned; the authored `sources` archive always requires explicit checked member projection. Every required evidence locator must retain its exact value in a derivative, with scalar original hashes and locator mapping. Missing scientific context requires refusal or independent rejection, never silent omission. Initial scoped review receives the same mechanically bounded projections before acceptance. Blind manuscript packets exclude private instructions, preparer records, correction responses and earlier readiness verdicts. Identified corrective review receives the required finding response; round review retains its ordinary current manuscript reviews and scientific context.
 
@@ -3519,7 +3521,9 @@ JSON validation and delivery share one byte decoder for JSON media types (includ
 A media type that declares JSON requires strict JSON: finite numbers, no duplicate fields, no lone surrogates and depth of at most 40, measured on brackets outside strings. Bytes of another media type, and string values, that begin with `{`, `[` or `"` are JSON when a JSON decoder reads them (Python's `json` module, with integers of any length), and then the same strict rules apply, because as text their decoded strings would not reach the privacy checks. Bytes that no JSON decoder reads are delivered as exact text after the privacy check of the raw bytes and, for UTF-16 or UTF-32 text that begins with a byte-order mark or an ASCII character, of the text in UTF-8, so a plain-text transcript that begins with a bracket does not fail with `invalid_json` or the depth bound. The privacy check does not decode escape sequences in such text. Where the interpreter limits integer string conversion (`sys.get_int_max_str_digits()`, 4,300 digits by default), JSON with a longer integer fails the strict rules with `invalid_json`; an interpreter without that limit reads it.
 
 
-`exactory-research` exposes the shared research store through Python 3.9 or later and the standard library. `exactory-lab`, `exactory-draft`, `exactory`, and the native math controller consume its current evidence at their own authoritative boundaries. A download, marker file, process exit code, old receipt, or stage name does not establish scientific readiness.
+`exactory research` manages the append-only v2 store. `exactory lab`,
+`exactory draft`, `exactory review`, `exactory problem` and managed math
+delivery use that store for shared records. Invoke the Rust CLI directly.
 
 Follow the [managed research workflow](research-workflow.md) for the executable
 tool use, milestone gates, evidence interpretation, independent review and continuation.
@@ -3529,24 +3533,23 @@ tool use, milestone gates, evidence interpretation, independent review and conti
 Each JSON mutation takes the same arguments:
 
 ```sh
-exactory-research OPERATION --workspace /absolute/path/to/study --file payload.json \
+exactory research OPERATION --workspace /absolute/path/to/study --file payload.json \
   --expected-revision 42 --request-id study-specific-operation-001
 ```
 
 Read the current revision with `status`. Use the same request ID and identical payload when retrying an interrupted operation. An identical committed request returns its original receipt even after later revisions. The command reads that receipt. It takes no write lock, so it returns while another command reads or writes the store. Reusing that ID with different content fails; a new operation at a stale revision fails. A historical successful receipt does not bypass a current gate. Acquisition also persists collection operations and individual page receipts. One read-only exception: `import-response --preview` (see "Operation fields") takes neither `--expected-revision` nor `--request-id`, and a real import without both is refused with `invalid_input`.
 
-The acquisition commands have another rule for the revision. They are `collect`, `resume`, `acquire`, `expand`, `fulltext`, `import-fulltext`, `fulltext-start`, `fulltext-resume` and `import-response`. Such a command admits its operation when the store is at `--expected-revision` or at a later revision. A commit of another command does not refuse the admission. When `--expected-revision` is later than the revision of the store, the command is refused with `stale_revision`. The admission also waits for a busy store, with the wait that the end of this section describes. When the store still refuses the admission after that wait, the command is refused with `store_busy`. It then sent no request, and the store holds no record of the operation. Run the same command again with the same request ID. `visual` and `import-oai-cohort` need the store at exactly `--expected-revision`. `import-response` records its result at the revision that it read after its admission. When another command commits before that record, the command is refused with `stale_revision`, and the operation stays admitted. Then run the command again with a new request ID.
+Use `exactory research init --dir W` for an empty shared store.
+`exactory lab init --dir W --slug STUDY` and
+`exactory draft init --dir W --title TITLE --category CATEGORY` have their own
+flags. They do not take revision or request ID arguments.
 
-As a result, the revision of such a command does not show that nothing changed after your last read of the store. A command with a new request ID is admitted also when another command acquired the same target in that time. It then sends its requests again. Before you acquire a target, make sure that no other command acquired it after your last read.
-
-`exactory-lab init` and `exactory-draft init` also accept `--expected-revision` and `--request-id`. Retain those values and the original user arguments when retrying a lost success. They reuse the original generated timestamps and committed initialization, even after later study changes. Current workspace projections are repaired from current history, while existing context, literature, Git configuration and user files are preserved. A retry can finish an interrupted initial layout. Different user arguments under the same ID conflict, and a new ID cannot reinitialize an existing workspace. Legacy markers without a managed initialization require explicit adoption; an interrupted existing database still requires explicit recovery.
-
-Every operation has an illustrative input available without a workspace:
+List available example names or inspect a payload before supplying real data.
 
 ```sh
-exactory-research example init
-exactory-research example cycle > cycle.json
-exactory-research example bind-verdict > verdict-assessment.json
+exactory research example --list
+exactory research example cycle
+exactory research example problem-statement
 ```
 
 The complete inputs are in [research-cli-examples.json](research-cli-examples.json). These are JSON payload shapes, not acquired evidence or finished assessments. Replace the uppercase IDs, zero hashes, paths, source passages, claims, and judgments with actual records and observations. The examples intentionally have no resolvable evidence objects. The innovation example shows one case of each relation; current research preparation still requires the configured minimum of distinct external cases. No example certifies an assessment merely by being saved.
@@ -3557,41 +3560,30 @@ JSON must be UTF-8, an object of the documented shape, and contain neither dupli
 
 - `exactory review budget` accepts `--file <PATH>` with `max_calls`, optional `unlimited`, and `reason`. Explicit `--max-calls`, `--unlimited`, and `--reason` flags override file values. Add `--check` to validate a budget update without mutating the store.
 - `exactory review probe --execute` and `exactory review run --execute` accept `--file <PATH>` for default `route_id` (probe), `assignment_id` (run), `id`, `provider`, and `model` strings. Explicit CLI flags override file values.
-- JSON mutation commands under `research`, `review` (including `review stop`), and `problem`, together with `research import-fulltext`, accept `--check` without `--request-id`. Commands that run dry-run validation do not write to the workspace store. The `review series`, `review strategy-packet`, `draft`, `lab`, and `math` commands continue to return `check_unsupported`.
+- JSON mutations under `research`, `review` and `problem`, and `research import-fulltext`, support validation with `--check` without a request ID. Live calls have separate rules. `review series` and `review strategy-packet` reject `--check`. For `math search` use the [command table](#public-search-commands-in-v0953).
 - `exactory check lookup` accepts `--workspace <DIR>`, `--problem-export <DIR>`, and `--cache-path <PATH>`. When `--workspace` is set, the default report path is `<workspace>/.exactory/citation-check.json` and the default cache path is `<workspace>/.exactory/citation-cache.json`. When `--workspace` is absent, the default report path is `.exactory/citation-check.json`. Passing `--problem-export <DIR>` reads `<DIR>/citation-refs.json` when `--refs-json` is absent.
 - `exactory doctor` accepts `--workspace <DIR>` to inspect `.exactory/` workspace markers in that directory instead of the current directory.
 - Flag-based commands `exactory research import-fulltext` and `exactory research artifact` read arguments from CLI flags instead of a JSON payload file. `exactory research artifact` requires `--id <ID> --file <FILE> --media-type <TYPE> --request-id <ID>`.
 - In `problem-form-outcome`, `candidate_id` is required when `disposition` is `taken_up_as_candidate`. `counterexample` is required when `standing` is `refuted` without admissible evidence.
 - Recorded live `review_route_probe` invocations, including failed exits, count toward `review_budget.charged_calls`.
 
-Every mutation also accepts `--check`, with the same `--file`, `--expected-revision` and `--request-id`:
+For a supported JSON mutation, validate the payload against the workspace
+without committing a new store record.
 
 ```sh
-exactory-research OPERATION --workspace /absolute/path/to/study --file payload.json \
+exactory research OPERATION --workspace /absolute/path/to/study --file payload.json \
   --expected-revision 42 --request-id study-specific-operation-001 --check
 ```
 
-A check opens the store read-only, reads one snapshot, and runs the operation's own validation and preparation on it, in the order of the write. It writes no record, receipt, artifact or request reservation, and it creates no lock file. It prints the first refusal, with the code and the message that the write gives, or the diagnostic `{"check": "accepted", "revision": N, "recorded": false, "operation": NAME, "payload_digest": D, "snapshot_digest": D, "artifact_digests": [D, ...]}`. `revision` is the revision of the snapshot. `operation` is the store operation name, for example `review.route` for `review-route`. `payload_digest` is the digest of the canonical payload. `snapshot_digest` binds the database identity, the revision and the authenticated history. `artifact_digests` lists the SHA-256 of every artifact that the preparation read, verified or staged. Bytes that the preparation stores, such as the files of a `manuscript` pin, stay in memory; an object that already exists at their path is checked as a write checks it. An accepted check is a diagnostic, not a record: it satisfies no gate, grants no admission, is no attempt, review or decision, and cannot be cited as evidence. An accepted check of `cycle` gives `admit` nothing to admit; `admit` needs the recorded plan. The write that follows validates everything again on the store as it is then, and a store that changed in between refuses the write with `stale_revision`. A check needs an existing store and creates none: outside a workspace it fails with `migration_required`, and in a workspace without a store with `store_missing`, also for `init`, `adopt` and `problem-init`. A check keeps the request rules of the write. A request ID already committed with the same payload returns its original receipt, one committed with another payload fails with `request_id_conflict`, and a stale revision fails with `stale_revision`. The payload bounds above apply to a new request. `exactory-lab state set` and `exactory-lab decide` accept `--check` too and run the same check on their store operations, `workspace.state` and `workspace.decide`, with the same diagnostic. Without `--expected-revision` the check uses the current revision, and without `--request-id` it uses a new generated request ID, so the replay of a committed request needs its original `--request-id`. An accepted check of `state set` records no state and no draft record, an accepted check of `decide` records no entry, and neither writes a projection.
+A successful check reserves nothing. The later write validates again.
+A `check_unsupported` refusal says nothing about payload validity.
+For example, `exactory math check-unit SLUG N` writes a stamp and has no
+dry run. Use `exactory math audit` for read-only evidence inspection.
 
-A check refuses with `check_unsupported` when the operation acts outside the store:
+Supply strict UTF-8 JSON, unique keys and finite numbers. Keep exact file
+bytes and request identities when retrying interrupted operations.
 
-- `collect`, `resume`, `acquire`, `expand`, `fulltext`, `fulltext-start`, `fulltext-resume`, `import-response`, `import-oai-cohort` and `visual`, which acquire sources; `review-probe`, `review-run` and `review-output-correction`, which call a reviewer, and `review-series`, which executes the calls of a review chain and refuses before any workspace or model effect; and `reconcile-run`. A new request is refused before any effect. A request already recorded returns its receipt. `fulltext-status` only reads and has no `--check` flag; `record-check` checks a copy of the record ([Record check](#record-check)) and has no `--check` flag either.
-- `batches`, `export`, `recover` and `restore`, which write files or recovery state, and `strategy-packet`, which can store a file in the artifact store while it builds the packet, for example a projected claim file, without a revision change. These five refuse before they open the workspace.
-- `exactory-lab init`, `run`, `probe` and `colab-serve`, and every `exactory-draft` command: `init`, `package`, `deposit`, `reconcile` and `attach-problem`. They create a workspace, run a program, write an archive or call Zenodo or exactory, and they refuse before they read anything.
-- A preparation that reads the page count of a `result` locator into a PDF output with `pdfinfo`.
-- A preparation that commits in two steps: `artifact` on a probe path.
-
-Since 0.73.0 a check permits two local reads, the reviewer CLI version and PDF page rendering, so a preparation that needs them is checked instead of refused: `review-route` with a local adapter (`claude_cli_v1`, `codex_cli_v1`, `codex_cli_framed_v1` or `codex_cli_visual_v1`); in a workspace that holds a route of a local adapter, every command whose validation evaluates a route or an assignment state, for example `review-assignment`, `value-review`, `review-adjudication` and `problem-openness` (that evaluation reads the installed runtime of each local adapter in use, and reading a Codex runtime runs the Codex CLI); and `review-assignment` on a `codex_cli_visual_v1` route. The check still writes nothing.
-
-`check_unsupported` says that check mode cannot prepare the operation. It says nothing about the payload; run the write for that answer. A test derives the commands of `exactory-research`, `exactory-math`, `exactory-lab` and `exactory-draft` from their parsers and fails when a writing command lacks `--check`. It runs `--check` for every writing command and compares the whole workspace tree before and after. No check writes.
-
-The store writes only JSON that every supported Python reads back. The payload, each record that a mutation writes, and its result must hold no integer of more than 4300 digits and must nest at most 100 levels. A mutation outside these bounds fails with `invalid_input` and does not change the revision. The CLI parses the payload file before the store checks it, and a file that the interpreter cannot parse fails with `invalid_json`. For example, an interpreter that limits integer string conversion (`sys.get_int_max_str_digits()`, 4300 digits by default) cannot parse a longer integer. Reads and retries of committed requests do not check these bounds, so a store that an earlier release wrote stays as readable as before.
-
-Later records and reviewer exports hold copies of the values of a command input deeper than the input holds them. So `exactory-research` accepts a payload file only when it nests at most 32 levels, and `bind-verdict` accepts a verdict body of at most 32 levels. A `review-assignment` of a paper review (role `manuscript` or `standalone`) repeats the stored bundle of `manuscript` in `context.bundle`, and the assignment requires that bundle to equal the stored record. So the bound counts the rest of that payload and not the bundle. A reviewer export reads JSON of at most 40 levels, and the deepest copy found in one is 9 levels deeper than the input. There, the packet of a review assignment with role `result` in a source-limited study holds the readiness export one level deeper, with each full reading, so a `read` payload of 32 levels reaches 41 levels. Such a payload nests deeply only inside the locators of its evidence links. The export does not add the levels inside a locator to the depth of the reading. The deepest copy found whose levels the export counts is 8 levels deeper, where the same packet holds the `component` of a `fulltext` payload. So an input of 32 levels reaches the 40 levels of an export. The deepest record copy found is 12 levels deeper, where a paper review assignment holds the bundle of `manuscript`, which holds the same component 10 levels deeper than the payload. So an input of 32 levels reaches 44 levels in a record. A deeper input fails with `invalid_input` and changes nothing, unless it retries a committed request. A run's metric has had the same bound since 0.48.0, and a line or file that nests deeper gives no metric (see "Actual execution"). A later payload can still cite an accepted value at a deeper position, and then it fails if it nests more than 32 levels. For example, `review` cites every evidence reference of the candidate one level deeper than `result.evidence` of an assessment holds it, and `manuscript` cites the evidence of its claims at the same depth. A `value-review` holds such a support assessment in its `support` field, one level deeper again. So an assessment whose deepest value in `result.evidence` is at level 31 leaves no room for its `value-review`, and one at level 32 leaves no room for its `review`. Since 0.65.0 the bundle of `manuscript` holds its review inputs and execution observations as artifacts (see "Review, publication, and verification"); the pin checks both values against the store bounds before it writes them, as if the bundle held them inline.
-
-An earlier release did not check these bounds, so a store that it wrote can hold a value outside them. It can also hold a value that fits its record but not a later copy. A new payload, record or result that copies such a value is outside the bounds too, and it fails with `invalid_input`. For example, the bundle of `manuscript` holds the current assessment of every cycle 5 levels deeper than `assess` held it. So a current assessment whose payload an earlier release recorded with more than 95 levels makes `manuscript` fail. [Actual execution](#actual-execution) gives the cases for the seed and the metric of a run.
-
-Some commands write to the store in more than one step. If the store refuses a later step, the earlier steps stay, so the revision changes although the command fails. For example, `reconcile-run` and `exactory-lab run` record the outcome of a run before its observation.
+Some commands write to the store in more than one step. If the store refuses a later step, the earlier steps stay, so the revision changes although the command fails. For example, `reconcile-run` and `exactory lab run` record the outcome of a run before its observation.
 
 Some writes do not depend on the revision of the whole store. A command makes them by itself, for work that is admitted or done:
 
@@ -3610,11 +3602,9 @@ After a refused attempt, the write is prepared again. This applies after a busy 
 
 During an attempt, the write holds the write lock of the store and checks the history of the store once. A write of another command that starts in that time is refused with `store_busy` after 1 second. The commit of an attempt can meet a command that reads the store. The commit then waits for that read to end, inside the same 600 seconds, and the attempt keeps its work. A write of another command that starts during that wait is refused with `store_busy` after 1 second. A read of another command waits for the commit to end, as the next paragraph describes.
 
-A command also waits for the store at each read and at each commit. A read waits for a commit of another command that is in progress. The commit of a write that is not in this list waits for the reads that hold the store. Each of these waits lasts at most 600 seconds. Such a wait is usually as long as one read of the store, and that time grows with the history of the study. After 600 seconds, the read or the commit is refused with `store_busy` and the message of the store. The store did not record the write that it refused, and the same request can run again. The records that the command wrote before stay. These waits apply to the commands of `exactory-research`, `exactory`, `exactory-draft`, `exactory-lab` and `exactory-cohort`, and to the worker of a staged review task. Three kinds of access keep one attempt of 1 second. The first is a read that a command repeats while it waits for a worker or for a runner. The second is the render of the output views. The third is an access outside these commands, for example by the math-solver controller `exactory-math`. The wait for the write lock at the start of a write also stays 1 second.
-
-When a record is still refused after the wait, the command is refused with `store_busy`. `details.cause` holds the last refusal. The message says what was recorded, what is kept, and which command goes on. That command is not always the refused command. The sections of the commands give the cases.
-
-Four cases have another form. When a record of a full-text job is still refused, its invocation ends. If the store also refuses the record that ends the invocation, the command is refused (see "Operation fields"). If not, the command returns a result. For the record of a direct deposit and for the concept DOI of a version draft, `exactory-draft` prints the message in its last lines (see "Review, publication, and verification"). The worker of a staged review task writes its own records, and "Staged problem reviews" says how `review-run` ends when one of them is still refused.
+If the store remains busy, inspect the current revision and any existing
+receipt before retrying with the same request ID. Never repeat an uncertain
+external operation to reconstruct its history.
 
 The recurring types are:
 
@@ -3627,19 +3617,24 @@ The recurring types are:
 | JSON locator | `{ "kind": "json", "pointer": string, "value": any JSON value }`, naming an exact value in the saved JSON. |
 | Objective | `{ "kind": "objective", "id": string, "statement": string, "title"?: string, "category"?: string }`, preserving the complete original research objective. `title` is the working title of the paper and `category` its arXiv category. Each is optional nonblank text (`invalid_target` otherwise). Entering `write` records the draft workspace from them when no draft record and no `.exactory/draft.json` entry exist (see "Milestone transitions and preparation presets"). Give them when the objective is committed: added to a committed objective, they are a change of it, which `target` refuses with `objective_locked`. |
 | Verification target | `{ "kind": "work", "id": string, "source_id": string or null, "sha256": string or null }`. The two nullable fields are both null during incomplete preparation or both identify the available original main body. |
-| Result evidence | `{ "kind": "result", "execution_id": string, "output_id": string, "artifact": ArtifactRef, "locator": Locator }`. The artifact must equal the output descriptor that the execution recorded (`result_evidence_mismatch` otherwise), and the stored bytes must match its hash and size. For a managed run, `execution_id` and the `outputs` map (keyed by each declared output's `id`, or `path` when `id` is omitted, carrying the canonical `ArtifactRef` alongside `declared_path` and optional `requirement_id`) are stored on the committed `execution` record in the workspace store (`reconcile-run` also returns `execution_id`, `summary`, and `terminal` inside `result`, while `exactory-lab run` prints the observation summary with `missing_outputs`; see "Actual execution"). The locator is a span, text or JSON locator into a text or JSON output, an artifact locator, or a result PDF locator. |
+| Result evidence | `{ "kind": "result", "execution_id": string, "output_id": string, "artifact": ArtifactRef, "locator": Locator }`. The artifact must equal the output descriptor that the execution recorded (`result_evidence_mismatch` otherwise), and the stored bytes must match its hash and size. For a managed run, `execution_id` and the `outputs` map (keyed by each declared output's `id`, or `path` when `id` is omitted, carrying the canonical `ArtifactRef` alongside `declared_path` and optional `requirement_id`) are stored on the committed `execution` record in the workspace store (`reconcile-run` also returns `execution_id`, `summary`, and `terminal` inside `result`, while `exactory lab run` prints the observation summary with `missing_outputs`; see "Actual execution"). The locator is a span, text or JSON locator into a text or JSON output, an artifact locator, or a result PDF locator. |
 | Artifact locator | `{ "kind": "artifact" }`, with no other field, in result evidence only. It cites a whole output of any media type, for example a PNG, SVG or PDF file. It cannot cite a source. A reviewer packet delivers the cited output under the media type that `bind-run` declared for it: as text when its bytes are UTF-8; as a native file or image input on the `openai_responses_v1` route when it is a PDF or an image; and otherwise, on that route, as an evidence entry with `delivery: "inline-result-bytes"`, the exact bytes in base64 inside the JSON packet. The harness checks that the request carried those exact bytes; the entry is no native attachment, and what the reviewer reports about such bytes rests on the reviewer's own decoding. The text-only routes (`claude_cli_v1`, `codex_cli_v1` and `codex_cli_framed_v1`) omit the bytes of a PDF, an image and such an output, with `encoding: "omitted"`, `delivery: "bytes-omitted-on-text-route"` and a note that says so. An artifact that is not UTF-8 text, a PDF, an image or a recorded result output is refused with `review_evidence_unreadable`. |
 | Result PDF locator | `{ "kind": "pdf", "page_index": integer, "printed_page": string or null, "region": [x, y, width, height] }` in result evidence. The output must be `application/pdf` and start with the PDF signature. The page count comes from `pdfinfo` on the output bytes, with a 30-second deadline and a 64 KiB output limit, and `pdfinfo` must print exactly one positive `Pages:` line. A missing `pdfinfo`, a failed run or another page count is `invalid_locator`. `page_index` counts from zero and lies inside the output; the region is normalized to the page, as for a source PDF locator. A source PDF locator still needs the acquired original and its page map. |
 | Source evidence | `{ "kind": "source", "link": Link }`. Consequential synthesis, development and round evidence requires the applicable full reading. |
 | Assessor | `{ "id": string, "kind": "human" or "agent", "provenance": ArtifactRef, "relationship": string, "independence_basis": string }`. Identity declarations and provenance are retained, not independently authenticated. Optional `author_memory_notes_present`, a boolean, discloses whether the author's memory notes were present in the assessor's context. Only the JSON values `true` and `false` are accepted: another type, `null` included, is refused with `invalid_input`, or with `invalid_development` on `review`. Omit the field when no disclosure is recorded; an omitted field is not `false`. The harness retains either value and reads it in no gate; a record without the field has unknown exposure. The field applies to `review`, `manuscript-review`, `manuscript-prediction`, `round-review` and `scoped-review`, for a human or an agent assessor; `review` accepts it since 0.67.0. |
 
+The common-store `ArtifactRef` binds content-addressed bytes and a media
+type. The [math analytical reference](#analytical-evidence) uses only
+`{path,size,sha256}` for a local file. A [native unit](#stage-7-inventory-and-native-units)
+uses relative strings and a separate evidence manifest.
+
 Use `artifact` to pin authored program files, original review JSON, assessor provenance, or other local bytes and obtain an `ArtifactRef`. It accepts `{id, path, media_type}` and explicitly returns `scientific_validation: false`. It does not import a publication source or turn a local note into a reading. Acquire publication sources through `acquire`, `fulltext`, or `import-response`.
 
 ## Milestone transitions and preparation presets
 
-Initialize an author workspace with `exactory-lab init --slug STUDY` and an
+Initialize an author workspace with `exactory lab init --slug STUDY` and an
 optional `--preparation-policy`, or initialize the common store with
-`init` and `{"profile": "research", "target": null}`. Author initialization
+`exactory research init --dir W`. Author initialization
 defaults to `lineage-v1`; verification defaults to `sampled-v1`.
 `exhaustive-v1` and `screened-v1` remain available to both profiles.
 A configuration predating this field retains `exhaustive-v1`. Each bounded
@@ -3648,7 +3643,7 @@ The [catalog](research-tools.md) describes depth and budget arguments. Research
 presets supply default amounts; a verification raises only its three
 literature amounts, through a plan of its own profile ("Depth plan").
 
-`exactory-lab state set` validates requested fields together. Stages remain
+`exactory lab state set` validates requested fields together. Stages remain
 `initiate`, `cohort`, `literature`, `ideate`, `experiment`, `write`,
 `evaluate`, `deposit`, `submit` and `complete`. They describe milestone
 progress. For managed research:
@@ -3665,7 +3660,7 @@ progress. For managed research:
 | Entering `submit` or `complete` | The applicable `deposited` or `submitted` receipt gate. |
 
 Entering `write` also records the draft workspace, in the same mutation as the
-study state, and so does every later `exactory-lab state set` that succeeds
+study state, and so does every later `exactory lab state set` that succeeds
 and keeps the study at `write`. The mutation records the draft only when the
 objective carries both `title` and `category`, no draft record exists, and no
 entry exists at `.exactory/draft.json`: a regular file, a symbolic link
@@ -3699,26 +3694,31 @@ A return retains histories, objective identity and original accounts and enters
 unfinished work. Nonmanaged stores and verification keep their existing
 preparation and transition gates.
 
-For a fresh verification directory, begin with an acquisition mutation. A real `acquire`, `collect` or `import-response` can create an unconfigured Store when no managed workspace exists; `import-response --preview` needs an existing store and creates none. This does not select the research profile or certify preparation. Existing legacy markers require explicit adoption, and an existing hot Store still requires `recover`.
-
-Save `{ "identifier": "arxiv:2601.00001v1", "max_requests": 4 }` as `metadata-query.json`, then acquire the exact metadata:
-
-```sh
-exactory-research acquire --file metadata-query.json --expected-revision 0 --request-id metadata-first
-exactory-research status
-```
-
-When metadata for that exact version is present, save `{ "profile": "verification", "target": { "kind": "work", "id": "arxiv:2601.00001v1", "source_id": null, "sha256": null } }` as `verification-init.json`. Use the current revision returned by status as `REVISION`:
+For a new shared workspace, initialize it once and acquire exact metadata.
+Run these commands from the workspace root, replacing the example identifier.
 
 ```sh
-exactory-research init --file verification-init.json --expected-revision REVISION --request-id verification-target
+exactory research init --dir .
+exactory research acquire --provider arxiv --identifier 2601.00001v1 --request-id metadata-first
+exactory research status --summary
 ```
 
-If acquisition remains pending, retain its request history and complete acquisition before initialization. Initialization continues to reject unknown works. A metadata-only target remains pending for verification until its original main source, exact target pin, required reading, and synthesis are complete. An imported metadata response is explicitly attributed external input; it is not an original-source reading.
+For verification, retain the exact target, source pin, full reading and
+reviewed claim binding. Record the target with `exactory research target
+--file target.json --request-id target-1` when appropriate. Acquisition
+alone does not establish verification readiness.
 
 ## Operation fields
 
-The example for each operation contains all its required keys and shows the complete nested payload. This table lists the top-level fields and supported optional variants; braces here describe objects, and `[]` denotes an array.
+The table describes record fields, including historical operation names.
+For current commands use `exactory research --help`. Initialization uses
+`--dir`. For acquisition use `--provider`, `--identifier` and `--request-id`.
+Use `exactory research import-fulltext` with `--identifier`, `--file`,
+`--saved-by`, `--obtained-from`, `--obtained-at`, `--statement` and
+`--request-id` to record an original with provenance. Historical
+`restore`, `adopt`, `loop-close`, `import-response`, `bind-verdict`,
+`screen-batch`, `policy-report`, `fulltext` and `forming-import` labels are
+compatibility data. They are unavailable as Rust research subcommands.
 
 File paths in a payload. These fields name a file or a directory of the workspace: `path` of `artifact`, each entry of `files` of `adopt`, `response_file` of `import-response` and of each page of `import-oai-cohort`, each value of `files` of `manuscript`, `export_directory` of `problem-posted` and `instruction` of `gate-override`. The `path` of an artifact reference (`{path, sha256, size, media_type}`) that a payload carries is such a field too, except in the publication bundle that a paper review assignment repeats at `context.bundle`, which stays as stored. Each of these fields accepts a canonical workspace-relative path, or an absolute path that lies inside the workspace. In either form the path has no empty component, no `.` or `..` component and no backslash, so `./notes.txt`, `work//notes.txt` and `work/` are refused. A path through a symbolic link is refused: no component that exists can be a link, the last one included. The harness reads the file system for this check when a request is first sent. A request that repeats a committed request id with the payload that the store recorded returns its receipt without a new look at the files, also when a file of the first request is now a link or is gone. Every such refusal has the code `unsafe_path` and one message, with `--check` as without it. The harness records the workspace-relative form. An absolute path and its relative form therefore give the same payload, the same record and the same receipt, and a request that is sent again in the other form replays. A file outside the workspace is not accepted: copy it into the workspace first. The other rules of a field stay as its row states them, for example that `instruction` lies under `context/`. Paths of another kind keep their own rules: the script, input and output paths of `bind-run`, which are relative to `experiment/`, and `source_workspace` and `destination_workspace`, which are absolute paths of other workspaces.
 
@@ -3754,7 +3754,7 @@ File paths in a payload. These fields name a file or a directory of the workspac
 | `defer-source` | `id`, `profile`, `version_id`, `reason`, `authorization`, `acquisition_evidence`, `dependent_claims`, `continuing_work` | Research only. Names one registered exact version with a current missing full-text requirement. `authorization` is a checked, nonempty artifact reference; `acquisition_evidence` is a nonempty array of checked, nonempty artifact references. The last two fields are nonempty string arrays recording claims that cannot use the source and work that can continue. Roots and verification targets cannot be deferred. |
 | `resume-source` | `id`, `profile`, `version_id`, `deferral_id`, `reason` | Restores ordinary obligations for the selected active or stale research deferral. Names its exact `deferral_id`; all earlier decisions and receipts remain immutable. |
 | `select-cohort-abstract` | `collection_id`, `work_id`, `unresolved_assertion_id`, `selected_assertion_id`, `reason` | Resolves a retained versionless family member to same-family exact abstract evidence. It cannot replace a known v1 obligation with v2. |
-| `select-main-capture` | `version_id`, `source_id`, `reason` | Chooses which capture of one original of an exact version is its main capture. Without a choice, the main capture of an original is its first available capture that is neither a component nor linked as a supplement by a source bundle of the version. `version_id` names a known exact version (`unknown_work` otherwise, and `missing_version` for a recorded arXiv work without a version number). `source_id` names a full-text capture of that version that is available, has an extracted text, is not a component and is not linked as a supplement. Any other capture, a pending capture included, and a source id that names no capture of the version are refused with `invalid_main_capture`. The original and the text of the capture must be readable (`artifact_missing` or `artifact_corrupt` otherwise). `reason` is nonempty text, and the payload has no other field (`invalid_input`). The command records `main_capture_selection` under the version and the SHA-256 of the capture's original: the payload with `original_sha256`, `text_sha256` and `protocol` (`exactory-main-capture-selection-v1`), which the receipt returns. Each original has one current choice, and a later choice for the same original replaces it. A choice covers the captures with the same original bytes. A capture of other bytes belongs to another original, which keeps its own main capture, so compare `original_sha256` of the receipt with the original of the capture that the choice is to replace. The command changes no capture, no artifact and no reading, and a reading on any capture of the original still satisfies its full-text coverage. From the next packet on, a review chain delivers the text of the chosen capture and no longer the texts of the other captures of that original (the main capture in [Scientific contribution decisions](#scientific-contribution-decisions)). An openness reading chain reads the main captures that its packet bound. `export --kind problem-openness`, and `search review-packet` for a math-solver review that binds an openness minimum, record the choices that the record holds at the export in the packet, as `scientific_context.main_capture_selections` with the same protocol. For each original that a bound reading inspected and that has a choice, the packet carries the text of the chosen capture, and a `problem-openness` packet leaves out the texts of the other captures of that original. An export after a choice therefore needs no new `bundle` and no new reading. The reading turns, the final turn, `problem-openness` and the check of a recorded finding read the captures that the packet bound. A choice after the export therefore changes nothing for that chain, a recorded openness finding stays current, and only a new export reads the newly chosen capture. An openness packet without `main_capture_selections`, which includes every openness packet exported before 0.88.0, has the first capture of each original as its main capture. One stored chain changes under this rule: an openness chain of problem creation that 0.87.0 ran on a packet exported after a choice of another capture than the first, for an original that a bound reading read. Release 0.87.0 delivered the chosen capture in that chain, or no text of that version when no bound reading had inspected the chosen capture, and this release reads the first capture. The finding of such a chain becomes `problem_openness_stale` with the cause `openness_reading_incomplete`. Obtain a new finding from a new export. Use the command when the main capture of a PDF holds a text that layout mode padded. First add a capture of the same original with the plain text. A new `fulltext` request for the PDF adds one when the server returns the same bytes, and `fulltext-start` with the `source_id` of the padded capture and `extraction_options: {"layout": false}` extracts the retained original again. Then choose the new capture. The same request id replays its receipt, also after a later choice. |
+| `select-main-capture` | `version_id`, `source_id`, `reason` | Chooses which capture of one original of an exact version is its main capture. Without a choice, the main capture of an original is its first available capture that is neither a component nor linked as a supplement by a source bundle of the version. `version_id` names a known exact version (`unknown_work` otherwise, and `missing_version` for a recorded arXiv work without a version number). `source_id` names a full-text capture of that version that is available, has an extracted text, is not a component and is not linked as a supplement. Any other capture, a pending capture included, and a source id that names no capture of the version are refused with `invalid_main_capture`. The original and the text of the capture must be readable (`artifact_missing` or `artifact_corrupt` otherwise). `reason` is nonempty text, and the payload has no other field (`invalid_input`). The command records `main_capture_selection` under the version and the SHA-256 of the capture's original: the payload with `original_sha256`, `text_sha256` and `protocol` (`exactory-main-capture-selection-v1`), which the receipt returns. Each original has one current choice, and a later choice for the same original replaces it. A choice covers the captures with the same original bytes. A capture of other bytes belongs to another original, which keeps its own main capture, so compare `original_sha256` of the receipt with the original of the capture that the choice is to replace. The command changes no capture, no artifact and no reading, and a reading on any capture of the original still satisfies its full-text coverage. From the next packet on, a review chain delivers the text of the chosen capture and no longer the texts of the other captures of that original (the main capture in [Scientific contribution decisions](#scientific-contribution-decisions)). An openness reading chain reads the main captures that its packet bound. `exactory problem openness-export`, and `search review-packet` for a math-solver review that binds an openness minimum, record the choices that the record holds at the export in the packet, as `scientific_context.main_capture_selections` with the same protocol. For each original that a bound reading inspected and that has a choice, the packet carries the text of the chosen capture, and a `problem-openness` packet leaves out the texts of the other captures of that original. An export after a choice therefore needs no new `bundle` and no new reading. The reading turns, the final turn, `problem-openness` and the check of a recorded finding read the captures that the packet bound. A choice after the export therefore changes nothing for that chain, a recorded openness finding stays current, and only a new export reads the newly chosen capture. An openness packet without `main_capture_selections`, which includes every openness packet exported before 0.88.0, has the first capture of each original as its main capture. One stored chain changes under this rule: an openness chain of problem creation that 0.87.0 ran on a packet exported after a choice of another capture than the first, for an original that a bound reading read. Release 0.87.0 delivered the chosen capture in that chain, or no text of that version when no bound reading had inspected the chosen capture, and this release reads the first capture. The finding of such a chain becomes `problem_openness_stale` with the cause `openness_reading_incomplete`. Obtain a new finding from a new export. Use the command when the main capture of a PDF holds a text that layout mode padded. First add a capture of the same original with the plain text. A new `fulltext` request for the PDF adds one when the server returns the same bytes, and `fulltext-start` with the `source_id` of the padded capture and `extraction_options: {"layout": false}` extracts the retained original again. Then choose the new capture. The same request id replays its receipt, also after a later choice. |
 | `visual` | `link`, `url` | Optional `max_requests`. `link` is the link of a visual unit (a figure, table or equation) into the acquired original HTML, with an `html` locator `{"kind": "html", "anchor": <span or text locator into the saved HTML>}`, plus `assets` once images are acquired. `url` must be an image that the markup of that unit references, such as the `src` of an `img`; a hyperlink inside the unit, such as a link to a figure page or to a supplementary archive, and an image elsewhere on the page are not resources of the unit, and `visual` refuses such a URL with `invalid_visual_asset` before it sends or records anything. A complete result returns `asset_link`: put it in the `assets` array of the unit's locator in a new `bundle` and give the reading's inspection that locator; an inspection without it leaves the unit `required_unit_uninspected`. Every HTML visual unit also carries one `visual_document_style_unsupported` item for each `style` element and each stylesheet link of the whole page, because the harness has no CSS cascade evaluator. A full reading of a page that has one stays `partial` after the image is acquired, linked and inspected. A figure unit of a PDF capture of the same version, with a `pdf` locator into the acquired original and its page map, carries no such item, so its reading can complete. |
 | `standards` | `id`, `profile`, `scope`, `field`, `article_type`, `venue`, `cohort_doctrine`, `methodology`, `reporting`, `citation`, `presentation`, `applicability_questions` | `article_type` and `venue` may be null; evidence claims retain scientific status, timing, assumptions, and uncertainties. |
 | `rationale` | `id`, `profile`, `scope`, `and`, `but`, `therefore`, `value` | Research only. The established context in `and` must be supported as scoped; a proposed or refuted context is retained but pending. |
@@ -3893,7 +3893,8 @@ A fulltext note uses `depth: "fulltext"`, its current `bundle_id`, and inspectio
 
 A retry deadline exposed as `next_eligible_at` is a pending condition until that deadline. Resuming earlier can make zero requests and preserve all evidence. An expired deadline is retained history, not a permanent block. Unversioned arXiv material remains unresolved until exact-version evidence is explicitly selected. PDF extraction uses installed `pdftotext` with bounded execution; unavailable extraction remains pending.
 
-Every HTTP attempt of the research harness is admitted through one scheduling state per user on this machine: the SQLite file `provider-pacing.sqlite3` under `$XDG_STATE_HOME/exactory`, or `~/.local/state/exactory` when `XDG_STATE_HOME` is unset. The state holds the current deadlines and cooldowns of each provider group, not a request history. A `Retry-After` cooldown is recorded as soon as the response headers arrive and blocks every identifier, alias, client, process and workspace of that provider group on this machine until it expires. The arXiv hosts form one group with the existing interval of 3 seconds between requests and one active connection at a time, held until the response closes; other providers can have concurrent requests and share their cooldowns. A call refuses with `rate_limited` when the wait would exceed its allowance, naming the provider group and the next eligible time in the details, and the refusal charges no network attempt; with `provider_state_capacity` when live deadlines fill the state; and with `provider_state_unavailable` when the state is corrupt, unavailable or stays busy. Nothing is sent after these refusals. The coordination covers the processes of one machine and one user, so several machines that work on arXiv at the same time must send their requests from one machine.
+Respect each provider's pacing and retry deadline across queries. A provider
+cooldown supplies no new evidence or authority to repeat a request.
 
 ## Depth plan (`depth`)
 
@@ -3935,7 +3936,7 @@ also carry `stopping_criterion`.
 ```
 
 ```sh
-exactory-research depth --file depth.json --expected-revision REV --request-id depth-1
+exactory research depth --file depth.json --expected-revision REV --request-id depth-1
 ```
 
 The plan records its revision and the effective amounts of its profile, all
@@ -3973,7 +3974,7 @@ revision and request conflicts use the normal mutation errors.
 Run a local computation at any stage, including before a target or cycle exists:
 
 ```sh
-exactory-lab probe --id finite-check-1 --question "Does the finite example fit?" \
+exactory lab probe --id finite-check-1 --question "Does the finite example fit?" \
   --script check.py --input data.json --output-dir results --timeout 30
 ```
 
@@ -3983,7 +3984,7 @@ spawning the child process, runs the program under the configured timeout and
 stream limit, and commits `probe_artifact` and `probe` after execution. It
 requires an initialized workspace store, with no target, stage or readiness
 check. It runs in the nearest workspace that holds a research store: a study, or
-a problem record of `problem-init`, which has no `study.json`. `exactory-lab
+a problem record of `problem-init`, which has no `study.json`. `exactory lab
 probe` manages the `probe_intent`, `probe_launch`, `probe_artifact`, and `probe`
 records directly.
 
@@ -4007,7 +4008,7 @@ Question is nonempty text, `timeout_seconds` is finite and positive, and
 ordered `inputs` with `original_path`, `staged_name`, and `sha256`).
 
 A probe can also disclose a preplan run of a program that a later cycle plan may
-admit. Give `exactory-lab probe` the options `--cycle-id ID` and
+admit. Give `exactory lab probe` the options `--cycle-id ID` and
 `--program-path PATH` together (`invalid_input` with only one of them). `ID` is
 the id of the future `cycle`, and `PATH` is the canonical workspace-relative
 path of the program (`unsafe_path` otherwise). Repeat `--read-output PATH` for
@@ -4035,7 +4036,7 @@ refused with `preplan_cycle_frozen` both before staging and inside the
 serialized `probe.launch` transaction.
 
 ```sh
-exactory-lab probe --id completion-check-1 --question "Does the program run to completion?" \
+exactory lab probe --id completion-check-1 --question "Does the program run to completion?" \
   --script experiment/code/check.py --input experiment/data.json --timeout 60 \
   --cycle-id cycle-2 --program-path experiment/code/check.py
 ```
@@ -4239,11 +4240,8 @@ reason names by its id is bound as a supporting reading of the packet, unless
 it is already decisive (the
 minimum of version 2, under [Problem creation](#problem-creation)). A stored
 search cannot gain a disposition: record a new search that completes it (the
-next paragraph) and give the disposition there. `record-check` verifies that
-each stored entry names a response of its search, has an index inside that
-response, and holds the `row_digest` of the saved row at that index; it
-compares no other field. A failure is `invalid_search`, and the checked
-searches are listed under `search_row_dispositions`.
+next paragraph) and give the disposition there. Verify each entry against the
+response, row index and saved `row_digest` when checking search evidence.
 
 A search that completes earlier searches. Since 0.90.0 the payload of
 `search` can hold `completes: [{search_id, closed_gaps: [{text, how}]}]`.
@@ -4280,10 +4278,8 @@ searches that an openness minimum must bind are the material searches that no
 bound search completes, directly or through searches that each complete the
 next; a spec can still bind a completed search, which is then in the packet
 and is assessed as every bound search is. A capture that adds a filter
-asks another query, so it does not satisfy `queries`. `record-check` verifies
-that every stored entry names a stored search with that digest, lists the
-checked searches under `search_completions`, and fails with
-`search_completion_invalid` and the condition `search_digest` otherwise.
+asks another query, so it does not satisfy `queries`. Match each completion
+to the stored search and digest before relying on it.
 
 If both rounds were already recorded without completes, keep them unchanged. Record new searches using the retained captures and declare every material predecessor they replace. Bind those new searches in the minimum.
 
@@ -4453,41 +4449,59 @@ pending capture. Main-source promotion raises `invalid_bundle` or
 
 ## Actual execution
 
-`bind-run.script`, input paths, and ordinary output paths are relative to `experiment/`. Outputs `stdout` and `stderr` select the captured streams. Each declared output has `{id, requirement_id, path, media_type}`; output IDs and paths must be unique, and a result cannot overwrite an input. An output of a `result` requirement takes any media type: an assessment cites a text or JSON output through a span, text or JSON locator, and a figure, a PDF or another binary output through an artifact locator or a result PDF locator (see "Inputs and receipts"). An output of a `validation` requirement is cited through its text or JSON, so a new `bind-run` refuses a `validation` output unless its media type is `text/*`, `application/json` or a `+json` type; bind such a binary file to a `result` or `log` requirement instead. `bind-run` with the payload of a binding that an earlier release recorded returns that binding, and an artifact locator also cites a binary `result` output of such a binding. The admitted argv begins with a Python executable and the exact declared script. Local execution pins the resolved interpreter file, its bytes and the declared Python version in the binding's `runtime`. When `argv[0]` is a symbolic link, as a venv's `bin/python3` is, `runtime.path` keeps `argv[0]` and `runtime.resolved_path` names the file. The worker then starts that link, so the program keeps the venv's packages. A link that resolves to another file when the launcher claims the run stops the launch with `execution_runtime_changed`. If the interpreter changes after the claim, the worker refuses to start the program, and the launch returns `execution_recovery_required`. Record that run with `reconcile-run`, giving `resolution: "interrupted"` and a reason. For a regular file, `runtime.path` is its resolved path, as in earlier releases. A binding that exactory-client 0.47.0 or earlier recorded for a link keeps the resolved file as `runtime.path`. Its launch starts that file, without the venv's packages, and `bind-run` with the same payload returns that binding. `bind-run` and `exactory-lab run` must run under a Python that resolves to the same file as `argv[0]`; for a venv, start them as `VENV/bin/python3 "$(command -v exactory-research)" bind-run ...` and `VENV/bin/python3 "$(command -v exactory-lab)" run ...`. Other imported command histories are preserved without claiming this launcher observed them.
+`bind-run.script`, inputs and ordinary outputs resolve under `experiment/`.
+Use `stdout` and `stderr` for captured streams. Each declared output has
+`{id, requirement_id, path, media_type}`. IDs and paths must be unique. Never
+overwrite an input. Cite binary results with an artifact or PDF locator.
+Validation evidence must be text or JSON.
+
+The admitted workload's `argv` pins its Python interpreter and exact script.
+Keep the original interpreter path, resolved executable, version and bytes,
+including the environment selected by a virtual environment link. Changes
+to those identities block execution. Reconcile interrupted work with its
+original receipt. Invoke both Rust commands directly. Set `REV` to the
+current revision after binding.
 
 ```sh
-exactory-lab run code/program.py --admission run-1 --backend local --timeout 30 \
-  --expected-revision 42 --request-id actual-run-001
+exactory research bind-run --file binding.json --request-id bind-run-001
+exactory research status --summary
 ```
 
-Backend, timeout, and seed must match the binding and admission. A null seed needs its declared reason; a seed is passed as `EXACTORY_LAB_SEED`. The run's metric comes from three sources, subject to two JSON bounds. A line or file gives a metric only when its JSON is finite, nests at most 32 levels (the same depth as a command input; see "Inputs and receipts"), and holds no integer of more than 4300 digits so every supported Python reads the metric back from the store. For current v2 runs, when `metric_output` is configured (for example the first declared `application/json` or `+json` output of a `validation` requirement), the harness reads the metric exclusively from that declared `metric_output` file. When `metric_output` is omitted, the harness uses the last stdout JSON line with a finite numeric `metric`, falling back to `results/SCRIPT_STEM.json` inside the private working directory. Historical 0.95.0 recovery preserves the original 0.95.0 precedence (last stdout JSON line, then `results/SCRIPT_STEM.json`, then `metric_output`) and marks unanchored historical recoveries as `unverified_historical_recovery`. The process runs in a private copy of the pinned script and inputs. The launcher claims the admission once and rechecks current preparation before releasing its token. Before publishing its terminal outcome, the worker seals the presence or absence, SHA-256, and size of every declared output, both streams, and the fallback metric file. Reconciliation rejects changed, removed, or newly inserted bytes and saves the complete sealed inventory as immutable artifacts. Current author readiness checks the saved result, log, and metric against that original seal. `result.json` and `log.txt` under `intermediate/lab/runs/<admission id>/` are generated views of the summary and the log (see "Final and intermediate outputs"). `exactory-lab run` prints the observation summary JSON object directly (`admission_id`, `cycle_id`, `node`, `run_id`, `generation_id`, `ok`, `is_buggy`, `returncode`, `timed_out`, `duration_s`, `metric`, `missing_outputs`, `seed`, `log`, `log_artifact`, `stderr_tail`, `backend`, `program_sha256`, `timeout_seconds`, `scientific_validation`, and `status`), exiting zero when `ok` is true and non-zero otherwise. The `execution_id` and the full verified `outputs` map are stored on the committed `execution` record (and sealed in `terminal.json`), rather than printed in the observation summary. `exactory-research reconcile-run` returns the store mutation receipt JSON (`{revision, request_id, result}`), where `result` holds the reconciliation outcome (`status`, `execution_id`, `summary`, `terminal`, `evidence_standing`, `authenticated_completion`, or `prelaunch`). A retry of `exactory-lab run` with the original request ID replays the committed observation summary without re-executing the admission. A launch whose recording fails prints `{"error": ...}` on stderr and nothing on stdout.
+Use the revision returned above as `REV`.
+
+```sh
+exactory lab run code/program.py --admission run-1 --backend local --timeout 30 \
+  --expected-revision "$REV" --request-id actual-run-001
+```
+
+Backend, timeout, and seed must match the binding and admission. A null seed needs its declared reason; a seed is passed as `EXACTORY_LAB_SEED`. The run's metric comes from three sources, subject to two JSON bounds. A line or file gives a metric only when its JSON is finite, nests at most 32 levels (the same depth as a command input; see "Inputs and receipts"), and holds no integer of more than 4300 digits so every supported Python reads the metric back from the store. For current v2 runs, when `metric_output` is configured (for example the first declared `application/json` or `+json` output of a `validation` requirement), the harness reads the metric exclusively from that declared `metric_output` file. When `metric_output` is omitted, the harness uses the last stdout JSON line with a finite numeric `metric`, falling back to `results/SCRIPT_STEM.json` inside the private working directory. Historical 0.95.0 recovery preserves the original 0.95.0 precedence (last stdout JSON line, then `results/SCRIPT_STEM.json`, then `metric_output`) and marks unanchored historical recoveries as `unverified_historical_recovery`. The process runs in a private copy of the pinned script and inputs. The launcher claims the admission once and rechecks current preparation before releasing its token. Before publishing its terminal outcome, the worker seals the presence or absence, SHA-256, and size of every declared output, both streams, and the fallback metric file. Reconciliation rejects changed, removed, or newly inserted bytes and saves the complete sealed inventory as immutable artifacts. Current author readiness checks the saved result, log, and metric against that original seal. `result.json` and `log.txt` under `intermediate/lab/runs/<admission id>/` are generated views of the summary and the log (see "Final and intermediate outputs"). `exactory lab run` prints the observation summary JSON object directly (`admission_id`, `cycle_id`, `node`, `run_id`, `generation_id`, `ok`, `is_buggy`, `returncode`, `timed_out`, `duration_s`, `metric`, `missing_outputs`, `seed`, `log`, `log_artifact`, `stderr_tail`, `backend`, `program_sha256`, `timeout_seconds`, `scientific_validation`, and `status`), exiting zero when `ok` is true and non-zero otherwise. The `execution_id` and the full verified `outputs` map are stored on the committed `execution` record (and sealed in `terminal.json`), rather than printed in the observation summary. `exactory research reconcile-run` returns the store mutation receipt JSON (`{revision, request_id, result}`), where `result` holds the reconciliation outcome (`status`, `execution_id`, `summary`, `terminal`, `evidence_standing`, `authenticated_completion`, or `prelaunch`). A retry of `exactory lab run` with the original request ID replays the committed observation summary without re-executing the admission. A launch whose recording fails prints `{"error": ...}` on stderr and nothing on stdout.
 
 The metric bound does not apply to a run that exactory-client 0.47.0 or earlier claimed, so a metric that such a run recorded stays valid. The store bounds in "Inputs and receipts" still apply to each new record and result that holds such a metric. If the interpreter reads the metric, these operations fail with `invalid_input`:
 
-- `reconcile-run` of such a run without an observation, when the metric nests more than 98 levels. The observation holds the metric two levels deep. A retry of `exactory-lab run` with the original request ID reconciles the run and fails in the same way. If the run has no outcome yet, the first attempt of either kind records the outcome and changes the revision before it fails. Every other attempt changes nothing. After the error, the run has an outcome but no observation, so its strategy admits no further run (`execution_usage_reconciliation_required`).
-- A new `reconcile-run` request for such a run that an earlier release observed, when the metric nests more than 99 levels. The result of the request holds the metric one level deep. A retry of `exactory-lab run` with the original request ID fails in the same way if that launch stopped before it reconciled the run. Both change nothing.
+- `reconcile-run` of such a run without an observation, when the metric nests more than 98 levels. The observation holds the metric two levels deep. A retry of `exactory lab run` with the original request ID reconciles the run and fails in the same way. If the run has no outcome yet, the first attempt of either kind records the outcome and changes the revision before it fails. Every other attempt changes nothing. After the error, the run has an outcome but no observation, so its strategy admits no further run (`execution_usage_reconciliation_required`).
+- A new `reconcile-run` request for such a run that an earlier release observed, when the metric nests more than 99 levels. The result of the request holds the metric one level deep. A retry of `exactory lab run` with the original request ID fails in the same way if that launch stopped before it reconciled the run. Both change nothing.
 - `manuscript`, when the candidate's evidence includes a result of such a run whose metric nests more than 95 levels. The bundle holds the metric five levels deep. The failure changes nothing.
 
 An interpreter without a limit on integer string conversion reads a metric integer of any length. There, an integer of more than 4300 digits makes each of these operations fail the same way. A line or file that the interpreter cannot read, because of its limit on integer string conversion or its recursion limit, gives no metric.
 
 Under an interpreter without a limit on integer string conversion, such as Python 3.9.6, an earlier release accepted a seed of more than 4300 digits. The claim, the outcome and the observation of a run hold its seed, and so does the result of `reconcile-run`. These operations then fail with `invalid_input` and change nothing:
 
-- `exactory-lab run` of such a run that no launcher claimed. The next admission of its strategy then fails with `execution_pending`.
-- `reconcile-run` of such a run that an earlier release claimed but did not observe, and a retry of `exactory-lab run` with the original request ID. The next admission of its strategy then fails with `execution_pending`, or with `execution_usage_reconciliation_required` if an earlier release recorded the outcome.
-- A new `reconcile-run` request for such a run that an earlier release observed. A retry of `exactory-lab run` with the original request ID fails in the same way if that launch stopped before it reconciled the run.
+- `exactory lab run` of such a run that no launcher claimed. The next admission of its strategy then fails with `execution_pending`.
+- `reconcile-run` of such a run that an earlier release claimed but did not observe, and a retry of `exactory lab run` with the original request ID. The next admission of its strategy then fails with `execution_pending`, or with `execution_usage_reconciliation_required` if an earlier release recorded the outcome.
+- A new `reconcile-run` request for such a run that an earlier release observed. A retry of `exactory lab run` with the original request ID fails in the same way if that launch stopped before it reconciled the run.
 - `manuscript` of an otherwise ready study in which any cycle holds such an admission. The bundle holds the admissions of every cycle.
 
-For a local run, the launcher starts a worker process after the claim and waits until the worker reports that it is ready. The wait continues while the worker process is alive, for at most the binding's `timeout_seconds` plus 10 seconds. If the worker exits before it is ready, or is not ready in that time, the launch returns `execution_recovery_required` and the program does not run. If the worker process cannot start, for example at a limit on processes or open files, the launch also returns `execution_recovery_required`. In both cases no record released the program. The same `exactory-lab run` command with the same request ID then starts a worker for the claim, and the program runs. While a worker of the earlier launch is alive, that command can be refused with `execution_live`. If it is, run it again after that worker ends. To end the run instead, record it with `reconcile-run`, with `resolution: "interrupted"` and a reason. After the launcher releases its token to a ready worker, it waits for the worker to end for at most the binding's `timeout_seconds` plus 16 seconds. If the worker is still running then, the launch returns `execution_recovery_required` and the worker continues. After the worker ends, `reconcile-run` without a resolution records the run's outcome.
+For a local run, the launcher starts a worker process after the claim and waits until the worker reports that it is ready. The wait continues while the worker process is alive, for at most the binding's `timeout_seconds` plus 10 seconds. If the worker exits before it is ready, or is not ready in that time, the launch returns `execution_recovery_required` and the program does not run. If the worker process cannot start, for example at a limit on processes or open files, the launch also returns `execution_recovery_required`. In both cases no record released the program. The same `exactory lab run` command with the same request ID then starts a worker for the claim, and the program runs. While a worker of the earlier launch is alive, that command can be refused with `execution_live`. If it is, run it again after that worker ends. To end the run instead, record it with `reconcile-run`, with `resolution: "interrupted"` and a reason. After the launcher releases its token to a ready worker, it waits for the worker to end for at most the binding's `timeout_seconds` plus 16 seconds. If the worker is still running then, the launch returns `execution_recovery_required` and the worker continues. After the worker ends, `reconcile-run` without a resolution records the run's outcome.
 
 After the claim, the launcher writes four records of a local run. The first record releases the program. The other three follow the program: the outcome, the observation, and the receipt of the reconciliation. "Inputs and receipts" describes how these writes commit and wait. The launcher reconciles its own run without a revision.
 
-When the record that releases the program is still refused after the wait, `exactory-lab run` is refused with `store_busy`. The program did not run, and the admission keeps its claim. Before each attempt of that record, the launcher looks at the worker. If the worker ended, the launch stops without the record and returns `execution_recovery_required`. In both cases, the same command with the same request ID starts the program.
+When the record that releases the program is still refused after the wait, `exactory lab run` is refused with `store_busy`. The program did not run, and the admission keeps its claim. Before each attempt of that record, the launcher looks at the worker. If the worker ended, the launch stops without the record and returns `execution_recovery_required`. In both cases, the same command with the same request ID starts the program.
 
 The same request starts the program of a claimed local run that no record released and that has no outcome. The folder of the run must hold no stream and no terminal outcome, and no worker of the run must be alive. A request with another ID is refused with `execution_recovery_required`, as before.
 
 When a record after the program is still refused after the wait, the command is refused with `store_busy`. Nothing false is recorded. The terminal outcome, the streams and the outputs stay under `research/runs/`. `reconcile-run` for the admission, or the same command with the same request ID, then records the run without a second execution.
 
-`reconcile-run` writes the same three records. Before it writes a new observation, it compares `--expected-revision` with the revision of the store. When a record of a resolution (`interrupted` or `not_released`) is still refused after the wait, `reconcile-run` is refused with `store_busy`. `reconcile-run` for the same admission, with the same resolution and reason and with the current revision, then records the resolution. For a claimed local run that no record released, `reconcile-run` without a resolution is refused with `execution_recovery_required`. The message of that refusal names the `exactory-lab run` command that starts the program.
+`reconcile-run` writes the same three records. Before it writes a new observation, it compares `--expected-revision` with the revision of the store. When a record of a resolution (`interrupted` or `not_released`) is still refused after the wait, `reconcile-run` is refused with `store_busy`. `reconcile-run` for the same admission, with the same resolution and reason and with the current revision, then records the resolution. For a claimed local run that no record released, `reconcile-run` without a resolution is refused with `execution_recovery_required`. The message of that refusal names the `exactory lab run` command that starts the program.
 
 Each of these refusals holds `admission_id` and `request_id` in its details, except the refusal of a request with another ID. `request_id` is the request ID of the claim.
 
@@ -4499,7 +4513,7 @@ Known wall time is recorded for successful, failed, partial, and timed-out proce
 
 Older terminal records without a worker output seal cannot establish a new managed observation or current readiness. Already recorded historical receipts still replay. An explicit dead-owner recovery may retain partial bytes with a recovery seal, which is not a worker completion seal and supplies no completed-result authority. Do not create a replacement seal for old bytes whose original producer binding is unavailable.
 
-In the standalone Rust CLI (`0.95.1`), `exactory-lab run` executes local runs only (`--backend local`). New non-local launches are refused with `unsupported_local_backend`, while retries of already committed historical non-local receipts continue to replay their stored summary. Remote Colab worker polling runs via `exactory-lab colab-serve` (`--dir` or `EXACTORY_LAB_COLAB_DIR`, with `--once` or `--poll`).
+In the standalone Rust CLI (`0.95.1`), `exactory lab run` executes local runs only (`--backend local`). New non-local launches are refused with `unsupported_local_backend`, while retries of already committed historical non-local receipts continue to replay their stored summary. Remote Colab worker polling runs via `exactory lab colab-serve` (`--dir` or `EXACTORY_LAB_COLAB_DIR`, with `--once` or `--poll`).
 
 Protocol 2 Colab jobs write immutable `job.json` and `READY` digests with non-empty `admission_id`, publish `claims/{nonce}.json` before atomically publishing a fully written and synced `PROCESSED` marker bound to the verified `job_sha256` and unique `worker_nonce`, and require a matching `GO-{nonce}` release before reserving `_work/{job_id}/{nonce}` exclusively and atomically publishing `STARTED-{nonce}`. The worker inspects unclaimed `claims/` directories and validates existing `PROCESSED`, `claims/{nonce}.json`, and `STARTED-{nonce}` identities explicitly (classifying truncated, mismatched, corrupt, or orphaned markers as `operator_recovery_required` in `skipped_errors` and reporting consistent `active_reservations` independently of lexicographic job order), verifies `config.script` appears exactly once in `config.files`, rejects sealed artifact paths and staging/output collisions, seals all declared outputs and streams before publishing `manifest.json` and `DONE`, and refuses stale worker claims whose `job_sha256` does not match the current job digest.
 
@@ -4611,7 +4625,7 @@ have none of these fields and keep their results and digests.
 
 ## Assessing unfinished work
 
-`exactory-research example assess` prints a complete-case payload shape. Choose
+`exactory research example assess` prints a complete-case payload shape. Choose
 the values supported by the actual observations; its `achieved` and `complete`
 values are not defaults for a new assessment. Keep the full original objective,
 the assessed scope, every actual execution, and the remaining obligations.
@@ -4789,12 +4803,10 @@ independent readiness review remain required. A refresh never authorizes a run.
 
 ## Review, publication, and verification
 
-```sh
-exactory-research export --kind readiness
-exactory-research export --kind manuscript --destination /new/independent/manuscript
-```
-
-Delivery copies the actual candidate/source/program/output bytes and an `inputs.json` manifest into a new directory: `--destination`, or without it `intermediate/reviews/packets/<kind>-r<revision>/` under the workspace root, where `<revision>` is the store revision at the export and a numeric suffix is added when that directory exists. `--destination` stays free so that a reviewer can run outside the workspace. Each artifact is copied from a verified private copy, the manifest is written last, and the directory is renamed into place only when it is complete, so a failure leaves no partial delivery. One exception: an object that a completion check sealed (see "Exploratory computation") is not copied; the packet keeps its hash, size and media type, with `sealed_path` in place of `path`. The manifest is a neutral packet: no revision labels, request identities, launcher tokens, author names, assessment history, prior scores or verdicts. A readiness packet carries the candidate, branches, plans, assessments, checkpoints, sources and synthesis sections that the six checks need. A branch of `review_inputs.branches` whose plan disclosed runs also carries `program_probes`: for each disclosed run its `program`, `inputs`, `interpreter`, `context`, `program_run` (the observed times, output hashes and read status), `outputs`, `stdout`, `stderr`, `exit_status`, `elapsed_seconds`, a `statement` of whether the outputs were read, and `admitted_runs`, which lists each admission of the plan with its `program_sha256`, `earlier_version` (true when the hashes differ) and a unified `program_diff` of the two programs when both are UTF-8 text.
+Use `exactory research gate readiness` for the gate report and
+`exactory research export` to render workspace views. For an independent
+review supply the exact reviewed files and verify their digests. A view
+export alone cannot establish packet delivery.
 
 A manuscript packet carries the exact PDF, abstract, bibliography and optional source archive. It derives a separate claims file for the reviewer. This file contains current claims, with `revised` metadata and `superseded` entries omitted. The evidence map and its source/result closure contain only those current claims. The packet also carries the selected field standards. The derived claims file has its own content hash and exists only in the delivery directory. The original ledger and bundle digest remain unchanged. Give this directory to the separate reviewer. A digest list alone is insufficient. Export does not certify comprehension or independence.
 
@@ -4808,70 +4820,39 @@ A bundle that `manuscript` pins since 0.65.0 carries `review_inputs_artifact` an
 
 Under `lineage-v1` the manuscript gate also checks the pinned bibliography for every `lineage` and `classic` entry. It reads the same citation evidence as `citation_accounting`. A BibTeX entry cites the work when it carries the work's arXiv identifier in family form, its DOI or a DOI of a provider alias, as a whole identifier. A bibliography that cites one version cites the work. An entry also cites the work when its title field equals the work's title of two or more words; a one-word title is too common to stand as evidence. Another bibliography format cites the work when its text carries an identifier or contains the title. A work with no such evidence keeps `lineage_citation_missing` until the bibliography carries it. Since 0.43.0, a DOI that only starts another DOI is not evidence, and in a BibTeX bibliography a title inside a longer title is not evidence. The bibliography is read for citation evidence, not validated: undecodable bytes become replacement characters instead of a failure.
 
-`exactory-draft package --output PATH [--bundle ID_OR_DIGEST] [--include PATH ...]` writes a ZIP of the code, data and records behind a pinned manuscript, from one authenticated snapshot, and changes nothing in the store. It runs in any directory of the workspace. Without `--bundle` it reads the selected bundle; `--bundle` names any recorded bundle by its id or its digest (`publication_bundle_missing` otherwise). The archive holds `README.txt`, one sentence that names the manifests; `claims.json`, the pinned claim registry; `claim-evidence.json`, the pinned evidence map; `package.json`; `data/INDEX.json`; `runs/`; `data/`; and `managed-record/`. For each execution that the evidence map cites, `runs/run-<admission id>/` holds the admitted program at its bound script path and each admitted input at its bound path, at the version of that run, with empty `logs/`, `results/` and `plots/` directories. `package.json` lists the run with its `execution_id`, `cycle_id`, `origin`, `command`, `admission_id`, `directory`, `argv` (the runtime path, the script and the bound input paths), `runtime`, `script`, `inputs`, `declared_outputs` and `outputs`, each output with its member `archive`, `data/execution-<execution id>/output-<output id>.<suffix>`. Imported history keeps its recorded outputs with a null `admission_id`, `directory` and `argv`. Every other stored object that the evidence map or a record references, followed through JSON objects, is `data/objects/<sha256>`, and `data/INDEX.json` maps each object path under `research/sources/objects/` to its member. `managed-record/<kind>/<id>.json` holds every record of the kinds `cycle`, `cycle_plan`, `development_scope`, `strategy_account`, `execution_admission`, `execution_binding`, `execution_prelaunch`, `execution_claim`, `execution`, `execution_observation`, `execution_outcome`, `cycle_assessment`, `checkpoint`, `development_selection`, `bundle_selection`, `readiness_review`, `manuscript_review`, `manuscript_prediction`, `contribution_analysis`, `round_decision`, `round_review`, `source_deferral`, `workspace_decision`, `publication_bundle`, `publication_selection`, `local_artifact`, `gate_override` and `review_series_stop`, with the recorded values unchanged, and `package.json` maps each kind and id to its member. Each `--include PATH` adds a workspace file, or every regular file under a directory, at its own relative path and lists it under `supplements` with its `sha256` and `size`; a symlink or another special file is `unsafe_path`. `package.json` is `{schema: 1, revision, bundle: {id, digest}, runs, records, supplements}`. The result is `{revision, bundle_digest, runs, artifacts, members, mechanical_only: true, path, size}`. The command refuses, and leaves no file at the destination: `package_destination_exists` for an existing file or link at `--output`; `package_member_conflict` for a supplement named `package.json` or `data/INDEX.json`, under `runs/`, or at the name of an archive member or directory; `package_binding_missing` for a cited managed execution without its admission and binding; `execution_identity_mismatch` for a binding whose paths or inputs differ from the admission; `result_evidence_mismatch` for claim evidence that names no recorded output; `publication_claims_missing` for a bundle without the claims file or the evidence map; `artifact_corrupt` for a stored object whose bytes differ from its hash. Each member is written from a verified private copy of its object, and the archive is published at `--output` only when it is complete. The same snapshot and bundle give the same member names, bytes and order; the container bytes of an archive built again can differ from an earlier archive of the same content, so compare two archives by their members. Pass the file to `exactory-draft deposit --sources`; a managed deposit requires it to equal the `sources` file that the reviewed bundle pinned, inside the workspace (`publication_artifact_mismatch` otherwise, and the deposit takes the direct path).
+`exactory draft package --output PATH [--bundle ID_OR_DIGEST] [--include PATH ...]` writes a ZIP of the code, data and records behind a pinned manuscript, from one authenticated snapshot, and changes nothing in the store. It runs in any directory of the workspace. Without `--bundle` it reads the selected bundle; `--bundle` names any recorded bundle by its id or its digest (`publication_bundle_missing` otherwise). The archive holds `README.txt`, one sentence that names the manifests; `claims.json`, the pinned claim registry; `claim-evidence.json`, the pinned evidence map; `package.json`; `data/INDEX.json`; `runs/`; `data/`; and `managed-record/`. For each execution that the evidence map cites, `runs/run-<admission id>/` holds the admitted program at its bound script path and each admitted input at its bound path, at the version of that run, with empty `logs/`, `results/` and `plots/` directories. `package.json` lists the run with its `execution_id`, `cycle_id`, `origin`, `command`, `admission_id`, `directory`, `argv` (the runtime path, the script and the bound input paths), `runtime`, `script`, `inputs`, `declared_outputs` and `outputs`, each output with its member `archive`, `data/execution-<execution id>/output-<output id>.<suffix>`. Imported history keeps its recorded outputs with a null `admission_id`, `directory` and `argv`. Every other stored object that the evidence map or a record references, followed through JSON objects, is `data/objects/<sha256>`, and `data/INDEX.json` maps each object path under `research/sources/objects/` to its member. `managed-record/<kind>/<id>.json` holds every record of the kinds `cycle`, `cycle_plan`, `development_scope`, `strategy_account`, `execution_admission`, `execution_binding`, `execution_prelaunch`, `execution_claim`, `execution`, `execution_observation`, `execution_outcome`, `cycle_assessment`, `checkpoint`, `development_selection`, `bundle_selection`, `readiness_review`, `manuscript_review`, `manuscript_prediction`, `contribution_analysis`, `round_decision`, `round_review`, `source_deferral`, `workspace_decision`, `publication_bundle`, `publication_selection`, `local_artifact`, `gate_override` and `review_series_stop`, with the recorded values unchanged, and `package.json` maps each kind and id to its member. Each `--include PATH` adds a workspace file, or every regular file under a directory, at its own relative path and lists it under `supplements` with its `sha256` and `size`; a symlink or another special file is `unsafe_path`. `package.json` is `{schema: 1, revision, bundle: {id, digest}, runs, records, supplements}`. The result is `{revision, bundle_digest, runs, artifacts, members, mechanical_only: true, path, size}`. The command refuses, and leaves no file at the destination: `package_destination_exists` for an existing file or link at `--output`; `package_member_conflict` for a supplement named `package.json` or `data/INDEX.json`, under `runs/`, or at the name of an archive member or directory; `package_binding_missing` for a cited managed execution without its admission and binding; `execution_identity_mismatch` for a binding whose paths or inputs differ from the admission; `result_evidence_mismatch` for claim evidence that names no recorded output; `publication_claims_missing` for a bundle without the claims file or the evidence map; `artifact_corrupt` for a stored object whose bytes differ from its hash. Each member is written from a verified private copy of its object, and the archive is published at `--output` only when it is complete. The same snapshot and bundle give the same member names, bytes and order; the container bytes of an archive built again can differ from an earlier archive of the same content, so compare two archives by their members. Pass the file to `exactory draft deposit --sources`; a managed deposit requires it to equal the `sources` file that the reviewed bundle pinned, inside the workspace (`publication_artifact_mismatch` otherwise, and the deposit takes the direct path).
 
-After an automatic pass in the workspace, `exactory-draft deposit`, `exactory submit` and `exactory verify` first need the user's recorded instruction, on the managed path and on the direct path alike ([Public writes after an automatic pass](research-workflow.md#public-writes-after-an-automatic-pass)). The command checks the instruction before its managed checks run, `submit` and `verify` with their exact action and `deposit` with the gate or any action-scoped override, and each transport checks its exact action before the write. A refusal with `gate_override_public_write` ends the command. It is not a `Managed record skipped` case, and no direct write follows it. On a managed path that saved an intent, a refusal after a claimed step leaves no pending remote step: the intent keeps a `local_authority_refusal` observation, and the same command resumes it. Record the instruction with `gate-override` in that workspace, then run the command again. The paragraphs below describe the paths without an automatic pass.
+After an automatic pass in the workspace, `exactory draft deposit`, `exactory submit` and `exactory verify` first need the user's recorded instruction, on the managed path and on the direct path alike ([Public writes after an automatic pass](research-workflow.md#public-writes-after-an-automatic-pass)). The command checks the instruction before its managed checks run, `submit` and `verify` with their exact action and `deposit` with the gate or any action-scoped override, and each transport checks its exact action before the write. A refusal with `gate_override_public_write` ends the command. It is not a `Managed record skipped` case, and no direct write follows it. On a managed path that saved an intent, a refusal after a claimed step leaves no pending remote step: the intent keeps a `local_authority_refusal` observation, and the same command resumes it. Record the instruction with `gate-override` in that workspace, then run the command again. The paragraphs below describe the paths without an automatic pass.
 
-`exactory-draft deposit` runs from the root of a draft workspace, the directory that holds `.exactory/draft.json`, and its existing options remain available, including sandbox, production, source archive, publication confirmation, and new version. When the workspace's publication gate is ready, the round gate is ready, and the upload matches the exact reviewed bundle, the command saves a remote intent before external writes, freezes and verifies each file that it will send before its first remote write, and uploads those validated bytes as streams with their lengths; `exactory-draft reconcile INTENT_ID` reconciles an unknown outcome before continuing. Otherwise the command creates the record directly from the given files, writing `.exactory/deposit.json`. A store that refuses the managed record prints one line first, `Managed record skipped (<code>): <message>`, with ` Pending: <codes>.` appended when the refusal carries obligations. A workspace with no store, such as a draft workspace initialized before 0.38.0, takes the direct path with no line. A direct deposit prints `Deposition <id> is open on Zenodo: <url>` before the publish, so a lost publish response leaves a record to open rather than a deposit to repeat. In the two cases where the store keeps no record of the direct deposit, a store that refuses the write and a store file that does not open, the command writes `.exactory/deposit.json`, reports that it holds the only local copy, and exits nonzero after it prints the record. Production runs the offline citation check first; a failing check prints one `Citation report:` line and the deposit continues. Local and remote storage are not an atomic transaction.
+Use `exactory draft deposit` from the draft root with `--creator` and
+`--abstract-file` and the reviewed PDF and sources. A production publication
+needs explicit approval and `--confirm-publish`. Use `exactory submit --doi DOI`
+only when the reviewed submission is authorized.
 
-`exactory submit` records a submission receipt when the current published production record matches the reviewed bundle; the receipt keeps Zenodo's concrete record DOI distinct from the concept DOI the server may return, and `exactory reconcile INTENT_ID` continues a saved intent: it reads the task, and if the service shows no task of the record, it sends the request again. In any other directory or workspace the command posts the request directly; a store that refuses the receipt prints the same `Managed record skipped` line first, and a directory with no workspace, or a workspace with no store, posts with no line.
+Read the task with `exactory task IDENTIFIER` and independently verify the
+exact source, assessment and prior verdict. When authorized, submit with
+`exactory verify IDENTIFIER --file verdict.json`. Preserve the original
+outgoing bytes, revision evidence and any superseded verdict ID. The task
+lookup cannot bind a verdict or establish the exact paper body.
 
-`exactory verify IDENTIFIER --file verdict.json` sends the verdict from any directory. A verification workspace that acquired the exact body, prepared the `verification` profile, and bound the task and the verdict also records the verdict receipt:
-
-```sh
-exactory task IDENTIFIER --bind --expected-revision 42 --request-id bind-task-001
-exactory-research bind-verdict --file verdict-assessment.json \
-  --expected-revision 43 --request-id assess-verdict-001
-exactory verify IDENTIFIER --file original-verdict.json \
-  --expected-revision 44 --request-id send-verdict-001
-```
-
-UUID, DOI, and arXiv routes all fetch the task-only target. The server supplies source/version identity but no original-body SHA, so the exact body is bound to the separately acquired local source pin and full reading. The verdict's stance, rationale, and cohort impact prediction remain separate. `bind-verdict` references the exact original outgoing JSON, including an explicit `supersedesVerdictId` when revising. `exactory task --bind` and `exactory-research bind-verdict` fail before a write on a wrong task version, body, profile, or current preparation, so the workspace binds only what it assessed. `exactory verify` records the verdict receipt when the same checks pass on the fetched task, and otherwise posts the verdict directly, with the same `Managed record skipped` line when a store refuses the receipt. On both paths, the command sends only a verdict file that names the current verdict of the account. On the direct path, the current verdict is the one that the task shows. No other verdict content is requested by this flow.
-
-Under `sampled-v1` `bind-verdict` also checks the verdict body's prediction against the sample. The percentile and both band ends are integers from 1 to 100. It refuses with `prediction_mismatch` when the sample places no member, when the body states a percentile other than the sample estimate, when the body's band does not contain the sample band, or when more than 20 sampled members are unplaced and the body's band is no wider than the sample band. The refusal carries both the sample prediction and the claimed one.
-
-The task endpoint may reveal only an own-verdict ID after a lost POST response; it cannot establish the exact body that was accepted. While the task shows a newer verdict than its request supersedes, such an intent stays pending. `exactory verify` then sends nothing and is refused with `verdict_reconciliation_pending`. A verification-level owner serializes the complete verdict decision and write, including distinct assessment IDs. Other verification targets retain independent owners. Known-success receipts and explicitly bound revisions remain supported. A stale task response cannot erase a locally confirmed prior verdict or permit a revision that omits the latest known predecessor. The server's `requestedByViewer` means the request opener, not the paper author, and supplies no authorship proof.
-
-A managed deposit, submission or verdict first saves the intent of its remote operation. The save sends no request: each step of the operation starts after a check of its own. Without `--expected-revision`, `exactory submit`, `exactory verify` and `exactory-draft deposit` save the intent while other commands commit. This save waits for a busy store, and for a change of the saved intents of the same request, with the wait that "Inputs and receipts" describes. When the store still refuses it after that wait, the command is refused with `store_busy`. No request was then sent. Run the same command again. With `--expected-revision`, each of the three commands saves the intent only at that revision. A store at another revision then refuses the command with `stale_revision`.
-
-A managed deposit, submission or verdict writes the records of its remote intent as "Inputs and receipts" describes. One write is an exception: the start of a step that follows a check. Before each step of a deposit, the command checks the manuscript and the reviews. Before the request of a submission, the command checks the published record. Such a step starts only at the revision of its check.
-
-When another command commits between the check and the start of the step, the command is refused with `stale_revision`. When the store is busy at that moment, the command is refused with `store_busy`. Both messages say that no request of the step was sent. The same command then checks again and continues from the confirmed steps. The step of a verdict has no such check, and its start takes the wait.
-
-When the store still refuses the answer of a step after the wait, the command is refused with `store_busy`. The request was then sent once, and the service answered. `details.intent_id` names the intent, and the intent keeps the step as pending. `details.response` holds the members of the answer that the step needs, and never the whole answer:
-
-- A step of a deposit: `id`, `record_id`, `conceptrecid`, `state`, `submitted`, `doi`, `conceptdoi`, `links.html`, `links.record_html` and `metadata.prereserve_doi.doi`. An upload: `key`, `checksum` and `size`. The preview: `id`.
-- A submission: `id`, `status`, `doi`, `webUrl`, `createdAt`, `supersedes` and `supersededBy`.
-- A verdict: `id`, `status`, `stance`, `supersedesVerdictId` and `createdAt`.
-
-For a deposit, `exactory-draft reconcile INTENT_ID` reads the deposition and records the step. For a submission, `exactory reconcile INTENT_ID` reads the task and records the step. For a verdict, `exactory reconcile INTENT_ID --verdict-id ID` records the step, where `ID` is the `id` in `details.response`. That command first checks that the task shows this verdict as the current verdict of the account. While a step is pending, `exactory submit` and `exactory verify` read the task before they send a request. The next six paragraphs give the cases.
-
-When no record holds the answer of a step of a verdict or of a submission, the step stays pending. The causes are: the store refused the record of the answer, the response was lost, the request did not arrive, or the server refused the request. `exactory verify`, `exactory submit` and `exactory reconcile` then read the task before they send a request.
-
-For a verdict, the task gives `viewerVerdictId`, the current verdict of the account on the verification. The server accepts only a verdict file that names that verdict in `supersedesVerdictId`. A first verdict names none. With a pending step, the command reads the task again after it takes the verification-level owner, and that read decides. When the task still shows the verdict that the pending request supersedes, the server holds no verdict from that request. The command then clears the claim and sends the verdict once on the managed path. It records the answer and the receipt.
-
-When the task shows a newer verdict, the command sends nothing and is refused with `verdict_reconciliation_pending`. `details.intent_id` names the intent, `details.verificationId` the verification, and `details.viewerVerdictId` the newer verdict. The task cannot show which body that verdict has, so the intent stays pending. When that verdict is the verdict of the file, `exactory reconcile INTENT_ID --verdict-id ID` records the step and the receipt and sends no request. The intent then holds the observation `reported_answer`, because the caller gave the ID. A pending step stops only its own request. Another verdict file for the same verification takes its usual path.
-
-On the direct path, `exactory verify` makes the same comparison before its POST. When the verdict file does not name the verdict that the task shows, the command sends nothing and is refused with `verdict_revision_required`. The verdict that the task shows can be the verdict of this file, sent by an earlier run. Compare it with the file on the page of the verification first. A file that sets `supersedesVerdictId` to that verdict files the same content a second time, as a revision.
-
-For a submission, a task of the record settles the pending step. The command records the step from the task and writes the receipt. When the service shows no task of the record, the command clears the claim and sends the request again on the managed path. No task means that the request did not arrive, that the paper is not ingested, or that the ingest gave up on the paper. The server keeps one open verification for a paper, so it answers a repeat with the open request. After an ingest that gave up, the repeat opens a new request. The command records the answer. Until the paper is ingested, the command is then refused with `verification_ingest_pending`. A later run reads the task and writes the receipt. `--managed-only` does not change these steps.
-
-A later `exactory submit` of the same record continues a pending submission with its saved request, or returns the receipt of a complete one. When the command names the record with other `--challenge` or `--math-problem` values than the saved request, its managed check is refused with `submission_declarations_mismatch`. `details.intent_id` names the saved intent, and `details.request` holds its request. Without `--managed-only`, the command then sends its own request directly, after the `Managed record skipped` line, and the saved intent keeps its state.
-
-A read of the service can settle a pending step. When the store still refuses that record after the wait, the command sent no write to the service. The same command then reads the service again. When the receipt is still refused after the wait, every step is confirmed in the intent. The same command then records the receipt and sends no step a second time.
-
-The record that a direct deposit writes at its end takes the same wait. After that wait, the command reports that the store did not take the record.
+**Compatibility with older remote intents.** The Rust CLI has no draft
+reconciliation or research verdict-binding command. The top-level
+`exactory reconcile` reports a legacy notice. An uncertain response needs
+independent reconciliation before any retry. Inspect the remote state and
+keep original receipts. Do not infer success or repeat the write. For a
+pending math deposit see [Attach a recorded problem deposit](#attach-a-recorded-problem-deposit).
 
 ### Deposit for a math problem
 
-`exactory-draft deposit --math-problem <problem-id>` deposits a write-up for a problem.
+`exactory draft deposit --creator NAME --abstract-file FILE --pdf PDF --math-problem ID`
+deposits a write-up for a problem.
 The command checks that the problem stands before the first Zenodo write.
 The metadata includes `related_identifiers` with `identifier: "<EXACTORY_API_URL>/math/<problem-id>"` and `relation: "references"`.
 A published production record attaches to the problem as a related paper.
 Sandbox records stay unattached.
 A production publish needs the user's approval and `--confirm-publish`, because a published DOI is permanent.
 
-`exactory submit --math-problem <problem-id>` puts the paper among the problem's linked papers, marked "declared at submission".
+`exactory submit --doi DOI --math-problem ID` links a submitted paper to the problem.
 Submission does not change the problem's status.
 
 Before the publish request, the command writes `.exactory/problem-deposit.json` in the workspace root.
@@ -4889,7 +4870,7 @@ The deposit message includes:
 It also gives the settled-journal removal rule below. Do not retry the removed link.
 
 If attachment fails for another reason after publication, the record stays published and the journal keeps the pending attachment.
-The command prints: `Resolve that cause. Then run exactory-draft attach-problem. It attaches the recorded record and publishes nothing.`
+The command prints: `Resolve that cause. Then run exactory draft attach-problem. It attaches the recorded record and publishes nothing.`
 A publishing deposit for the same problem also retries that attachment and publishes nothing new.
 It uses the recorded record even if the manuscript changed.
 A publishing deposit for another problem stops until the attachment succeeds or the user discards its journal.
@@ -4914,13 +4895,14 @@ The attachment uses the recorded application origin.
 If `EXACTORY_API_URL` names another origin, the command stops before attachment and leaves the journal intact.
 If the recorded origin is yours, set `EXACTORY_API_URL` to it before retrying.
 Run one `deposit`, `attach-problem`, or `reconcile` at a time in a workspace.
-An overlap stops with `remote_operation_owned` and sends nothing:
-`Another exactory-draft run owns the deposits of this workspace. Wait for that run to end. Then run this command again.`
+If another process owns the workspace deposits, the command stops with
+`remote_operation_owned` before sending anything. Wait for that operation
+to finish and retry.
 
 #### Read back a direct deposit before a new version
 
 The deposit command settles an unsettled problem journal before direct-deposit recovery.
-If the run reaches the direct-deposit path, `exactory-draft deposit --new-version` reads `.exactory/deposit.json` before its first request.
+If the run reaches the direct-deposit path, `exactory draft deposit --new-version` reads `.exactory/deposit.json` before its first request.
 If that record has no DOI, it reads the recorded deposition back from Zenodo first.
 
 | Read-back state | What the command does |
@@ -4950,7 +4932,7 @@ Read the named record and its Zenodo state before retrying.
 
 ### Attach a recorded problem deposit
 
-Run `exactory-draft attach-problem` from the workspace root after an attachment failure or a lost publish response.
+Run `exactory draft attach-problem` from the workspace root after an attachment failure or a lost publish response.
 It reads `.exactory/problem-deposit.json` for the problem and operation, regardless of the current manuscript.
 It never publishes.
 If the journal is absent, it stops with:
@@ -4965,11 +4947,11 @@ If the journal is absent, it stops with:
 | Settled managed operation with no published record | Report that there is nothing to attach. Change nothing. |
 
 If a direct deposition reads back unpublished, the command stops with:
-`Deposition <id> is not published. Run exactory-draft deposit to publish it. That command publishes this deposition and creates no other.`
+`Deposition <id> is not published. Run exactory draft deposit to publish it. That command publishes this deposition and creates no other.`
 On the managed path, that stop is `publication_unconfirmed`:
-`The record of this deposit is not published. Run exactory-draft deposit to finish it.`
+`The record of this deposit is not published. Run exactory draft deposit to finish it.`
 If a managed operation never sent its publish request, `attach-problem` stops with:
-`The recorded deposit never sent its publish request, so there is no record to attach. Run exactory-draft deposit to deposit the paper.`
+`The recorded deposit never sent its publish request, so there is no record to attach. Run exactory draft deposit to deposit the paper.`
 The next deposit run releases that unclaimed journal before it starts a new deposit.
 For a claimed publication, it keeps the operation bound to its recorded deposition.
 
@@ -4981,6 +4963,543 @@ The link cannot be attached again. Nothing changed.
 After it reconciles the journal's operation, a pending attachment still needs `attach-problem`.
 Never publish the paper a second time by another route.
 
+## Math workspaces and search
+
+Use [the solver workflow](../skills/math-solver/SKILL.md) for native stages
+and [the controller contract](../skills/math-solver/SEARCH.md) for managed
+JSON schemas. Put `--workspace-root` (alias `--workspace`) and `--attack-root`
+before the math subcommand. The workspace defaults to the current directory.
+
+### Stage 0 resume
+
+Check the candidate runtime before switching a wrapper or PATH.
+
+```sh
+command -v exactory
+exactory --version
+exactory math skill-dir
+```
+
+Let `W` be the math workspace, `A` the attack root (default `attack` relative
+to `W`), and `S` the selected slug. Inspect the physical root and confirm the
+record exists. A default budget or an entry in `.exactory/math-search.json`
+alone cannot establish that. Check the objective identity, contract digest
+and node membership against `<attack-root>/.search/tree.json` when present.
+
+| Record | How to resume |
+|---|---|
+| Native-only | `A/S/problem.json` and native history exist without a controller. Inspect the local files and commands below. Skip controller queries. |
+| Managed | The tree replays and contains the selected node. Read the controller views below, then inspect the admitted slug. |
+| Unmanaged neighbor | A valid tree exists but excludes this native history. Inspect it separately. Only an explicitly reviewed `search adopt` can import it. |
+| Damaged or incomplete | An expected tree or record is missing, unsafe, corrupt, mismatched or fails replay. Stop and report the failure. Never fall back to native-only work. |
+
+For a confirmed native directory, inspect the original statement, stage, walk,
+spent and remaining moves, failed approaches, costs, tasks, studies, parent and
+children, deterministic results, units and any `units/FINISHED.json`.
+
+```sh
+exactory math --workspace-root "$W" --attack-root "$A" status "$S"
+exactory math --workspace-root "$W" --attack-root "$A" budget "$S"
+exactory math --workspace-root "$W" --attack-root "$A" task list "$S"
+exactory math --workspace-root "$W" --attack-root "$A" check-problem "$S"
+```
+
+For a managed record, compare objective IDs and revisions across these reads.
+Repeat the reads if the revision changed.
+
+```sh
+exactory math --workspace-root "$W" --attack-root "$A" search status --json
+exactory math --workspace-root "$W" --attack-root "$A" search next --json
+exactory math --workspace-root "$W" --attack-root "$A" search strategy-context --json
+```
+
+Independently, run `exactory research record-check --workspace W` **only for
+an associated shared store**. Substitute its actual workspace if different.
+Require exit 0 and `ready: true`. The command replays the existing v2 store
+and verifies referenced artifacts. It reports `revision`, `checked_records`,
+`checked_artifacts` and `issues`. It never clones the workspace, replays math
+controllers or reports `runtime` or `steps`. A missing expected store, command
+error or false readiness blocks activation. Use `exactory research status
+--workspace W --summary` and `exactory research next --workspace W --summary`
+for shared work only.
+
+Report what stands and what remains open. Keep files, costs, dependencies and
+the original runtime selection intact on failure. During inspection never
+initialize, reconcile, refresh, render, re-admit or migrate history. Native
+history alone carries no managed review standing. Switch versions only after
+all applicable checks pass and start a fresh session to load the hooks.
+
+### Public search commands in v0.95.3
+
+```text
+exactory math [--workspace-root DIR] [--attack-root DIR] search COMMAND [TARGET]
+    [--spec FILE | --file FILE] [--expected-revision N] [--request-id ID]
+    [--json] [--check]
+```
+
+Run `exactory math search help` or `exactory math search help COMMAND` to
+check the installed version. The 36 operations below exclude help. Supply
+a JSON file path to `--spec` (alias `--file`). Use the flat public fields,
+without wrapping a contract, proposal, review or checkpoint in an event.
+Brackets mark optional positional targets. A read requires no request ID,
+revision or `--check`. `--json` gives compact output.
+
+For writes supply a unique nonempty `--request-id ID` and the current
+`--expected-revision N`. Fresh scientific mutations require both. Older
+operations may accept an omitted revision. Reuse the original request ID
+only for the identical request. Changed input conflicts. An identical retry
+returns the committed receipt before checking for a consumed instruction.
+
+| Command and target | Spec or purpose | Mode | `--check` |
+|---|---|---|---|
+| `init` | Flat schema-1 Contract with original claim, root, policy, limits and deliverables | Write | No |
+| `status` | Objective, revision, accounts, node budgets, pending checkpoint IDs and review standings | Read | No |
+| `guard-status` | Minimal controller identity and revision for hooks | Read | No |
+| `next` | Current `action` and applicable targets | Read | No |
+| `strategy-context` | Evidence, plans, eligibility, priorities and assessment freshness | Read | No |
+| `review-packet [TARGET]` | Stored proposal or checkpoint by ID, closure without ID, or prospective subject via `--spec FILE` alone | Read | No |
+| `propose` | Flat schema-3 Proposal with `slug`, `logical_parent`, task, studies, limits, account, computation, foundation and applicable inputs | Write | No |
+| `review` | Flat `target_id`, `kind`, `decision`, `reviewer` and applicable findings, objections and workspace | Write | No |
+| `admit PROPOSAL` | No spec needed. Recheck approvals, studies and account | Write | No |
+| `begin NODE` | `{strategy, entry, pass, trigger_features, step_cites}` | Write | No |
+| `run NODE` | Metered `command`, `certificate` or `lean` run spec | Write | No |
+| `reconcile` | No spec needed. Recover original effects and validate finish receipts | Write | Yes |
+| `interpret RUN` | Terminal result and computation digests, outcome or reason, classification, root decision, remaining obligations and next action | Write | Yes |
+| `checkpoint [NODE]` | Flat checkpoint. Supply NODE for journal origins only | Write | No |
+| `accept CHECKPOINT` | `{classification, outcome, standard, dependency_ids}` with applicable workspace or legacy locator | Write | No |
+| `invalidate [ACCEPTANCE]` | Invalidate transitive support by ID or `acceptance_id`. Without an ID recompute proof status | Write | No |
+| `refresh` | `{node_ids}` with 1 to 256 distinct admitted node IDs | Write | No |
+| `retreat NODE` | Fired retreat criterion and supporting Retreat fields, excluding node ID | Write | Yes |
+| `replan` | Route orders, accepted progress IDs, reason, optional obligation orders, deferrals and `literature_pivot_check` | Write | No |
+| `reassess` | `{assessment, review}` for the current strategy context | Write | No |
+| `amend-computation NODE` | `{proposal_digest, computation, review, inputs}` for an admitted schema-1 finite proposal | Write | No |
+| `amend-foundation NODE` | `{subject, review, inputs}` selecting a new pinned foundation | Write | No |
+| `adopt` | `{mappings, inputs}` for 1 to 64 reviewed historical imports | Write | No |
+| `focus` | `{session_id, focus_request_id}` with host-qualified session | Write | No |
+| `pause` | Optional `reason`. Preserve outstanding work | Write | Yes |
+| `resume` | `{objective_id, message_id, session_id, instruction, provenance}` | Write | No |
+| `side-interval NODE` | `{max_moves, message_id, instruction, provenance}` for an admitted standalone node | Write | Yes |
+| `set-aside CHECKPOINT` | `{objective_id, message_id, session_id, instruction, provenance}` | Write | Yes |
+| `end-objective` | `{objective_id, message_id, session_id, instruction, provenance}` | Write | Yes |
+| `hook-stop` | Host Stop accounting with delivery, session, turn and `stop_hook_active` metadata | Write | No |
+| `handoff` | `{title, claim, proof_status, handoff_path, scope, caveats}` and applicable parent, checkpoint, verification, review or deposit details | Write | Yes |
+| `audit` | Inspect controller and evidence. Check `ok` and `findings` | Read | No |
+| `render` | No spec. Publish generated views | Write | Yes |
+| `complete` | `deliverables`, applicable `acceptance_ids` and workspace after closure review | Write | No |
+| `deliver-attempt` | Destination `workspace` or global `--workspace-root`, optional `authoring_provenance` | Write | No |
+| `deliver-closure` | Destination `workspace` or global `--workspace-root` for a completed objective | Write | No |
+
+Only `pause`, `side-interval`, `retreat`, `interpret`, `render`, `reconcile`,
+`set-aside`, `end-objective` and `handoff` support `--check`. Use the same
+target, spec and request flags as for a write. Validation creates no lock
+file, event, content, view, reservation or process. A later write validates
+again. Other commands reject the flag before opening the controller or loading
+evidence. For `status`, `guard-status`, `next` and `strategy-context` the flag
+is invalid. A refused check gives no information about the payload.
+
+```sh
+exactory math --attack-root attack search status --json
+exactory math --attack-root attack search next --json
+exactory math search review-packet proposal-000001 --json
+exactory math search review-packet --json
+exactory math search review-packet --spec prospective.json --json
+exactory math search reconcile --check --expected-revision "$REV" --request-id reconcile-1 --json
+```
+
+The three packet examples export a stored proposal, objective closure and
+prospective subject respectively. Export alone grants no approval. For a
+stored target, submit the bound decision with `search review`. For a
+prospective assessment or amendment, include its verified review in that
+operation's spec.
+For local move limits use `exactory math budget SLUG`. Inspect managed accounts
+with `search status`.
+
+### Planning, studies and moves
+
+`exactory math check-problem SLUG` validates the claim, quadruple, 15 textual
+shape fields and `known` array. Explicit `"unknown"` is valid for unsettled
+features. `exactory math plan SLUG` also checks the catalogue answers.
+
+Use one of the two `preconditions.json` encodings below. These fragments
+illustrate the same answer. Complete the record for **all 15 strategies** and
+every numbered question, including optional questions.
+
+```json
+{
+  "prove-the-barrier-first": {
+    "verdict": "yes",
+    "answers": [{"question": 1, "answer": "yes", "cites": "shape.known_bounds"}]
+  }
+}
+```
+
+```json
+{
+  "strategies": [{
+    "name": "prove-the-barrier-first",
+    "verdict": "yes",
+    "answers": [{"question": 1, "answer": "yes", "cites": "shape.known_bounds"}]
+  }]
+}
+```
+
+The map uses the strategy name as key. The array uses a `name` in each record.
+Keep one encoding per document. Use unique keys, names and question numbers.
+Cite the question's declared `from` path in the current `problem.json`. A
+required `no` takes precedence, then a required `unknown`, otherwise the verdict
+is `yes`. Optional answers never change it. Preserve historical noted refusals
+and native failure records. `fail SLUG STRATEGY` preserves the encoding and
+answers, records `note` and `failed_after_move`, and regenerates openings.
+
+Built-in openings carry `name`, `strategy`, `component`, `verdict`, `entries`
+and `costs` from the catalogue, ordered by `yes`, then `unknown`, then name.
+Run `exactory math rank SLUG` with `ranking.json` containing `order`, one row
+per opening with `strategy`, `reason` and nonempty `cites`. Cite actual problem
+paths or a declared `cost:<name>`. A built-in opening may narrow allowed entries.
+A custom pair needs an explicit declaration.
+
+Planning needs no local `study/problem.md`. Proposal and admission verify
+immutable nonempty problem, novelty and strategy study bytes against their
+digests. `begin NODE` requires the selected method study, matching claim,
+current plan and settled trigger paths. `run NODE` rechecks admission, study
+evidence, assessment, foundation, dependencies and inputs before launch.
+
+The local limit is **8 moves per pass, 3 passes, 24 moves total**.
+Read `exactory math budget SLUG` before spending. `current_pass` is the pass
+for the **next** move. For ordinary histories with `N < 24`, use
+`1 + floor(N / 8)` and `moves_in_pass = N % 8`. At 24, report pass 3 full.
+
+| Moves used | Current pass | Moves in pass | Next move if otherwise eligible |
+|---:|---:|---:|---:|
+| 0 | 1 | 0 | 1 |
+| 8 | 2 | 0 | 9 |
+| 16 | 3 | 0 | 17 |
+| 21 | 3 | 5 | 22 |
+| 24 | 3 | 8 | null |
+
+`moves_remaining` is `max(0, 24 - N)`. `next_move: null` means no move may be
+spent even if a physical allowance remains. Honor valid early transitions in
+old history and forfeit unused slots. Count inconsistent labels by effective
+slots from the first mismatch. For example, 21 rows all marked pass 1 leave
+move 22 in pass 3. New moves must use the exact projected number and pass.
+
+Compatibility diagnostics include `legacy_pass_mismatch`,
+`historical_entry_unknown` and `historical_trigger_missing`. Count valid old
+moves and preserve unfamiliar strategy names, entries and triggers. Never
+guess replacements or rewrite history. Append preserves the entire original
+`journal.jsonl` byte prefix, including CRLF, blank lines and key order. Add a
+separator newline only when needed and encode only the new row with its
+derived `problem_digest`. Diagnostics stay in the response. Malformed JSON,
+invalid UTF-8 or ambiguous numbering require investigation.
+
+Historical problem digests retain their original encoding. Preserve the
+distinction between sorted, compact JSON with ASCII escapes and a hash of
+the original file bytes. For a stale plan, update the affected preconditions
+and run `plan` again while preserving the journal, walk and failure history.
+
+Inspect `cashout_due` and every entry in `cashout_triggers`.
+
+| Trigger | Condition |
+|---|---|
+| `move_closed` | The journal contains a closing move. |
+| `move_hard_cap` | At least 24 moves are recorded. |
+| `pass_budget_exhausted` | All eight effective slots in pass 3 are spent. |
+| `consecutive_failures` | Three consecutive failure signals fired since the last valid reset, even across passes. |
+| `zero_openings` | A completed plan has an empty openings array. |
+
+`fail` ends a strategy and resets only the failure window. A repeated failure
+cannot reset it again. No reset refunds moves or overrides closure or exhaustion.
+A trigger blocks further journal entries. Inventory creation or a valid finish
+ends local research. Preserve over-cap histories and report invalid finish
+receipts. Managed nodes also need sufficient current account and objective
+allowances. A smaller account limit calls for a resource or retreat decision.
+
+On managed nodes, `begin` reserves a move under the current account and
+objective once. Match the exact strategy, entry, pass, walk, triggers and
+citations in `exactory math journal add SLUG --json '<move>'`. Acknowledgment
+converts the reservation to usage without a second charge. Reconcile an
+interruption against the original before or after digest. Never infer a
+receipt from a line count. Use `refresh` for named observations after recovery.
+
+### Managed execution and review
+
+Use schema-3 proposals. Analytical proofs use `computation: null`.
+Finite decisions, finite proofs and counterexample searches require a
+schema-1 computation contract with a bounded domain, reviewed basis,
+preflight and verification plan. Bind at least two distinct outcomes and
+next actions, necessity and a stopping condition. Only a historical
+schema-1 finite proposal permits a one-time `amend-computation`. Preserve
+its task, claim, scope, limits and account. `adopt` records reviewed
+snapshots and known usage, preserves native files and keeps unknown usage
+unknown. Import alone grants no run allowance or acceptance.
+
+A `command` or `certificate` run reserves one command unit. A `lean` run
+reserves two under one deadline. Freeze the complete inputs and independently
+review verifier inputs. Reconcile original receipts without relaunching.
+Charge indeterminate attempts in full. For each terminal computation, submit
+one immutable `interpret RUN` with matching digests and exactly one outcome
+or inconclusive reason. Failed or inconclusive work cannot support theorem
+candidacy. See [run specs](../skills/math-solver/SEARCH.md#metered-execution-and-native-integration)
+and [interpretation](../skills/math-solver/SEARCH.md#computation-admission-and-mandatory-interpretation).
+
+`strategy-context` exposes evidence, retained failures, residual obligations,
+priorities, current plan digests and eligibility. When reassessment is due,
+classify each live strategy once, address all failures, order continuing
+strategies and bind their plans. Give hypotheses or explain their absence.
+Use `exactory math search review-packet --spec FILE --json` for a prospective
+`{kind, subject, claim_digest, reviewer, inputs}` with optional `openness`.
+For reassessment use `kind: "result"`, the exact assessment without its review
+and the original claim digest. Obtain independent approval and submit
+`reassess` against the unchanged context. It resets no counters.
+See [review delivery](../skills/math-solver/SEARCH.md#observed-native-review-delivery).
+
+### Scheduled work and scoped controls
+
+Use the top-level `action` in `exactory math search next --json`.
+`status` exposes pending checkpoint IDs. `guard-status` is a minimal identity
+check. SessionStart and Stop follow the same priority as `next`.
+
+1. Honor `ended`, `paused`, `blocked`, `handoff` or `resolved`. Wait for an
+   owned workload at `execution_pending`.
+2. Resolve pending native effects, `reconcile_move` or `reconcile_run` against
+   original receipts. Handle `interpret_run` for the identified run and node.
+3. For `prepare_result`, follow the named checkpoint and node through
+   `verification`, `snapshot` or `acceptance`. Match the producer, reservation,
+   journal prefix, run and input snapshot. A typical response includes
+   `{"action":"prepare_result","checkpoint_id":"checkpoint-000002","node_id":"node-000001","step":"acceptance"}`.
+4. Handle `finalize_root` and eligible allocated standalone work. Outstanding
+   standalone nodes must finish or retreat before completion.
+5. At `local_cashout`, read `node_id`, `slug`, `step` and `local` (stage,
+   budget, walk, moves, failed and closing moves, costs and counts). Complete
+   `consolidation` for a closing move, then `inventory`. After inventory, handle
+   `unit_checks`, `draft`, `evaluation`, `finish` or `handoff`. Reconcile a
+   valid local finish awaiting acknowledgment. See [Stage 7](../skills/math-solver/SKILL.md#stage-7-cash-out).
+6. At `reassess_strategies` bind the current context digest and previous
+   assessment. At `execute_node` use the eligible node and reviewed strategy
+   within its local and managed budgets. Follow prerequisites, alternatives,
+   `retreat` or `replan` when needed.
+
+For mandatory acceptance consider eligible non-hypothesis checkpoints,
+excluding active acceptances and active set-asides by **exact checkpoint ID**
+within this objective. A set-aside leaves verification, snapshot, journal
+and interpretation duties intact. Use the latest review decision per
+checkpoint. A revision can name `supersedes_checkpoint_id` for the same
+owner, origin, claim, obligation and outcome. Prefer an actionable revised
+result over its predecessor awaiting revision. Equal move numbers or hashes
+never merge records. Stable IDs break remaining ties.
+
+Compatibility with v1/v2 preserves original events and Stop decisions on
+replay. Project only unambiguous historical targeted dispositions into current
+scheduling, even if old records lack provenance. Report ambiguous targets and
+never infer wider scope or authentication.
+
+Use the following closed control specs. Put the target on the command
+line and omit `action` from the file. The message must explicitly authorize
+the requested action.
+
+| Command | Exact spec fields |
+|---|---|
+| `set-aside CHECKPOINT` | `objective_id`, `message_id`, `session_id`, `instruction`, `provenance` |
+| `end-objective` | `objective_id`, `message_id`, `session_id`, `instruction`, `provenance` |
+| `resume` | `objective_id`, `message_id`, `session_id`, `instruction`, `provenance` |
+| `side-interval NODE` | `max_moves`, `message_id`, `instruction`, `provenance` |
+
+Preserve the exact `instruction` including whitespace, up to 64 KiB of UTF-8.
+Use `{"source":"reported_by_agent"}` for an agent report. Only an authenticating
+host or operator may use `{"source":"host","actor_id":"…","attestation_id":"…"}`
+or the same fields with `source: "operator"`. A label alone proves no identity.
+The `provenance` exception applies only to these four controls. Never submit
+derived scientific provenance, attestations or verification receipts.
+Use a fresh action label for each separately authorized instruction.
+Reusing a consumed identity across these controls fails.
+
+`resume` clears an authorized pause and rearms continuation and replanning
+without resetting accounts. `side-interval` binds a standalone node's current
+account to the cumulative starting usage and an exclusive end at start plus
+`max_moves` (1 to 24, within remaining capacity). A four-move interval expires
+after its fourth charged move. Allocation itself spends nothing, releases no
+active node and creates no account. It requires current reassessment before
+research. Never reactivate a retreated or exhausted node.
+
+Use `focus` with `session_id` and `focus_request_id`. The host supplies
+`hook-stop` metadata such as `delivery_id`, `session_id`, `turn_id` and
+`stop_hook_active`. Neither focus nor Stop grants a new instruction.
+
+`set-aside` affects only one unaccepted checkpoint. Another result from the
+same move stays eligible. A later ordinary acceptance records
+`ended_by_acceptance_id`. Invalidation restores mandatory acceptance and
+another set-aside needs new authority. `end-objective` is terminal without
+proof closure. A pause survives status reads and session restart.
+
+### Stage 7 inventory and native units
+
+On `local_cashout` with `step: "inventory"` run `exactory math stall SLUG`.
+Without a trigger it returns `cashout_not_due` and writes nothing.
+The [full inventory format](../skills/math-solver/SKILL.md#stage-7-cash-out)
+places the generated section of `units/INVENTORY.md` between
+`<!-- exactory:inventory:v1 begin -->` and `<!-- exactory:inventory:v1 end -->`.
+It shows stage, triggers, move and pass counts, walk, full journal SHA-256,
+failed and closing moves, a per-cost count of paying moves and chronological
+tables by contiguous strategy run. Each row lists move, pass, entry, action,
+output, steps, costs paid, failure and closure flags. Empty histories show
+`No journal moves`. Preserve authored candidate and evidence notes and the
+used-probe table (`id`, `question`, `elapsed_seconds`). Regeneration preserves
+their bytes and refuses ambiguous markers. Inventory advances to Stage 8.
+
+From the workspace root, with `attack/root/units/1/unit.json` as follows,
+run `exactory math check-unit root 1`. This example assumes the cited files
+exist and move 1 paid no costs.
+
+```json
+{
+  "statement": "Every object in the stated class satisfies the improved bound.",
+  "form": "quantitative-improvement",
+  "evidence": ["units/1/proof.md", "proof/appendix.md"],
+  "novelty": "See study/problem.md and the comparison in novelty.md.",
+  "moves": [1],
+  "costs": []
+}
+```
+
+`evidence` must be an array of nonempty strings relative to
+`<attack-root>/<slug>/`. Reject absolute paths, traversal, symlinks, special
+files and missing files. Use `deterministic/step-1` for a step, never its
+nested result filename. A non-passing step restricts the unit form to
+`counterexample-or-computational-evidence`. Compatibility allows an empty array
+with no proof-content assurance. `costs` is the sorted unique union of the
+cited moves' payments.
+
+The command prints and writes `units/1/check-unit.json`. `unit_sha256` hashes
+the exact metadata bytes. `evidence_manifest` lists `{path, sha256, size_bytes}`
+for each resolved file, deduplicated and sorted by path. Steps include
+`result.json` and any `inspection.log` and `verification-receipt.json`.
+`evidence_sha256` hashes the canonical manifest JSON without a trailing newline.
+A legacy metadata-only stamp leaves proof freshness unknown. Only a successful
+explicit recheck upgrades it. Missing half of the new fields is invalid.
+
+On `stale_unit_metadata` or `stale_unit_evidence`, inspect the changes and
+re-run `check-unit`. Always recheck after metadata or evidence changes before
+writing a draft or evaluation in a separate edit. Finish, reconciliation and
+attempt delivery revalidate the applicable live files. A finish receipt records
+an outcome and unit numbers. A later recheck can change the evidence identity.
+A local check cannot close a managed objective.
+
+### Native evidence and Markdown audit
+
+```sh
+exactory math --workspace-root . --attack-root attack audit --slug root \
+  --markdown attack/SEARCH_TREE.md --index work/COMPILATION.md --json
+exactory math audit --slug root --source attack/root/units/1/proof.md work/original.md \
+  --expect attack/root/units/1/proof.md "$SHA256" --human
+```
+
+Supply an independent lowercase SHA-256 in `SHA256`. Repeat `--slug` to select
+subtrees, or omit it for all native attacks. Repeat `--markdown` (alias `--index`)
+to include authored indexes. Each `--source` pairs listed evidence with an
+original for byte comparison. Each `--expect` pairs evidence with a reference
+digest. All these file arguments are workspace-relative. Markdown links resolve
+from the containing document. The audit checks local targets without fetching
+external links or crawling arbitrary documents.
+
+The command `exactory math audit` validates native hierarchy, journal counts,
+finish coverage, descendants, units, evidence, typed paths and local links.
+A controller is optional. The workspace confines the attack root and all
+paths. Unsafe links, symlinks, special files, internal metadata and escapes
+are refused. The command has **zero writes**, including locks, activity logs,
+temporary files, caches, receipts and updater state. It starts no subprocess,
+interpreter or verification job. Interpreter and shell guards are unchanged.
+There is no `--check`, repair or output-file mode.
+
+Output defaults to pretty JSON. Choose either `--json` for compact JSON or
+`--human` for a readable table and full hashes. The schema-1 report contains
+`schema_version`, `command: "math audit"`, `read_only: true`, `ok`, `complete`,
+`scope`, `summary`, `attacks`, `markdown`, `links` and `findings`. Inspect both
+`ok` and `complete`. A per-file `evidence_sha256` here is the raw file digest.
+Legacy `digest_state: "not_recorded"` supplies no historical proof comparison.
+Count link occurrences separately from unique targets.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Complete audit without errors. An unfinished attack alone can be informational. |
+| 1 | Integrity finding, missing requested record, unsafe path, incomplete inspection or operational failure. |
+| 2 | Invalid syntax, slug or option value. |
+
+Recoverable findings appear on stdout. Fatal failures use stderr.
+`exactory math search audit --json` separately inspects the managed record,
+including acceptance evidence. Both audits are read-only.
+
+### Analytical evidence
+
+Use [the flat analytical checkpoint](../skills/math-solver/SEARCH.md#analytical-checkpoints-and-acceptance)
+with an acknowledged producer and exact journal prefix. `analytical_artifacts`
+is a nonempty array of `AnalyticalArtifactRef` values. Each local
+`{path, size, sha256}` triple resolves relative to the owning node. Cover the raw `evidence_digests` one-to-one. Keep these distinct
+from CAS `ArtifactRef` values, unit manifests and deterministic step pointers.
+Reject mixed evidence, ambiguous aliases and caller-supplied candidates or
+verification receipts. The controller derives `result_candidate`.
+
+`exactory math search review-packet CHECKPOINT --json` rechecks evidence and
+returns `packet`, `packet_sha256`, `checkpoint_sha256`, `subject_envelope`
+and separate `analytical_evidence` attachments with `path`, `size`, `sha256`,
+`encoding` and `data`. Deliver the exact verified proof bytes to the blind
+reviewer. Exclude the operator summary and producer context. After independent
+approval a matching `accept CHECKPOINT` spec for an obstruction is
+
+```json
+{"classification":"analytical","outcome":"obstruction","standard":"reviewed","dependency_ids":[]}
+```
+
+Acceptance revalidates the latest approval, claim, dependency closure, policy
+and proof bytes. It records `verified_analytical_evidence` with
+`schema_version`, `checkpoint_sha256`, `claim_identity` and `entries`.
+The obstruction leaves the root open. Recheck contributing evidence during
+audit, completion and delivery. Preserve existing review standing.
+
+For a reviewed legacy v2 digest-only analytical candidate without explicit
+step pointers, `accept` may include `analytical_artifacts` as a locator for
+the exact original digests. Preserve claim, outcome, dependencies, approval
+and packet identity. Never guess filenames, reclassify deterministic failures
+or upgrade v1 evidence lacking a reviewed candidate without a fresh checkpoint.
+
+### Generated lineage
+
+Treat `SEARCH_TREE.md` and generated lineage as views of the committed
+revision. `exactory math search render --expected-revision N --request-id ID`
+creates a missing node `LINEAGE.md` without replacing a concurrent creation.
+It may refresh a generated file only when prior ownership and its digest
+match. Preserve authored, unknown or edited `LINEAGE.md` byte-for-byte.
+Publish separate lineage at `.search/views/lineage/<node-id>.md` in that case.
+A filename or heading cannot establish ownership. Unsafe ancestors,
+symlinks and special files block publication.
+
+Follow the link from `SEARCH_TREE.md` to the actual destination. The view
+manifest records the destination, digest, objective, node and revision.
+An identical render retry can recover interrupted publication. Never repair
+a view by copying over authored work. Render does not confer proof credit.
+
+### Read-only archive inspection
+
+The only archive exception is one simple command using a positively resolved,
+trusted system `tar`. Use literal operands with ordinary quoting.
+
+```text
+tar -tf ARCHIVE [MEMBER]
+tar -xOf ARCHIVE MEMBER
+```
+
+The first lists entries. The second streams one member to stdout. `ARCHIVE`
+must be a local regular file outside managed roots, protected and verifier
+state and generated views, passing lexical and resolved path checks. `MEMBER`
+is a literal relative archive name, never a live path. Refuse traversal,
+option-like members, expansion, remote or stdin archives, special files and
+symlink escapes.
+
+No pipes, grouping, chaining, redirects, substitutions, heredocs, globbing,
+environment overrides, extra options, filesystem extraction or mutation are
+allowed. Registry and integrity checks still apply. Untrusted resolution,
+malformed discovery or fallback mode gives no archive exception. Interpreter,
+zsh qualifier and protected-path guards remain unchanged.
+
 ## Native math preparation
 
 Math-solver is an orchestration over shared tools. Its gates preserve the contract,
@@ -4990,7 +5509,7 @@ A user-specified proposition has no value gate; problem value belongs to
 
 New native proposals use schema version 3 with the existing computation field.
 For `role: "research"`, common preparation is optional and `foundation: null` is
-valid. In the proposal delivery (`{proposal, inputs}`), optionally include
+valid. In the flat proposal, optionally include
 `review_workspace: "."` or a canonical ancestor such as `".."`. The first proposal
 without a foundation records that stable common review-store association as an
 append-only event; omitted workspace defaults to the existing foundation ancestor
@@ -5002,17 +5521,20 @@ Historical work and external checkpoints without a foundation record the default
 `.` on the first fresh scientific mutation, including reviewed adoption and native plan or launch
 intents. Read-only status and packet export remain free of native events.
 
-To include an optional research foundation, or supply the required verification
-foundation, export current complete common preparation before independent review:
+To inspect common preparation use
+`exactory research foundation --workspace /study --profile research` or
+the applicable verification profile. This report does not export a native
+foundation. The Rust view export has no native packet mode. Supply a verified
+foundation and exact inputs when required. If missing, keep verification
+pending. Never manufacture a snapshot from a readiness report.
 
-```sh
-exactory-research export --workspace /study --kind native --attack-root /study/attack \
-  --destination /study/attack/research/native-inputs/review-001
-```
-
-The manifest returns `foundation` and native `inputs`. Add both to the proposal's existing reviewed delivery. The reference contains `schema_version`, `workspace`, `profile`, `revision`, `snapshot_digest`, `preparation_digest`, and `claim_binding`. Its workspace is `.` or an ancestor expressed with `..`; the delivery remains inside the attack root. The immutable native store imports the snapshot blob and actual source artifacts. Research validates the recorded snapshot and preparation digests, exact pinned sources, original-objective correspondence and observed review provenance without rerunning the historical preparation evaluator or requiring equality with current common preparation. Changed common preparation alone requires no research amendment; corrupted pinned bytes still refuse fresh work. Verification retains the current preparation checks and requires a reviewed amendment when those dependencies change.
-
-Common author preparation can be retained for native research and an author's verification of the same full objective. The optional common research export still evaluates common preparation, including its Grand Challenge condition; research can use `foundation: null` instead. Verification using a research-profile foundation retains that profile's current preparation audit, including this condition, as required by its unchanged contract. Common external verification preparation supports only native `role: "verification"` and has no Grand Challenge condition. The latter additionally exports `--claim-binding binding.json` with this exact reviewed correspondence:
+A foundation reference holds `schema_version`, `workspace`, `profile`,
+`revision`, `snapshot_digest`, `preparation_digest` and `claim_binding`.
+Pin the snapshot and source artifacts. Research checks the original objective,
+preparation and source integrity. A change to current preparation alone needs
+no amendment for research. Verification requires current preparation and
+exact correspondence with its target. For an external source retain the
+following reviewed claim binding.
 
 ```json
 {
@@ -5050,9 +5572,10 @@ date is `YYYY-MM-DD`, and coverage and reason are nonempty text. Every decisive
 prior or settling source must be fully read; an unavailable decisive source stays
 a gap and keeps the finding unresolved. Material new settling evidence must be
 recorded as a native checkpoint with exact source/search/read artifacts and
-reassessed in a new observed final review that includes them. `accept` may set `claims_openness: true`, requiring
-`supported_open`; otherwise it defaults to false and `unresolved` may approve proof
-support without claiming openness. For every math-solver objective, including a
+reassessed in a new observed final review that includes them. The controller
+derives `claims_openness` at acceptance. Only `supported_open` sets it to true.
+An `unresolved` finding may support proof without a claim of openness.
+For every math-solver objective, including a
 request to prove or disprove, unresolved keeps the openness milestone and root
 closure pending. Fresh `complete` requires a version 2 closure subject and result
 review with `supported_open` or `already_solved`. A prior observed packet omitting
@@ -5127,7 +5650,7 @@ on `closure_review_standing` (validated closures report
 `store_validated_at_admission_store_unavailable`, while historical pre-0.95.2
 closures lacking an admission validation receipt report
 `unvalidated_historical_minimum`). Calling `exactory math search review-packet`
-with no positional target exports the objective closure review packet with
+with neither positional target nor spec exports the objective closure review packet with
 `target_id` and `subject_envelope.target_id` normalized to `objective_id`.
 
 `exactory math search status` reports `review_standings` (counts across
@@ -5164,7 +5687,7 @@ canonical binding or reading leaves `openness_reading_gap`.
 A new native checkpoint after version 2 closure reopens final openness and root
 closure review, retaining accepted proofs and the earlier closure record.
 
-Exploratory `exactory-lab probe` runs in the common workspace under the common budget
+Exploratory `exactory lab probe` runs in the common workspace under the common budget
 and exploratory provenance, outside managed math execution, with no native credit.
 Any computation whose result a recorded strategy decision, proof, finite check,
 counterexample or acceptance relies on requires native admission, accounts,
@@ -5256,16 +5779,16 @@ since 0.73.0, and is checked, not refused.
 | `problem-openness` | `{assignment_id}` | Records `problem_openness/<id>` from the observed native result review. Every supplied minimum must pass the shared closed-schema validation. `supported_open` advances the claim; `unresolved` records the gap without an evidence audit; `already_solved` redirects to the settling result and blocks posting as open. |
 | `problem-value` | `{id, statement_id, accounts, motivation, changes_if_resolved, current_state}` | `problem_value/<id>` holds the accounts of the statement and three ordered paragraph arrays. Each paragraph is `{text, evidence}` with the optional `field_fact`, and its nonempty evidence cites entries of the accounts. `accounts` is required (`problem_accounts_required` otherwise). Since 0.91.6 a new value record also holds the part `places` of the accounts (`problem_places_required` otherwise) and the paragraph array `changes_if_resolved` (`problem_changes_if_resolved_required` otherwise), the public section "What a resolution would change". The record adds `recorded_revision`, the dates that the harness derives and, since 0.91.2, `accounts_version: 2`, which a payload cannot set. [The accounts of a value record](#the-accounts-of-a-value-record) gives the parts, the rules, the derived parts and the refusals. A value record that an earlier release recorded has no accounts, or has accounts without `places` and no `changes_if_resolved`, and keeps its contract. Since 0.89.2 the response of a new `problem-value` carries `size_report`; [Imported forming history](#imported-forming-history) gives its scope and its fields (the size report). The stored receipt holds none. |
 | `problem-citation-metadata` | `{id, version_id, title, authors, year, evidence}` | Appends `problem_citation_metadata/<id>`, adding `provenance` and `recorded_revision`, for an existing `url:` work with no DOI and no arXiv identity among its id, its aliases and its metadata (`problem_citation_work_ineligible` otherwise) that a valid full reading of this store covers (`problem_value_reading_missing` otherwise). `title` is nonblank text, `authors` is a nonempty ordered array of nonblank names, and `year`, optional, is four ASCII digits; a record without a year is cited without one, with no fallback to the work's year. Since 0.93.0 the command first composes the citation text as a post will carry it: the names joined by a comma and a space, then the title, then the year, the three parts joined by a period and a space. That text must be plain text that a post takes (`problem_citation_text_character` otherwise) and have 10 to 1,000 UTF-16 units after its ends are trimmed (`problem_citation_text_length` otherwise; the table of codes, below). The command is taken for a `url:` work alone. The citation of a work with a DOI or an arXiv identity is composed from its registry record or its work record (The registry text of a citation, below), and the command refuses such a work with `problem_citation_work_ineligible`. `evidence` is `{title: span, authors: [span, ...], year: span}`: one span for the title, one span per author in the same order, and a year span exactly when `year` is given. A span is `{kind, source_id, sha256, start, end}`. `kind` is `fulltext`, the extracted text of a `fulltext` capture of this exact version, or `response`, the captured response of a `source` record; `source_id` names that source record; `sha256` is the hash of the retained object, the `text.sha256` of the capture or the `response.sha256` of the source record; `start` and `end` are zero-based UTF-8 byte offsets into that object, end exclusive, with `0 <= start < end <= size`. The selected bytes must equal the UTF-8 encoding of the field value exactly (`problem_citation_span_mismatch` otherwise): no JSON escape is decoded, no whitespace is normalized and no fragments are combined, so a line-wrapped title in a PDF text needs another retained capture that holds the clean title. An offset inside a multibyte character, or an object that is not valid UTF-8, is `invalid_input`. Every object is resolved through the stored records and the artifact store, never through a caller path: an absent source record is `unknown_source`; a source whose response is not a complete capture, or a capture that is not available and extracted, is `source_pending`; a `sha256` that is not the response of that source, a full text that no capture of this version with that source holds, or a retained object that is missing is `problem_citation_evidence_unbound`; retained bytes that fail their integrity check are `artifact_corrupt`. The record keeps the resolved provenance of every span: the source record's identity fields and digest, the response hash and, for a full text, the capture digest with the text and original hashes. The latest record for a version by `(recorded_revision, id)` is selected and revalidated at every projection. A correction is a new id with the complete replacement payload; a changed payload under an existing id is `record_conflict`. The selected record supplies the citation text alone; the locator does not change. |
-| `problem-citation-locator` | `{id, version_id, reading_id, original_sha256, url, source_id}` | Appends `citation_locator/<id>`, adding `reading_digest`, `source_digest` and `recorded_revision`: the HTTPS location of the exact original that an existing reading read. It supplies the locator of a read work that has no DOI, no arXiv id and no bundle HTTPS URL, for example a manuscript PDF in a GitHub repository, after those three in the locator order of `export --kind problem` (below); the citation text does not change. Every field is nonblank text. Since 0.93.0 a nonblank `url` first meets the field rule that the post applies to a locator, and a `url` that fails it is refused with the code of the post: `problem_citation_locator_character` for a character that a post does not take, `problem_citation_locator_length` for more than 500 UTF-16 units, and `problem_citation_locator_format` for a text that is no DOI, no arXiv id and no `https` URL, for example `http://example.org/file.pdf` or `https://` (the table of codes, below). A payload that passes this rule and fails any of these conditions is refused with `problem_citation_locator_unbound`: `url` is an absolute `https` URL with a host, without a user name, a password, a fragment, whitespace or the port 0; `reading_id` names a reading of `version_id`; the bundle of that reading has `original_sha256`; `source_id` names a `source` record with this exact `url`, status `captured`, a complete response and a verified origin, whose response has the hash `original_sha256`; for a `url:` work, the text after `url:` equals `url`; a full-text capture of the work names this source and this original. The reading itself must still be valid (its own codes). Retained bytes that fail their integrity check are `artifact_corrupt`. The reading, its bundle and the work stay unchanged, and no new reading is needed. The latest record of a reading by `(recorded_revision, id)` is selected and revalidated at every projection; a selected record whose reading or source record changed after it was made is refused with `problem_citation_locator_unbound`. A correction is a new id; a changed payload under an existing id is `record_conflict`. |
+| `problem-citation-locator` | `{id, version_id, reading_id, original_sha256, url, source_id}` | Appends `citation_locator/<id>`, adding `reading_digest`, `source_digest` and `recorded_revision`: the HTTPS location of the exact original that an existing reading read. It supplies the locator of a read work that has no DOI, no arXiv id and no bundle HTTPS URL, for example a manuscript PDF in a GitHub repository, after those three in the locator order of `exactory problem export --kind problem` (below); the citation text does not change. Every field is nonblank text. Since 0.93.0 a nonblank `url` first meets the field rule that the post applies to a locator, and a `url` that fails it is refused with the code of the post: `problem_citation_locator_character` for a character that a post does not take, `problem_citation_locator_length` for more than 500 UTF-16 units, and `problem_citation_locator_format` for a text that is no DOI, no arXiv id and no `https` URL, for example `http://example.org/file.pdf` or `https://` (the table of codes, below). A payload that passes this rule and fails any of these conditions is refused with `problem_citation_locator_unbound`: `url` is an absolute `https` URL with a host, without a user name, a password, a fragment, whitespace or the port 0; `reading_id` names a reading of `version_id`; the bundle of that reading has `original_sha256`; `source_id` names a `source` record with this exact `url`, status `captured`, a complete response and a verified origin, whose response has the hash `original_sha256`; for a `url:` work, the text after `url:` equals `url`; a full-text capture of the work names this source and this original. The reading itself must still be valid (its own codes). Retained bytes that fail their integrity check are `artifact_corrupt`. The reading, its bundle and the work stay unchanged, and no new reading is needed. The latest record of a reading by `(recorded_revision, id)` is selected and revalidated at every projection; a selected record whose reading or source record changed after it was made is refused with `problem_citation_locator_unbound`. A correction is a new id; a changed payload under an existing id is `record_conflict`. |
 | `problem-assessment` | `{id, statement_id, grades, items, primary}` | `problem_assessment/<id>` binds the rubric self-assessment to the current statement, adding `recorded_revision`. Each item has evidence and a note; `primary` names its significance ground and criterion. |
 | `problem-formal-check` | `{evidence: {execution_id, output_id}, native_closure_digest}` | `problem_formal_check/<id>` binds a requested support check to an authenticated native completion in this store. Invalid bindings return `problem_formal_check_unbound`. |
 | `problem-decision` | `{id, action, review_ids, bar_review_ids, reason}` | `problem_decision/<id>` binds the current evidence digest. Action is `post`, `revise` or `withdraw`; `post` requires the minimum and observed review coverage, otherwise `problem_minimum_unmet`. The other actions record the reason. Since 0.85.0 a `withdraw` decision also records what it withdraws: `statement_id`, the current statement or null, and `candidate_ids`, the candidate of that statement, or, while no statement is current, the candidates that the current slate selects, or an empty list. The report of an exploration reads these fields. A `withdraw` decision of an earlier release has neither field and keeps its bytes. |
 | `problem-posted` | `{problem_id, export_directory}` | Rebuilds the approved export and compares every file byte for byte before recording `problem_post/<id>`. A changed file, even with a changed manifest hash, returns `problem_export_mismatch`. It requires the approved exact export. |
-| `gate-override` | `{id, gate, instruction, reason, stop_code?, transition?: {from, to}, public_action?}` | Records `gate_override/<id>`: the user's instruction that passes one gate, with that gate's unmet obligations at the recording revision ([Stops and overrides](research-workflow.md#stops-and-overrides)). `gate` is a name that `gate` accepts (`gate_override_gate` otherwise). `instruction` is the path, relative to the workspace root and under `context/` without `.` or `..` parts, of a regular UTF-8 file that holds the user's own words: not a link, not empty, at most 64 KiB (`gate_override_instruction` otherwise). The record keeps its `path`, its `text` and its stored `artifact`. `reason` and `stop_code` are nonempty text. `transition` names one stage move of a study: `from` is the current stage and `to` the same or a later stage (`gate_override_transition` otherwise, also in a record without a study). `exactory-lab state set` then permits exactly that move. The store does not expire a recorded move; whether the user's words cover a later pass of it is decided by those words, not by the store. `public_action` is the exact `METHOD /path` of one public write of `exactory` or of Zenodo, the URL path without the origin, for example `POST /api/v1/reports` or `POST /api/deposit/depositions`: `POST`, `PUT`, `PATCH` or `DELETE`, one space and a path that starts with `/`, on one line (`gate_override_invalid` otherwise). The record keeps it, and `status` and `next` show it. The transports read it only after an automatic pass: an override with `public_action` covers that one write and none of the other writes of its gate, and an override without it covers the writes of its gate ([Public writes after an automatic pass](research-workflow.md#public-writes-after-an-automatic-pass)). With `gate` `post` the record binds the current statement as `statement_id` and `statement_digest`, the digest of the statement text and the resolution criteria (`problem_statement_missing` without a statement), and `export --kind problem-override` reads it. The record adds `authority: "user"`, `evidence: "reported_by_agent"`, `obligations: [{code, explanation}]` from the gate report, with the gate's own error as the one obligation when that report fails, and `recorded_revision`. No gate reads the record: every `gate` action, `manuscript`, `problem-posted` and the managed deposit report as before, and no review, score, acceptance or decision record is created. An id recorded with another payload is refused with `gate_override_conflict`; the same request replays its receipt. Supports `--check`. When the store refuses with `corrupt_state` or `storage_io`, the command without `--check` appends the override to `.exactory/unrecorded-overrides.jsonl` and returns `{recorded: false, path}` (`gate_override_storage` when the log cannot be written). That entry holds the instruction text and its SHA-256 and no obligations; it permits no move and is not imported into the store later. See Stops and overrides for the status views, the exports and the publication disclosure. |
-| `gate-auto-pass` | `{stop_id}` | Records `gate_override/automatic:<digest>`, the automatic pass of a harness-defect stop that `review-series` recorded, and moves the study from `experiment` to `write` in the same mutation ([The automatic pass](research-workflow.md#the-automatic-pass)). `stop_id` is the id of a `review_series_stop` record, from the last line of `review-series`. The payload has no other field (`gate_override_invalid` otherwise): the command takes no gate, class, reason, scope or transition from the caller. `exactory-research example gate-auto-pass` prints the shape. The conditions of the pass, the code of each refusal and its next action are in [The automatic pass](research-workflow.md#the-automatic-pass); this row states what the command writes. Before the commit it writes `.exactory/automatic-passes/<digest>.json` with `recorded: false` (`gate_override_report` with `report_path` when it cannot; nothing is recorded then). The mutation `research.gate_auto_pass` appends the record with `authority: "harness"`, `evidence: "recorded_stop"`, `gate`, `transition`, `stop_id`, `stop_code`, `cited_stops`, `obligations: [{code, explanation}]`, `target_digest`, `recorded_revision`, `report_path` and `report_artifact`, and sets the study's `stage` to `write`, its `status` to `in_progress` and its `waiting` to null; the move records the draft workspace as `exactory-lab state set` does. After the commit it writes the report with `recorded: true` and renders the views (`gate_override_report` with `override_id` when that fails: the pass is recorded, and the same request restores them). A store refusal after the pending report leaves that file, and the error carries its `report_path`. The same request replays its receipt. A store that holds the record needs plugin 0.81.0 or later ([The automatic pass](research-workflow.md#the-automatic-pass)). No gate reads the record, and the stage check ignores it, so `exactory-lab state set` gains no move from it. No review, score, acceptance, decision, publication receipt or problem post is created. Supports `--check`, which runs every check on the snapshot and writes no report and no record. After the pass, every public write needs the user's recorded instruction ([Public writes after an automatic pass](research-workflow.md#public-writes-after-an-automatic-pass)). |
+| `gate-override` | `{id, gate, instruction, reason, stop_code?, transition?: {from, to}, public_action?}` | Records `gate_override/<id>`: the user's instruction that passes one gate, with that gate's unmet obligations at the recording revision ([Stops and overrides](research-workflow.md#stops-and-overrides)). `gate` is a name that `gate` accepts (`gate_override_gate` otherwise). `instruction` is the path, relative to the workspace root and under `context/` without `.` or `..` parts, of a regular UTF-8 file that holds the user's own words: not a link, not empty, at most 64 KiB (`gate_override_instruction` otherwise). The record keeps its `path`, its `text` and its stored `artifact`. `reason` and `stop_code` are nonempty text. `transition` names one stage move of a study: `from` is the current stage and `to` the same or a later stage (`gate_override_transition` otherwise, also in a record without a study). `exactory lab state set` then permits exactly that move. The store does not expire a recorded move; whether the user's words cover a later pass of it is decided by those words, not by the store. `public_action` is the exact `METHOD /path` of one public write of `exactory` or of Zenodo, the URL path without the origin, for example `POST /api/v1/reports` or `POST /api/deposit/depositions`: `POST`, `PUT`, `PATCH` or `DELETE`, one space and a path that starts with `/`, on one line (`gate_override_invalid` otherwise). The record keeps it, and `status` and `next` show it. The transports read it only after an automatic pass: an override with `public_action` covers that one write and none of the other writes of its gate, and an override without it covers the writes of its gate ([Public writes after an automatic pass](research-workflow.md#public-writes-after-an-automatic-pass)). With `gate` `post` the record binds the current statement as `statement_id` and `statement_digest`, the digest of the statement text and the resolution criteria (`problem_statement_missing` without a statement), and `exactory problem export --kind problem-override` reads it. The record adds `authority: "user"`, `evidence: "reported_by_agent"`, `obligations: [{code, explanation}]` from the gate report, with the gate's own error as the one obligation when that report fails, and `recorded_revision`. No gate reads the record: every `gate` action, `manuscript`, `problem-posted` and the managed deposit report as before, and no review, score, acceptance or decision record is created. An id recorded with another payload is refused with `gate_override_conflict`; the same request replays its receipt. Supports `--check`. When the store refuses with `corrupt_state` or `storage_io`, the command without `--check` appends the override to `.exactory/unrecorded-overrides.jsonl` and returns `{recorded: false, path}` (`gate_override_storage` when the log cannot be written). That entry holds the instruction text and its SHA-256 and no obligations; it permits no move and is not imported into the store later. See Stops and overrides for the status views, the exports and the publication disclosure. |
+| `gate-auto-pass` | `{stop_id}` | The current command refuses automatic passage without trusted stop ingestion. Preserve historical records. A recorded stop alone confers no new authority. |
 | `problem-post-external` | `{id, problem_id, statement_digest, reason, evidence, posted_at, export_digest}` | Records a post made outside the harness as a `problem_post` with `gate` `bypassed`: `problem_id` is the exactory.ai problem id (a UUID), `statement_digest` the digest of the store's current statement, `reason` a non-empty text, and `evidence` a non-empty text such as the owner's instruction, or an artifact reference, which is verified. `posted_at` is the time of the post on exactory.ai, for example the `createdAt` of the server's response. It must be a timestamp with an explicit timezone (ISO 8601, `Z` accepted), and the record keeps it exactly as given (fractional seconds and offsets keep their text). When that time is known, pass it as `posted_at`. When it is not known, omit `posted_at`. A post recorded without `posted_at` stores `posted_at` null, and `problem-post-time` does not accept it (it has `recorded_at`), so no later command can state its time. The record adds `recorded_at`, the recording time in UTC. The harness does not compare `posted_at` with the local clock, so a time in the future is accepted. `export_digest` is optional and names the export whose files were posted, for example the `problem-override` export: its export digest, which is the name of its default folder, as 64 lowercase hexadecimal characters. A folder that the harness moved to the history can have a suffix such as `-2` after the digest, and the suffix is not part of the value. The record keeps the value as given, and `status` shows it under `post`. The harness does not compare the value with a folder, so it records which files the author states were posted. Omit the field for a post that was made without an export. Such a record, and every post that this command recorded before 0.88.0, has no `export_digest`. For the display of older posts, see the paragraph on a posted problem, below. Refusals: `invalid_input` (the problem id is not a UUID, a field is empty, `posted_at` is given and is not such a timestamp, `null` and a non-string included, or `export_digest` is given and is not such a digest), `problem_statement_missing`, `problem_statement_mismatch` (with the current digest) and `problem_already_posted`. The same request replays its result. |
 | `problem-post-time` | `{post_id, posted_at, evidence}` | Records a statement of the time of an older external post: a `problem_post` with `gate` `bypassed` and no `recorded_at`, which 0.73.0 to 0.73.2 recorded. The immutable record `problem_post_time/<post_id>` holds the payload fields, `recorded_at` (UTC) and `recorded_revision`. `post_id` must be a non-empty text, the id of the stored `problem_post`. `posted_at` must be a timestamp with an explicit timezone, as defined for `problem-post-external`, and the record keeps it exactly as given. `evidence` must be a non-empty text or an artifact reference, which is verified (`artifact_missing` and the other artifact errors when its bytes are not stored). The post is found by its id, also when another problem statement is now current, and nothing compares `posted_at` with the stored recording time. One statement is accepted per post. `status` shows the statement with the post (the paragraph on a posted problem, below). The output views export each statement at `problem/post-times`, and the post's own export keeps its bytes. The statement is not part of the problem evidence or its digest, the post gate, or the reconstruction of review requests. Refusals, after the field checks and in this order: `problem_post_missing` (no `problem_post` has that id, details `post_id`), `problem_post_time_inapplicable` (the post has a `gate` other than `bypassed`, or it has `recorded_at`, details `post_id` and `gate`) and `problem_post_time_already_recorded` (a statement exists for that post, details `post_id`). Outside a problem record the command is refused with `orchestration_conflict`, as `problem-post-external` is. It follows the normal `--file`, `--expected-revision`, `--request-id` and `--check` contract. The same request id with the same payload returns its original receipt before any of these checks, and with another payload it fails with `request_id_conflict`. |
-| `problem-post-fact` | `{id, post_id, fact, source, date, bears_on}` | Records `problem_post_fact/<id>`: a fact about the place of a posted statement that arrived after its post, for example in a reply. `post_id` is the id of a stored `problem_post`, which `gate post` and `problem-posted` or `problem-post-external` recorded. The post is found by its id, also when another statement is now current (`problem_post_missing` otherwise). `fact` is nonempty text. `source` is a stored artifact descriptor `{path, sha256, size, media_type}`, which `exactory-research artifact` returns for a stored file, or an exact reading record of this store, `{kind: "record", record_kind: "reading", id, digest}`, at any depth. Another shape is `invalid_input`, missing bytes are `artifact_missing`, an unknown reading is `strategy_reference_missing`, and a digest that differs from the stored reading is `strategy_evidence_stale`. `date` is nonempty text: the day on which the fact became available, as the source gives it, or `unknown`. `bears_on` is `{value, description}`, two nonempty texts: what the fact bears on, as an open value such as `earlier_statement`, `alternative`, `relation` or `refutation`, with a description. The record adds `recorded_revision`. It needs no value record. It is not part of the problem evidence or its digest, of the post gate or of the reconstruction of review requests, so the stored post, the reviews and the gate result keep their bytes. `status` lists the fact under `after_post` with the code `problem_post_fact` and the fact as its `reason`, and the output views show it at `problem/post-facts`. The harness records the fact and does not review it. An id that holds another payload is `record_conflict`, and the same request replays its receipt. Outside a problem record the command is refused with `orchestration_conflict`. Supports `--check`. |
+| `problem-post-fact` | `{id, post_id, fact, source, date, bears_on}` | Records `problem_post_fact/<id>`: a fact about the place of a posted statement that arrived after its post, for example in a reply. `post_id` is the id of a stored `problem_post`, which `gate post` and `problem-posted` or `problem-post-external` recorded. The post is found by its id, also when another statement is now current (`problem_post_missing` otherwise). `fact` is nonempty text. `source` is a stored artifact descriptor `{path, sha256, size, media_type}`, which `exactory research artifact` returns for a stored file, or an exact reading record of this store, `{kind: "record", record_kind: "reading", id, digest}`, at any depth. Another shape is `invalid_input`, missing bytes are `artifact_missing`, an unknown reading is `strategy_reference_missing`, and a digest that differs from the stored reading is `strategy_evidence_stale`. `date` is nonempty text: the day on which the fact became available, as the source gives it, or `unknown`. `bears_on` is `{value, description}`, two nonempty texts: what the fact bears on, as an open value such as `earlier_statement`, `alternative`, `relation` or `refutation`, with a description. The record adds `recorded_revision`. It needs no value record. It is not part of the problem evidence or its digest, of the post gate or of the reconstruction of review requests, so the stored post, the reviews and the gate result keep their bytes. `status` lists the fact under `after_post` with the code `problem_post_fact` and the fact as its `reason`, and the output views show it at `problem/post-facts`. The harness records the fact and does not review it. An id that holds another payload is `record_conflict`, and the same request replays its receipt. Outside a problem record the command is refused with `orchestration_conflict`. Supports `--check`. |
 | `problem-report` | `{id, reopen_when}` | `problem_report/<id>` records how the exploration ended. `reopen_when` is nonempty text: the finding that would make the exploration worth reopening. The harness computes every other field from the records at the current revision: the start, every form with its outcome, the forming imports, the candidates with their endings, the statements with their publication and the classification of each post, the counts, what was spent, and one of six outcomes. The record keeps its `cutoff` and the digest of the records that it read. `status` and `next` show a due report and a stale report as advisories, which change no gate. The command refuses a due report while a form is open (`problem_report_forms_open`) ([The report of an exploration](#the-report-of-an-exploration)). |
 | `problem-search-step` | `{id, slate_id, way, candidate_ids, learned, evidence, plan, passed_over, successor_workspace, other_leads}` | `problem_search_step/<id>` records what the search does next after the latest slate, which selects nothing. It holds one of five ways, what the record learned with its evidence, and the plan. It also holds a reason for each earlier way that the step passes over. A step with the way `next_exploration` names the workspace of the next record. `status` and `next` name the step to record ([Search steps](#search-steps)). |
 | `problem-search-origin` | `{id, source_workspace, source_revision}` | `problem_search_origin/<id>` keeps in this record what the earlier exploration of the run learned. The command reads the source record, which names this record in a search step with the way `next_exploration`. It writes nothing in the source ([Search steps](#search-steps)). |
@@ -5600,7 +6123,7 @@ search that does not address its formulation.
 Prepare the native openness packet with:
 
 ```sh
-exactory-research export --kind problem-openness --spec openness-spec.json
+exactory problem openness-export --spec openness-spec.json
 ```
 
 Without `--destination` the packet is written to
@@ -5751,6 +6274,11 @@ manifests of the accepted dependencies. Each part has a delivery form:
 | A PDF artifact | `pdf_text`: the extracted text as a `result_text` unit; the row names the digest of the PDF (`sha256`) and of the text (`text_sha256`) | role `proof` or `theorem`: the gap `result_undelivered`; another role: `described` |
 | Another artifact that is not text | `described`: the row gives `path`, `role`, `media_type`, `size` and `sha256`, and the forecast holds a notice | role `proof` or `theorem`: the gap `result_undelivered` |
 | An executable of `execution_provenance`, and an artifact of the role `toolchain` | `described` | no gap |
+
+For accepted analytical work, the binding includes the checkpoint's reviewed
+identity and raw artifact hashes. Recheck the delivered proof bytes against
+the analytical evidence entries. The local unit stamp and a bare digest are
+insufficient to establish an acceptance or an openness finding.
 
 The packet carries one record for each bound result, the exact JSON of
 `{cited_as, native_attempt_digest, objective_id, objective_claim, acceptance:
@@ -6951,9 +7479,8 @@ ran, in order. A stored chain keeps its protocol. A chain under v6 follows
   `review-series` plans the state `resume` for such a head: `review-run` with
   the request id of the recorded run. That command calls no reviewer and
   records the refusal. The plan after it is the replacement that carries the
-  refusal. Two views do not apply the check. `series.json` shows such an
-  answer as the selected run of its turn, and the step `authentication` of
-  `record-check` lists the turn as ready.
+  refusal. A selected run in a historical view is insufficient to establish
+  current review readiness.
   `problem-openness` applies the same check to the final turn of a chain
   under `exactory-openness-reading-v6` and to a problem openness review of one
   turn. Their plan is the same `resume`. After the recorded refusal, a v6
@@ -7058,10 +7585,8 @@ ran, in order. A stored chain keeps its protocol. A chain under v6 follows
   "problem_openness_stale", openness_id, command: "export"}`) when the finding
   is the latest of the record, and with `openness_id` and `latest_openness_id`
   when a later finding took its place.
-  After the first and after the third, `record-check` stays ready. Its step
-  `authentication` lists the turn that is no longer ready under `assignments`,
-  with `review_context_contaminated` or `review_context_unverified` among its
-  `refusal_codes`. A completed probe of that route record ends the third, and
+  Inspect the assignment for `review_context_contaminated` or
+  `review_context_unverified`. A completed probe of that route record ends the third, and
   it makes a recorded finding current again. The route record is the
   `route_id` of the first assignment of the carried chain, which
   `origin.chain` of a carried turn names in `reading_turns` of the finding.
@@ -7095,9 +7620,7 @@ ran, in order. A stored chain keeps its protocol. A chain under v6 follows
   answer of a carried turn fails the output check of its turn (the item
   before this one). A selection of version 2 or 3 then fails the first part,
   and a selection of version 1 the second part. This holds with or without a
-  refusal record for that answer. While the store holds no refusal record
-  for it, `record-check` lists that turn as ready. The step is a new export,
-  as after the first two events.
+  refusal record for that answer. Export a new packet as after the first two events.
   When the artifact store cannot give an artifact that the selection of the
   first part reads, the verification ends with the refusal of the store
   (Carried turns, above) and gives no answer on the selection. This holds for
@@ -7111,8 +7634,8 @@ ran, in order. A stored chain keeps its protocol. A chain under v6 follows
   recorded its finding, `review-series` ends with a decision stop of that
   code, whose step is `record-check`. A recorded finding is
   `problem_openness_stale` with that code as its cause, and for
-  `artifact_missing` and `artifact_corrupt` `record-check` fails at its step
-  `integrity` with the same code. All of this ends when the exact bytes are
+  `artifact_missing` and `artifact_corrupt` inspect the referenced artifact
+  issues in [record check](#record-check). Resolve the issue when the exact bytes are
   back. Under version 1 a lost artifact of a carried chain fails the second
   part with `openness_reading_incomplete`, as before 0.91.4, and an artifact
   of another chain is not read. A later chain carries the reading turns that a
@@ -7122,7 +7645,7 @@ ran, in order. A stored chain keeps its protocol. A chain under v6 follows
 
 A native result review of a math-solver objective reads its packet in the same
 chain when the packet binds `scientific_context.openness_minimum` outside
-problem creation: a checkpoint review or the closure review of `exactory-math
+problem creation: a checkpoint review or the closure review of `exactory math
 search`. Its protocol is `exactory-openness-reading-math-v1`, with its own
 prompts. Its units come in three groups. First, the captured responses of the
 bound searches (`search_response`, by `source_id` with `text_sha256`), in the
@@ -7153,7 +7676,7 @@ body or exceed the allowance is refused with `invalid_reading_response`
 (`details.path` `/passage_requests`), `review-assignment` does not continue
 from it, and the same assignment runs again under a new `review-run`
 invocation. The second is the verification of the chain at the controller, not
-by `problem-openness`. `exactory-math search accept` and
+by `problem-openness`. `exactory math search accept` and
 `search complete` resolve the review's attestation, which names the first turn,
 to the effective terminal turn: a turn that ended without output and was
 replaced is history, and a second live continuation is
@@ -7230,7 +7753,7 @@ the answer is `Move to another route`. A position whose replacements are used
 up gives the handoff `review_slot_exhausted` with the command `search
 review-packet` and `details.successor`, the admission of the new chain. A
 chain whose units changed gives the handoff `openness_packet_outdated` with
-`details.bindings` (The reading protocol v7, above). `exactory-math search
+`details.bindings` (The reading protocol v7, above). `exactory math search
 accept` and `search complete` verify a chain under math v2 with the
 verification of the reading protocol v7 and store its `reading_turns` on the
 acceptance or closure.
@@ -7380,9 +7903,10 @@ exactly the matching binding is non-null (`invalid_input`). For a solver attempt
 or blank text returns `invalid_input`. The math-solver
 proposal sets `review_workspace` to the problem record's workspace, for example
 `..` from `<workspace>/attack`, so that `search deliver-attempt` writes into this
-store. Deliver with `exactory-math --attack-root attack search deliver-attempt
---file empty.json --expected-revision N --request-id deliver-attempt --json`,
-where `empty.json` contains `{}` and N is the native controller revision.
+store. Use `exactory math --workspace-root W --attack-root attack search deliver-attempt
+--expected-revision N --request-id deliver-attempt --json` with the destination
+workspace W and current controller revision N. Delivery revalidates live
+finished-node receipts and evidence before publication.
 It writes an immutable `native_attempt/<digest(summary)>` containing the contract,
 state, obligations, checkpoints, acceptances, retreats, failed strategies, nodes,
 totals and delivery provenance. The research harness reads only this common-store
@@ -7558,7 +8082,8 @@ acceptance. `formal_check` is null unless a formal check was requested, in which
 case record `{claim, required_deliverables}` before verification. `claim` is the
 exact native `{statement, quantifiers, assumption_ids, proof_policy, scope}`
 object, with policy `certificate` or `lean-kernel`. In math-solver, run
-`exactory-math search deliver-closure` after native completion. It writes
+`exactory math --workspace-root W --attack-root attack search deliver-closure
+--expected-revision N --request-id deliver-closure --json` after native completion. It writes
 `native_closure/<closure digest>` into the associated common store, retaining
 the contract, subject, review, audit and provenance. Repeating the same delivery
 is a no-op; a completed reopened objective can deliver another immutable closure.
@@ -8175,7 +8700,7 @@ A material objection with a rubric-shaped id remains valid when no grade collide
 
 `gate post` is the only applicable gate in a problem workspace. Every other
 gate reports `gate_inapplicable`, as does `post` outside this orchestration.
-`exactory-lab state show` and `state set` have no study to read or update.
+`exactory lab state show` and `state set` have no study to read or update.
 Budgets, scopes and roots, searches, readings, deferrals, availability, source
 requests, depth plans, probes and review tools are available without a target,
 intent, dossier, synthesis or direction decision. The `cycle`, `admit`,
@@ -8185,12 +8710,12 @@ constitution. Its records retain nonmanaged dependency composition and
 empirical meaning. A plan's `literature` comparison carries the
 `literature_digest` that the record's `status` reports (see below); `cycle`
 refuses a plan whose `literature.literature_digest` differs from it with
-`literature_comparison_stale`. `exactory-lab run` launches the admitted
+`literature_comparison_stale`. `exactory lab run` launches the admitted
 computation from the record's root or a directory under it, with the same
 bound script, backend, timeout, seed and request identity as in a study, and
 prints the run summary with `execution_id` and `outputs` as there (see "Actual
 execution"); `reconcile-run` and `assess` follow as there, and no study is
-created. `exactory-lab decide`
+created. `exactory lab decide`
 appends an operational entry to the record's decision log when `--stage` names
 the stage; without `--stage` it refuses with `invalid_input`, because the
 record has no study stage to default to. Such an entry records a choice, for
@@ -8232,9 +8757,9 @@ example the population of the cohort tool. The post decision is
 | `problem_citation_work_ineligible` | Record citation metadata only for an existing `url:` work with no DOI and no arXiv identity; the refusal names `version_id`. A work with either identity is cited from its work record. |
 | `problem_citation_evidence_unbound` | Bind each span to a retained object of this store, the `response.sha256` of the named source record or the `text.sha256` of a `fulltext` capture of this exact version with that source, and keep the object retained; `source_id` and `sha256` name the span. Without details, the source record of a span changed after the record was made: record new metadata under a new id. |
 | `problem_citation_span_mismatch` | Make the field value equal the selected bytes exactly, or move `start` and `end` to the bytes that hold it; `source_id` and `sha256` name the span. |
-| `problem_citation_text_character` | Since 0.93.0. Remove the character that a post does not take from the citation text. `field` is `citation`, `character` gives the character as `U+` with its code point, and `line` and `column` give its place in the text. `problem-citation-metadata` gives the code for the text that it composes from the authors, the title and the year; its details also hold `step`, the command with the `version_id` and the fields to choose. `export --kind problem` gives it for the `citation` of an entry of `citations.json`; its details also hold `index`, the number of the entry, counted from 1. |
+| `problem_citation_text_character` | Since 0.93.0. Remove the character that a post does not take from the citation text. `field` is `citation`, `character` gives the character as `U+` with its code point, and `line` and `column` give its place in the text. `problem-citation-metadata` gives the code for the text that it composes from the authors, the title and the year; its details also hold `step`, the command with the `version_id` and the fields to choose. `exactory problem export --kind problem` gives it for the `citation` of an entry of `citations.json`; its details also hold `index`, the number of the entry, counted from 1. |
 | `problem_citation_text_length` | Since 0.93.0. Give a citation text of `minimum` to `maximum` UTF-16 units, which are 10 and 1,000, counted after the ends are trimmed; `characters` is the count, and `field` is `citation`. The same two commands give the code, with `step` or `index` as in the row above. |
-| `problem_citation_locator_character` | Since 0.93.0. Remove the character that a post does not take from the locator. `field` is `locator`, and `character`, `line` and `column` name the character. `problem-citation-locator` gives the code for a nonblank `url`; its details also hold `step`, the command with the `version_id`, the `reading_id` and the fields to choose. `export --kind problem` gives it for the `locator` of an entry of `citations.json`, with `index`. |
+| `problem_citation_locator_character` | Since 0.93.0. Remove the character that a post does not take from the locator. `field` is `locator`, and `character`, `line` and `column` name the character. `problem-citation-locator` gives the code for a nonblank `url`; its details also hold `step`, the command with the `version_id`, the `reading_id` and the fields to choose. `exactory problem export --kind problem` gives it for the `locator` of an entry of `citations.json`, with `index`. |
 | `problem_citation_locator_length` | Since 0.93.0. Give a locator of at most `maximum` UTF-16 units, which is 500; `characters` is the count, `minimum` is 0, and `field` is `locator`. The same two commands give the code, with `step` or `index` as in the row above. |
 | `problem_citation_locator_format` | Since 0.93.0. Give a locator that is a DOI, an arXiv id or an `https` URL; `field` is `locator`. The same two commands give the code, with `step` or `index`. The `url` of `problem-citation-locator` is an `https` URL: a DOI or an arXiv id passes this rule there and is refused with `problem_citation_locator_unbound`. |
 | `problem_bar_pending`, `review_bar_mismatch` | Obtain both current field/area bars. Under `problem_bar_pending`, `next` gives the bar assignment as a step, with the member `scheduler` where it applies (Capacity, under [Staged problem reviews](#staged-problem-reviews)). |
@@ -8301,12 +8826,12 @@ study, `status` keeps the digest at `preparation.literature_digest`, as before.
 After `gate post` reports ready, run:
 
 ```sh
-exactory-research export --kind problem
+exactory problem export --kind problem
 ```
 
-`export --kind problem` requires `gate post` (`readiness.ready == true`) and
+`exactory problem export --kind problem` requires `gate post` (`readiness.ready == true`) and
 refuses unready workspaces with `problem_not_ready_to_export` listing the
-unresolved obligations. `export --kind problem-override` composes the same
+unresolved obligations. `exactory problem export --kind problem-override` composes the same
 bundle files (JSON records plus post-ready Markdown files, post-ready
 `citations.json`, `citation-bindings.json`, and `citation-refs.json`) from the
 current statement and optional value record without requiring `ready == true`
@@ -8335,7 +8860,7 @@ that holds other files is refused with `review_destination_exists`
 `export_destination_outside_final` (`destination` and `folder`, the allowed
 folder, in the details); its message names the default.
 An unready export returns `readiness_required`.
-Since 0.93.0 `export --kind problem` applies to each entry of `citations.json`
+Since 0.93.0 `exactory problem export --kind problem` applies to each entry of `citations.json`
 that it composed the field rule that the post applies, and before it writes a
 file it refuses an entry that the post would refuse, with the code of the
 post: `problem_citation_text_character` or `problem_citation_text_length` for
@@ -8424,7 +8949,7 @@ record's provenance changed, is reported under its refusal code, never
 replaced by the work record.
 
 `citation-refs.json` is the reference list of the exported citations, in the
-shape that `exactory-check lookup --refs-json` reads. It holds one entry for
+shape that `exactory check lookup --refs-json` reads. It holds one entry for
 each entry of `citations.json`, in the same order:
 `{referenceString, bibliography: {title, authors, doi}}`, with `arxivId` in
 place of `doi` for a work that has an arXiv id and no DOI. `referenceString` is
@@ -8433,8 +8958,8 @@ string, are the values from which that text was composed: those of the work
 record or, for a `url:` work, those of its latest `problem-citation-metadata`
 record. `doi` or `arxivId` holds the locator of the citation. A work whose
 locator is an HTTPS URL has neither field, and the check then searches for its
-title. `exactory post-problem` does not read the file. `export --kind problem`
-and `export --kind problem-override` write it since 0.88.0, and the `schema`
+title. `exactory post-problem` does not read the file. `exactory problem export --kind problem`
+and `exactory problem export --kind problem-override` write it since 0.88.0, and the `schema`
 field of the manifest marks an export that holds it. An export that an earlier
 release wrote has no `citation-refs.json` and no `schema`. It keeps its files
 and its digest, and `problem-posted` records it as before: the command
@@ -8442,8 +8967,8 @@ compares a directory with the current projection first and then with the
 projection without the reference list. A directory whose `citation-refs.json`
 was changed or removed is refused with `problem_export_mismatch`.
 
-The registry text of a citation. Since 0.90.0 `export --kind problem` and
-`export --kind problem-override` write the manifest schema
+The registry text of a citation. Since 0.90.0 `exactory problem export --kind problem` and
+`exactory problem export --kind problem-override` write the manifest schema
 `exactory-problem-export-v4`, and compose `citation` of `citations.json` and
 the entry of `citation-refs.json` from one set of values. For a citation
 whose locator is a DOI or an arXiv id, the title and the ordered names are
@@ -8468,7 +8993,7 @@ export change no evidence digest. An `acquire` can still fill an empty title
 or author list of the work record or add an alias, which changes the citation
 of that binding: check the gates after an acquisition and refresh a review
 that became stale. An acquisition keeps a title and an author list that the
-work record already holds, and it does not replace the identifier. `exactory-check lookup` compares a reference with the same registry
+work record already holds, and it does not replace the identifier. `exactory check lookup` compares a reference with the same registry
 values: a `title_mismatch` or an `author_mismatch` now ends with the repair
 for each kind of entry.
 
@@ -8545,7 +9070,7 @@ store. Where a command accepts `--check`, the check gives the same refusal.
 `review-run --check` and `review-output-correction --check` refuse with
 `check_unsupported` first, as before. The rules cover the roles `bar`, `slate`,
 `result` and `adjudicator`, and a `native_math` assignment whose verified
-native packet is an openness packet (`export --kind problem-openness`). A task
+native packet is an openness packet (`exactory problem openness-export`). A task
 of a staged review is classified through its controller. The other roles
 (`verification`, `manuscript`, `standalone`), a `native_math` assignment whose
 packet is not an openness packet (an independent solver review), a subject
@@ -8658,8 +9183,7 @@ heads of the other chains keep their plan. Without a standing review stop,
 `review-series` of a closed chain ends at `done` before any operation. A
 standing stop of the chain or of the store comes first: the command then ends
 with `review_chain_stopped` and exit status 3. `review-series` of an open chain of the
-same record runs it. `record-check` ends a closed chain at the boundary `done`
-and checks the other chains as before.
+same record evaluates its state separately from the shared artifact check.
 
 The calls of a closed chain. A post starts no reviewer call and ends none, so
 a call of a closed chain can still hold capacity or lack its record. Since
@@ -8700,7 +9224,7 @@ store stop that precedes a post on the owner's order, it ends with
 
 What the views show. Every reader keeps its results: `status`, `next`, `gate`,
 the output views, authentication, the reconstruction of review requests,
-`record-check` and `ci/record_fingerprint.py`. Only the presentation of a
+and shared-store integrity checks. Only the presentation of a
 posted statement and of a closed chain changes, as follows. The `after_post`
 rows of the post gate keep every field of their obligation except `next`, in
 the same order and number, with `reason` (the `explanation` when the
@@ -8731,7 +9255,7 @@ travels apart from the objections, with `forming-import`
 ([Imported forming history](#imported-forming-history)). The command runs in the
 destination. Its payload is `{id, source_workspace, source_revision}`, with the
 ordinary `--file`, `--expected-revision`, `--request-id` and `--check` flags.
-`exactory-research example problem-objections-carry` prints it. The source is
+`exactory research example problem-objections-carry` prints it. The source is
 named explicitly. Nothing is inferred from a candidate's `source.reference`, from
 `observation` or from `notes`, and a record without a carry behaves as before.
 With `--check` and a reachable source, the command validates the complete carry
@@ -8751,7 +9275,7 @@ assignment and output. It authenticates in the same way every result review of
 the source that gives a finding on their objections. It exports every bar and
 slate objection of the source, its later versions (the `continuing` or
 `contested` findings of source result reviews), and the objections that the
-source itself carried. The command copies the source's SQLite snapshot into this
+source itself carried. The command copies the source snapshot into this
 record's artifact store as the `proof`. It adds the managed artifacts that it
 finds through the source's history and nested JSON. The portable replay then
 verifies the evidence that the carry requires. It writes one immutable
@@ -8780,7 +9304,7 @@ Refusals of the command:
 | `invalid_input` | A field is missing or extra, `source_workspace` is not an absolute path, or `source_revision` is not a nonnegative integer. Send exactly the three fields. |
 | `problem_objection_self_import` | The source path is this workspace, or the source has this record's initialization identity (a copy or a snapshot of it). Name another record. |
 | `stale_revision` | `--expected-revision` is not the destination's current revision (`revision`). Read it and retry. |
-| `problem_objection_source_unavailable` | The source workspace, or a workspace that this record or the source links to, cannot be opened or is not a problem record (`source_workspace`, with `cause` for the underlying code), or it holds another record identity than the link (`source_workspace` alone). Restore the original workspace and its initialization identity; for a moved source, name its new path in a new carry. When `cause` is `store_recovery_required`, run `exactory-research recover` in that source. |
+| `problem_objection_source_unavailable` | The source workspace, or a workspace that this record or the source links to, cannot be opened or is not a problem record (`source_workspace`, with `cause` for the underlying code), or it holds another record identity than the link (`source_workspace` alone). Restore the original workspace and its initialization identity; for a moved source, name its new path in a new carry. If the source cannot replay, preserve it and report the failure. |
 | `problem_objection_sources_exceeded` | This record, the source and their transitive links name more than 32 distinct source workspaces (`limit`). Stop and report it; omit no source. |
 | `store_busy` | A linked store is in use. Retry after the active operation ends. |
 | `problem_objection_source_revision_mismatch` | `source_revision` differs from the source's current revision (`source_revision`, `expected_source_revision`). Read it and retry with a new request. |
@@ -8823,7 +9347,7 @@ fields:
 
 Bar packets carry none of this. The prompt of such an assignment is the current
 slate or result template with the suffix `/objection-carry-v1` and one appended
-paragraph (`PROMPT` in `research_harness/problem_objection_carry.py`). Its frozen
+paragraph. Its frozen
 envelope keeps the parameter, so the assignment rebuilds from its own envelope
 after later carries. An assignment without a carry keeps its prompt bytes. A
 parts v2 series binds the digest in its series key. A legacy parts turn and its
@@ -8862,7 +9386,7 @@ imported (its bar and slate review ids and digests, its outstanding relevant
 review work, the retained member keys with their producing origins, and its own
 links). The harness opens every linked workspace under a bounded read guard
 before a slate or result assignment, before a staged frontier plan, at
-`problem-decision` with `post`, in `export --kind problem` and in `gate post`. It
+`problem-decision` with `post`, in `exactory problem export --kind problem` and in `gate post`. It
 reads the whole snapshot, validates the source's history and identity, and compares
 the current cut of each with the recorded one. It rebuilds no evidence and no
 sent request; the evidence and the proof are built by the carry alone. A changed
@@ -8883,9 +9407,8 @@ is the only main obligation, and the freshness failure is a row under
 `next` action. The harness schedules no review work on the posted statement and
 changes no post. New review work on it, an explicit continuation of a closed
 slate lineage and the children of a posted staged controller are refused as
-posted before any source is opened. `record-check` verifies every carry from its
-retained proof (`problem_objection_carries` in the `integrity` result) and opens
-no source workspace, so it establishes no current freshness.
+posted before any source is opened. Retained proof bytes establish no
+current freshness in the source workspace.
 
 What the proof establishes. The retained proof is a check of local hashes. It
 shows that:
@@ -8919,8 +9442,8 @@ ended ([math-conjecturer Exploration](../skills/math-conjecturer/SKILL.md#explor
 The third command of the tool in a problem record, `forming-import`, brings the
 forming history of another record ([Imported forming history](#imported-forming-history)).
 Both take the ordinary `--file`, `--expected-revision`, `--request-id` and
-`--check` flags, and `exactory-research example forming` and `exactory-research
-example form-outcome` print complete payloads. Both check their own inputs and
+`--check` flags. `exactory research example forming` and
+`exactory research example problem-form-outcome` print payloads. Both check their own inputs and
 no milestone. Their records grant no openness, no significance, no proof credit
 and no test credit, and the post gate reads none of them. The slate reads the
 source of a selected candidate (the slate review rule under
@@ -8963,7 +9486,7 @@ The payload of `forming`:
 | `forms` | A list, possibly empty, of the forms that the call produced, a form that was set aside at once included (the next table). A call without a form records its question and its stopping reason. |
 | `probes` | A list, possibly empty, of `{probe_id, form_id, role}`: a recorded probe that the call used, the form that it concerns or null, and the role `observation` or `origin`. A probe is the origin of a form when the form was chosen with its result in view. A probe that was recorded after the forming call of a form cannot be the origin of that form (`problem_form_origin_late`). The probe keeps its exploratory provenance. |
 | `stopping_reason` | Nonempty text: why the call ended. |
-| `performer` | `{kind: "session", session_id}` for the session, or `{kind: "model_lane", lane_id, model, effort, prompt, output}` for a model lane outside it: the model and the effort that its runner reports, and its prompt and its output as held artifact descriptors (store each file with `exactory-research artifact`). |
+| `performer` | `{kind: "session", session_id}` for the session, or `{kind: "model_lane", lane_id, model, effort, prompt, output}` for a model lane outside it: the model and the effort that its runner reports, and its prompt and its output as held artifact descriptors (store each file with `exactory research artifact`). |
 | `usage` | Null, or an object of named measurements, each a nonnegative number or null: the usage as far as it was measured. |
 
 A form of `forms`:
@@ -9071,18 +9594,12 @@ folders and the digests of 0.82.0.
 
 ### Imported forming history
 
-`forming-import` is the command of the Ideate tool that gives a problem record
-the forming history of another problem record whose candidates it takes up
-([math-conjecturer Exploration](../skills/math-conjecturer/SKILL.md#exploration),
-"The forming history of a candidate taken up in another record"). The command
-runs in the destination, and the other record is the source.
-`problem-candidate-transfer` records the same move in the source (the table
-under [Problem creation](#problem-creation)). Both take the ordinary `--file`,
-`--expected-revision`, `--request-id` and `--check` flags, and
-`exactory-research example forming-import` and `exactory-research example
-problem-candidate-transfer` print the payloads. With `--check` and a reachable
-source, `forming-import` validates the complete import and writes neither
-store. A record without an import behaves as before.
+**Historical compatibility.** The following import records describe earlier
+forming history. There is no public `forming-import` operation in the Rust CLI.
+Use `exactory problem candidate-transfer --file transfer.json --request-id transfer-1`
+for a supported source transfer. Retain independent evidence and prior
+lineage. A source transfer cannot manufacture an imported destination history.
+`exactory research example problem-candidate-transfer` shows the transfer payload.
 
 The size report. Since 0.89.2 the response of `forming-import --check` and
 the response of a new `problem-value` carry `size_report`
@@ -9234,7 +9751,7 @@ entry whose `cite` holds an `origin` is an imported record, and that it stays
 a separate entry when a probe of this store has the same id.
 
 Freshness. The record stays linked to each source. `gate post`, `status`,
-`export --kind problem` and `problem-decision` with `post` open every linked
+`exactory problem export --kind problem` and `problem-decision` with `post` open every linked
 source under a read guard and compare its current forming history with the
 recorded `cut`, which covers the members, the history, the counts, the checks,
 the computations, the named candidates and the source's own imports. A source
@@ -9248,9 +9765,8 @@ import and its snapshot stay, and a later import of the same origin takes the
 place of the earlier one in the derived parts and in the delivery. A review
 assignment opens no source of an import, and `problem-posted` opens none
 either. After a post, `status` lists the finding under `after_post`, and the
-post stands. `record-check` verifies every import from its retained snapshot
-(`problem_forming_imports` in the `integrity` result) and opens no source
-workspace.
+post stands. Preserve the retained import snapshot and audit source freshness
+separately.
 
 Refusals of `forming-import` and of a reference to an imported record:
 
@@ -9321,7 +9837,7 @@ file set, and its prompts keep their bytes.
 
 The payload of `problem-value` is `{id, statement_id, accounts, motivation,
 changes_if_resolved, current_state}`. `statement_id` names the current statement
-(`problem_statement_missing` otherwise). `exactory-research example
+(`problem_statement_missing` otherwise). `exactory research example
 problem-value` prints a payload of the first tier with one place.
 
 The version of the accounts. Since 0.91.2 `problem-value` writes
@@ -9659,8 +10175,7 @@ value part carries `changes_if_resolved`, each paragraph with its
 
 Reviewer paragraphs. A prompt carries an optional paragraph only when its
 packet carries the material or continues a packet that carried it. The
-registry is `PARAGRAPHS` in
-`research_harness/review_prompt_paragraphs.py`, and the order is fixed: the
+paragraph order is fixed. It starts with the
 carry paragraph, the accounts paragraph, the probes paragraph, the paragraph on
 what a resolution would change, the slate paragraph, the slate places
 paragraph, the replacement paragraph and the areas paragraph.
@@ -9767,7 +10282,7 @@ statement, its bars and its post keep that class. A further area is another
 `math.*` subject class that the statements of the record concern
 ([math-conjecturer Further areas](../skills/math-conjecturer/SKILL.md#further-areas)).
 `problem-area` records one, with the ordinary `--file`, `--expected-revision`,
-`--request-id` and `--check` flags, and `exactory-research example
+`--request-id` and `--check` flags, and `exactory research example
 problem-area` prints the payload.
 
 | Field | Content |
@@ -9832,7 +10347,7 @@ Refusals of `problem-area`:
 `problem-report` records how the exploration of a problem record ended
 ([math-conjecturer The end of an exploration](../skills/math-conjecturer/SKILL.md#the-end-of-an-exploration)).
 It takes the ordinary `--file`, `--expected-revision`, `--request-id` and
-`--check` flags, and `exactory-research example problem-report` prints the
+`--check` flags, and `exactory research example problem-report` prints the
 payload. The payload is `{id, reopen_when}`, two nonempty texts: the id of the
 report, and the finding that would make the exploration worth reopening.
 Another field is `invalid_input`: the author enters no computed part. The
@@ -9955,7 +10470,7 @@ Two commands record the search. `problem-search-step` records in a record what
 the search does next. `problem-search-origin` records in the next record what
 the earlier exploration learned. Both take the ordinary `--file`,
 `--expected-revision`, `--request-id` and `--check` flags, and
-`exactory-research example` prints each payload. A search record is no gate. It
+`exactory research example --list` lists the available payload names. A search record is no gate. It
 receives no review, no reviewer receives it, and it is no part of the problem
 evidence or of its digest. The output views show every search step in
 `final/problem/search-steps/` and the latest search origin in
@@ -10011,8 +10526,8 @@ Refusals of `problem-search-step`, in this order:
 | --- | --- | --- | --- |
 | `orchestration_conflict` | The workspace holds no problem record | none | Run the command in the workspace of a problem record. |
 | `invalid_input` | A member is missing or extra, has another type, is over a limit, or does not fit the way of the step (a `successor_workspace` or `other_leads` with another way, a relative or missing path, a `passed_over` entry for the same or a later way) | as `fields` gives them | Only a step with the way next_exploration has a successor_workspace and other_leads. For each other way, send successor_workspace as null and other_leads as an empty list. Give successor_workspace as the absolute path of the workspace of the next record. If that record does not exist, open it with problem-init first. Each passed_over entry names one way that is earlier in the order than the way of this step. Name each way one time. A text over its limit: make the text shorter. other_leads over its limit of 16: keep the leads that are still open. |
-| `problem_search_slate_mismatch` | The record holds no slate, `slate_id` is not the latest slate, or the latest slate selects a candidate | `slate_id` (the latest, or null), `selected` | A search step follows the latest slate, and only when that slate selects nothing. The value of slate_id does not name such a slate. Read slate_id and candidates in exactory-research status. If the latest slate selects a candidate, formulate that candidate. |
-| `problem_search_way_inapplicable` | `applicable` is false for the way | `way` | The record holds no ground for this way. The way raise_deferred needs a candidate that the slate defers. The way study_refutation needs a form whose latest outcome has the standing refuted. Choose a way that exactory-research next shows with applicable true. |
+| `problem_search_slate_mismatch` | The record holds no slate, `slate_id` is not the latest slate, or the latest slate selects a candidate | `slate_id` (the latest, or null), `selected` | A search step follows the latest slate, and only when that slate selects nothing. The value of slate_id does not name such a slate. Read slate_id and candidates in exactory research status. If the latest slate selects a candidate, formulate that candidate. |
+| `problem_search_way_inapplicable` | `applicable` is false for the way | `way` | The record holds no ground for this way. The way raise_deferred needs a candidate that the slate defers. The way study_refutation needs a form whose latest outcome has the standing refuted. Choose a way that exactory research next shows with applicable true. |
 | `problem_search_candidate_mismatch` | `candidate_ids` does not fit the way | `candidate_ids` (the ids that do not fit) | The candidates in candidate_ids do not fit this way. For raise_deferred, name one or more candidates that the slate defers. For next_exploration, send an empty list. For each other way, name candidates of the slate, or send an empty list. |
 | `problem_search_way_passed_over` | An earlier way that is applicable and has no step after the slate has no entry in `passed_over` | `ways` (the ways without a reason) | This step takes a later way than the first way that applies. Add one {way, reason} entry to passed_over for each way that the details name. Each of these ways applies and has no step after this slate. |
 | `problem_search_evidence_missing` | A step already follows the slate, and `evidence` is empty or cites only records whose stated revision is not later than that step | `step_id` (the latest step after the slate) | A search step already follows this slate, and evidence cites no record of its work. Cite in evidence one or more records that the work of that step made. Examples are a search, a reading, a form outcome, a probe and an accepted result. A record that states its revision counts only when that revision is later than the step. If that step left no record, do its work first. |
@@ -10101,7 +10616,7 @@ Refusals of `problem-search-origin`, in this order:
 | `invalid_input` | A member is missing or extra, `source_workspace` is not an absolute path, or `source_revision` is not a nonnegative integer | as `fields` gives them | Give source_workspace as an absolute path and source_revision as a nonnegative integer. |
 | `problem_search_origin_self` | `source_workspace` resolves to the workspace of this record | none | source_workspace is the workspace of this record. Give the absolute path of the workspace of the earlier record. |
 | `problem_search_source_unavailable` | The path does not resolve, the store does not open, or it holds no problem record. `store_busy` passes through unchanged | `source_workspace`, `cause` | The harness cannot open source_workspace as a problem record. Make sure that source_workspace is the absolute path of the workspace of the earlier record. If that workspace moved, give its new path. |
-| `problem_search_source_revision_mismatch` | `source_revision` is not the current revision of the source | `source_revision` (the current one), `expected_source_revision` | source_revision is not the current revision of the source. Read the revision with exactory-research status in the source workspace. Then run this command again with that revision. |
+| `problem_search_source_revision_mismatch` | `source_revision` is not the current revision of the source | `source_revision` (the current one), `expected_source_revision` | source_revision is not the current revision of the source. Read the revision with exactory research status in the source workspace. Then run this command again with that revision. |
 | `problem_search_origin_unlinked` | The source does not name this record as stated above | `source_workspace`, `successor_workspace` (what the source names, or null) | The source does not name this record as the next exploration. In the source, record a search step with the way next_exploration and this workspace as successor_workspace. Then run this command again. |
 | `record_conflict` | The id is in use | `kind`, `id` | Record the origin under a new id. |
 
@@ -10210,7 +10725,7 @@ check of the decision's kind once. A malformed assessor fails with `invalid_inpu
 (`review_not_independent` for a kind other than `human` or `agent`), check evidence
 is validated as in `round`, and any other malformed field fails with
 `invalid_round`. When the bundle has a publication scope, the delivered round packet
-(`export --kind round`, below) carries derivative evidence references, with
+(a historical round export, below) carries derivative evidence references, with
 `derivative`, `original_sha256` and `original_locator`. A check cites such a reference
 as an unchanged copy from the delivered packet of the exact decision and bundle under
 review: the command maps it to the native evidence that the packet projected and
@@ -10240,7 +10755,7 @@ stores the opening state the round is judged against: the bundle and its claim i
 the selected search per purpose, the ids of the full-text requirements that count, the cycle ids, the
 full reading count and the resource accounts. The `round-admit` receipt carries the
 admitted `goal` with its success criterion and stop condition ids. `status`, `gate
-round` and `export --kind round` do not report the goal while the round runs, so
+round` and a historical round export do not report the goal while the round runs, so
 keep the receipt for `round-assess`.
 
 While a round is active, `gate round` carries its obligations:
@@ -10332,12 +10847,12 @@ obligations. Without such a round the transition is refused with
 `evaluate -> deposit` needs the publication gate and a ready round gate, which is
 ready only with an approved `stop` on the current bundle.
 
-`exactory-draft deposit` also enforces the round gate at the publication boundary,
+`exactory draft deposit` also enforces the round gate at the publication boundary,
 including `--new-version` and resumed unfinished deposits. Each remote write
 requires the exact reviewed bundle and its approved stop. Completed receipt
 retrieval and reconciliation of remote outcomes remain available.
 
-`export --kind round [--destination DIR]` delivers the latest decision on the current
+For compatibility, a historical round export delivered the latest decision on the current
 bundle (`round_decision_missing` without one) to the independent round assessor, into
 `DIR` or by default `intermediate/reviews/packets/round-r<revision>/` (a numeric
 suffix when that directory exists): the
@@ -10355,21 +10870,22 @@ actual source bytes and an `inputs.json` manifest.
 
 ## Status, projections, and recovery
 
-`status` and `next` expose the current revision, study, preparation, actionable obligations, pending admissions, remote intents/observations, retained adoptions, the `round` (number, active, assessed, decision, whether the selected bundle has its contribution analysis, the count of round gate obligations, progress counts, the measurement's medians and spreads, the admitted round's limits, the `development` budget line and the usage since admission), and the `runtime` that produced the report (plugin version, source commit, dirty flag, package digest, constitution digest). `status` also carries `grand_challenge`, the payload of the current Grand Challenge record; `status --summary` reduces it to the record id, the number of `ultimate` and `near_term` challenges, the first six criterion ids and a count of the rest, each id cut at 32 characters. In a problem workspace, the full `status` and `next` reports also carry `literature_digest` (see "Problem creation"). Both carry `advisories`: an empty list, or one entry `{code: "output_views_stale", explanation, action: "exactory-research export --kind outputs", reason, rendered_revision, revision, path, error}` while `final/` and `intermediate/` may not show the records at the current revision (see "Final and intermediate outputs" below). In a problem workspace the list can also hold one entry for the report of the exploration, `{code: "problem_report_due", reason}` or `{code: "problem_report_stale", reason, report_id}` ([The report of an exploration](#the-report-of-an-exploration)). `next` in managed research is the current milestone's first missing condition:
-at `initiate`, `cohort` and `literature` it follows `direction`, and at `ideate`
-it follows `execution`. The preparation report stays under `preparation`
-with `advisory: true` (`preparation.advisory`); its backlog is available for
-useful tool work. Before a cycle decision exists, `direction` includes the
-direction minimum obligations as well as the missing decision. Other
-stores retain preparation ordering and the next unread cohort abstract. At the `evaluate` stage the status obligations also carry the publication gate's and the round gate's obligations, publication first, so the study finishes the manuscript measurement before the round decision.
+Use `exactory research status --workspace W --summary` for `revision`,
+`total_records` and `has_active_bundle`. Use `exactory research next --workspace W --summary`
+for `action` and `reason`. Check math scheduling and controller identity
+separately. `exactory research export --workspace W` renders the common views.
 
-A deposit made outside the managed flow, the direct path of `exactory-draft deposit` (see "Review, publication, and verification"), is reported apart from the stages. While the workspace's current deposit is such a record, `status` carries `external_deposit`. It holds the recorded `environment`, `deposition_id`, `draft_url`, `doi`, `concept_doi` and `record_url`, with `status`, `bundle_digest`, `current_bundle` and `managed_credit: false`. Its `status` is `published` for a production deposit with a DOI and `sandbox_published` for a sandbox deposit with a DOI. A deposit without a DOI is `draft`. If the pinned files of the selected bundle matched the working files when the deposit was first recorded, `bundle_digest` is that bundle's digest. Otherwise it is null. `current_bundle` is whether that bundle is the selected one now and its files are unchanged. The deposit grants no managed credit. It changes no gate and satisfies no obligation, and `ready` still follows the applicable gates. While the gates are not ready, a stage change to `deposit` is still refused with `readiness_required`. A published production deposit of the current bundle removes `deposit` from `publication_commands`. At the `evaluate` stage, after a published production deposit, the publication gate's pending manuscript review (`manuscript_reviews_required`, or an obligation that names a `review_id`) is reported as `managed_wait` with `workflow: "manuscript-review"` and becomes `next`. `status --summary` and `next --summary` carry `external_deposit` with `status`, `bundle_digest`, `current_bundle`, `managed_credit`, `environment`, `doi`, `record_url` and `deposition_id`, and `managed_wait` as a hint with its `workflow`.
+**Compatibility with historical projections.** The older study obligations
+and marker reports below describe saved views. Use the current commands
+above to inspect a v2 store.
+
+A deposit made outside the managed flow, the direct path of `exactory draft deposit` (see "Review, publication, and verification"), is reported apart from the stages. While the workspace's current deposit is such a record, `status` carries `external_deposit`. It holds the recorded `environment`, `deposition_id`, `draft_url`, `doi`, `concept_doi` and `record_url`, with `status`, `bundle_digest`, `current_bundle` and `managed_credit: false`. Its `status` is `published` for a production deposit with a DOI and `sandbox_published` for a sandbox deposit with a DOI. A deposit without a DOI is `draft`. If the pinned files of the selected bundle matched the working files when the deposit was first recorded, `bundle_digest` is that bundle's digest. Otherwise it is null. `current_bundle` is whether that bundle is the selected one now and its files are unchanged. The deposit grants no managed credit. It changes no gate and satisfies no obligation, and `ready` still follows the applicable gates. While the gates are not ready, a stage change to `deposit` is still refused with `readiness_required`. A published production deposit of the current bundle removes `deposit` from `publication_commands`. At the `evaluate` stage, after a published production deposit, the publication gate's pending manuscript review (`manuscript_reviews_required`, or an obligation that names a `review_id`) is reported as `managed_wait` with `workflow: "manuscript-review"` and becomes `next`. `status --summary` and `next --summary` carry `external_deposit` with `status`, `bundle_digest`, `current_bundle`, `managed_credit`, `environment`, `doi`, `record_url` and `deposition_id`, and `managed_wait` as a hint with its `workflow`.
 
 `status` also carries `limits`, the counts of the recorded policy against its own bounds: `{policy, loop, sample, innovation_candidates, search_readings, core_papers}`, with the selected depth plan under `depth` when present. Under `lineage-v1`, `loop` is `{readings, limit, covered}`, the registered loop readings, the current loop limit (default 100) and the purposes already covered, and `innovation_candidates` is `{families, required}` with the current required count. Under `sampled-v1`, `sample` is `{n, placed, unplaced, percentile, band, widen_required}` once a sample is drawn and null before that, `search_readings` is `{readings, limit}` against 20, and `core_papers` is `{requirements, limit}` against 10. A field that the recorded policy does not bound stays null. The verifier reads the percentile and the band it files from `limits.sample`.
 
 `status` in the research profile also carries `bundle_drift`: null, or `{bundle_id, bundle_digest, files: [{path, code}]}` for the selected bundle while its measurement is incomplete (fewer than three assessors with both a review and a prediction on it), with every pinned file whose working copy differs. `code` is `publication_artifact_changed` for other bytes, `artifact_missing` for a missing file, and `unsafe_path` for a symlink, a directory or a path under a symlinked directory. The field is null when every file equals its pinned bytes, when the measurement is complete, when no bundle is selected, and outside the research profile. Reading it writes nothing. `restore --bundle DIGEST` puts the pinned bytes back (see "Review, publication, and verification"). `status --summary` carries the same drift in a bounded form: `bundle_id` cut at 64 characters with `bundle_id_truncated`, `bundle_digest` whole, and for each file its `path` cut at 128 characters with `path_truncated` and its `code` whole. When the summary still exceeds 16 KiB, it first omits Grand Challenge criterion ids (counted in `omitted_criterion_ids`), then cuts the longest path by 16 characters at a time while that path is longer than 32 characters, marking each cut path, then cuts `waiting` to no fewer than 32 characters and the `next_hint` fields `explanation` to no fewer than 32 and `version_id`, `work_id`, `collection_id` and `unit_id` to no fewer than 16, listing each cut hint field in `next_hint.truncated_fields`. `waiting` carries no mark of its own beyond `display_strings_may_be_truncated`. Every file entry stays in the summary. The default `status` keeps the full names.
 
-At stage `write`, `status` and `next` also carry one `draft_marker_missing` obligation while no draft record exists, or while `.exactory/draft.json` (the marker) is not a regular file that holds the JSON of the draft record. The comparison is of parsed JSON, not of bytes, and it applies no default: a record that holds `version` differs from a file without it. The full list appends the obligation after the other obligations, and both commands select it as `next`, so `status --summary` and `next --summary` carry it as `next_hint`. `by_code` of the summaries orders codes by count and then by name, not by `next`. The obligation carries `stage` (`write`), `path` (`.exactory/draft.json`) and `missing_fields`: the objective fields among `title` and `category` that are absent while neither record nor entry exists, and an empty list otherwise. The hint carries the fixed hint keys `code`, `version_id`, `work_id`, `collection_id`, `unit_id` and `explanation`, with the four identifiers null for this obligation and the explanation cut at 120 characters, and `truncated_fields` and `details_required: true`. It carries no `path`, `stage` or `missing_fields`. A summary that exceeds its size bound can cut the explanation shorter and then lists it in `next_hint.truncated_fields`. Every explanation names the step of its state within 120 characters. The states and their steps: (1) A draft record exists, and the marker is missing, holds other or invalid JSON, or is a symbolic link: `export` (its default `--kind workspace`) writes the marker from the record again. It replaces a link and leaves the link's target alone. (2) A draft record exists, and the entry is a directory or another type: move the entry to an unused name in `.exactory/`, then `export`. (3) No draft record exists, and the marker is a regular file that holds a JSON object whose `version` is absent, 1 or 2: `adopt` records that object as the draft, as it is and without adding `version`. Its payload, sent with the usual `--expected-revision` and `--request-id`, names `.exactory/draft.json` in `files` and gives an `id`, a `reason` and the current `profile` and `target` exactly (`configuration_conflict` otherwise). `exactory-draft init` refuses the directory while the file exists. (4) No draft record exists, and the entry is a symbolic link (dangling included), a directory, or a regular file that is not such an object (`adopt` answers `invalid_json` or `migration_required`): move the entry to an unused name in `.exactory/`, for example `mv -n .exactory/draft.json .exactory/draft.json.saved`, with no trailing slash on either path and a name that no entry holds yet (`-n` does not overwrite an existing file of that name, and the entry then stays in place), then run `status` again and take the step of the state it reports. The saved entry is not an input of `adopt`. (5) Neither record nor entry exists, and `missing_fields` is not empty: `exactory-draft init --title TITLE --category CATEGORY` in the workspace root records the draft from its own values and writes the marker. The objective does not change. (6) Neither exists, `missing_fields` is empty, and the study status is not `done`: `exactory-lab state set --stage write` records the draft from the objective. (7) Neither exists, `missing_fields` is empty, and the status is `done`: `exactory-draft init` with the objective's `title` and `category`. The status stays `done`, whereas a same-stage update whose status stays `done` checks the `manuscript` gate and the `readiness` gate (or the selected `manuscript-readiness` gate) first. Reading `status` writes nothing and never reads the target of a link.
+At stage `write`, `status` and `next` also carry one `draft_marker_missing` obligation while no draft record exists, or while `.exactory/draft.json` (the marker) is not a regular file that holds the JSON of the draft record. The comparison is of parsed JSON, not of bytes, and it applies no default: a record that holds `version` differs from a file without it. The full list appends the obligation after the other obligations, and both commands select it as `next`, so `status --summary` and `next --summary` carry it as `next_hint`. `by_code` of the summaries orders codes by count and then by name, not by `next`. The obligation carries `stage` (`write`), `path` (`.exactory/draft.json`) and `missing_fields`: the objective fields among `title` and `category` that are absent while neither record nor entry exists, and an empty list otherwise. The hint carries the fixed hint keys `code`, `version_id`, `work_id`, `collection_id`, `unit_id` and `explanation`, with the four identifiers null for this obligation and the explanation cut at 120 characters, and `truncated_fields` and `details_required: true`. It carries no `path`, `stage` or `missing_fields`. A summary that exceeds its size bound can cut the explanation shorter and then lists it in `next_hint.truncated_fields`. Every explanation names the step of its state within 120 characters. The states and their steps: (1) A draft record exists, and the marker is missing, holds other or invalid JSON, or is a symbolic link: `export` (its default `--kind workspace`) writes the marker from the record again. It replaces a link and leaves the link's target alone. (2) A draft record exists, and the entry is a directory or another type: move the entry to an unused name in `.exactory/`, then `export`. (3) No draft record exists, and the marker is a regular file that holds a JSON object whose `version` is absent, 1 or 2: `adopt` records that object as the draft, as it is and without adding `version`. Its payload, sent with the usual `--expected-revision` and `--request-id`, names `.exactory/draft.json` in `files` and gives an `id`, a `reason` and the current `profile` and `target` exactly (`configuration_conflict` otherwise). `exactory draft init` refuses the directory while the file exists. (4) No draft record exists, and the entry is a symbolic link (dangling included), a directory, or a regular file that is not such an object (`adopt` answers `invalid_json` or `migration_required`): move the entry to an unused name in `.exactory/`, for example `mv -n .exactory/draft.json .exactory/draft.json.saved`, with no trailing slash on either path and a name that no entry holds yet (`-n` does not overwrite an existing file of that name, and the entry then stays in place), then run `status` again and take the step of the state it reports. The saved entry is not an input of `adopt`. (5) Neither record nor entry exists, and `missing_fields` is not empty: `exactory draft init --title TITLE --category CATEGORY` in the workspace root records the draft from its own values and writes the marker. The objective does not change. (6) Neither exists, `missing_fields` is empty, and the study status is not `done`: `exactory lab state set --stage write` records the draft from the objective. (7) Neither exists, `missing_fields` is empty, and the status is `done`: `exactory draft init` with the objective's `title` and `category`. The status stays `done`, whereas a same-stage update whose status stays `done` checks the `manuscript` gate and the `readiness` gate (or the selected `manuscript-readiness` gate) first. Reading `status` writes nothing and never reads the target of a link.
 
 The optional `--summary` flag on `status` and `next` returns a bounded advisory view. It runs the same current-state evaluation as the default command. It does not change research obligations, authorize a transition, or reduce required reading. `status --summary` is limited to 16 KiB and `next --summary` to 4 KiB of UTF-8 JSON. Counts distinguish displayed and omitted obligations. Hints can omit or truncate details and must not be used directly as mutation payloads. One exception is `next_step` of `next_hint`, the first action of the selected obligation of a staged review, which is copied exactly when it fits in 1,024 bytes and is otherwise null, with `omitted_next_steps` counting the actions not shown; `status --summary` adds `review_slots: {occupied, complete, incomplete, pending}` when the record holds a staged review, and `review_parts: {count, examples, omitted}` when it holds a parts v2 series ([Reviews in fresh parts](#reviews-in-fresh-parts)): one example per series, its latest turn with `kind`, `turn`, `units_carded`, `units_remaining`, `complete`, the ids cut at 64 characters and `blocked` when set, at most 20 examples and fewer when the summary exceeds its bound. The full `status` carries the progress of every parts turn under `review.assignments.<id>.review_parts`, and the `next_hint` of a `review_parts_pending` obligation adds `review_parts` with the kind, the turn, the units carded and remaining, the adapter, the series id and `blocked`. `status --summary` also reports `evaluation` counters (objects verified, readings assessed, graph builds, elapsed seconds); they describe this invocation and are never stored. Full reports retain the exact current data; summaries remain advisory views.
 
@@ -10395,7 +10911,9 @@ Under `sampled-v1` the cohort gate requires a current sample of the scoped colle
 
 `check-claims --file FILE` is read-only. `FILE` holds the `claim_evidence` array of a `manuscript` payload, `[{claim_id, evidence: [reference, ...]}]`, or the whole payload, whose `claim_evidence` the command reads, under the payload rules of "Inputs and receipts". The command compares each reference with the evidence of the current assessed candidate, the candidate that `manuscript` pins (`candidate_checkpoint_missing`, with the obligations in the details, while no candidate exists). It needs neither the readiness review nor the write decision, so it runs while the mapping is built, before the readiness review and before the pin. A reference matches when it equals a candidate reference as a whole, key order aside, so a reference with another locator or artifact is outside the candidate. When every reference matches, the command exits 0 and prints `{revision, mismatches: []}`. Otherwise it exits 1 with `publication_evidence_mismatch`: the message names the first claim id and reference outside the candidate, and `mismatches` in the details lists every `{claim_id, evidence}` pair in mapping order. A file that is not an array, or a payload without `claim_evidence`, is `publication_claims_missing`. A claim whose `evidence` is not a nonempty array is `publication_evidence_mismatch`, and the command stops at that claim. The command checks the evidence only. The pin still checks the claim ids against the claims file, the citation accounting, the readiness review and the decision.
 
-SQLite is authoritative for the managed records. Workspace JSON, decision logs, and the output views in `final/` and `intermediate/` are projections of those records. Editing them cannot authorize work. `.exactory/problem-deposit.json` is a recovery journal, not a projection: the deposit commands read it, `attach-problem` requires it, and `export --kind workspace` does not rebuild it. When the store keeps no record of a direct deposit, `.exactory/deposit.json` holds the only local copy of that deposit and a projection export can replace the file; copy its state out first, as the command's message says. The harness publishes these files read-only, mode `0400`: the workspace projections `.exactory/study.json`, `draft.json`, `deposit.json` and `decisions.jsonl`, the recovery journal `.exactory/problem-deposit.json`, the markers `.exactory/output-views.json` and `output-views-dirty.json`, the report of `exactory-check lookup` (`.exactory/citation-check.json`, or the `--out` path) with `citation-cache.json` beside it, the report of `exactory-derive check` (`.exactory/derivation-check.json`), the authorship record `.exactory/authorship.json` and the autopilot counter `.exactory/autopilot_count` that the hooks write, the output views, and the packet, problem, native and literature exports. Each is published atomically: the writer writes a temporary file in the same directory, sets the final mode, syncs it, renames it over the target and syncs the directory, so an interruption before the rename leaves the previous file intact. A direct write to such a file, a shell redirection `>` or `>>` or a Python `open` for writing or appending, fails with a permission error; the commands and the hooks still update it. This stops accidental direct writes only: the same user can still change the mode, unlink or replace a file through its writable directory. A reader never requires the mode: a workspace written before 0.76.0 with writable files reads as before, `record-check` makes its disposable copy writable and its checks pass, and the next native write publishes such a file again read-only, also when its bytes are unchanged. The work files of an owned probe are published with mode `0600`, the artifact objects under `research/sources/objects/` keep their own publication with mode `0444`, and `research.sqlite3` and the lock files keep their handling. `export --kind workspace` rebuilds workspace projections from current history; `export --kind outputs` renders `final/` and `intermediate/` again (next section); run reconciliation repairs execution projections. `exactory-lab decide` retains immutable decisions with revision/request identity and preserves any old decision-log bytes. Explicit `adopt` archives selected legacy paths and exposes pending obligations without rewriting their old scientific claims.
+The append-only v2 store at `.exactory/store-v2.json` is authoritative for
+shared records. Generated views and decision logs are projections. Native
+journals and managed math trees have separate integrity checks.
 
 ### Final and intermediate outputs
 
@@ -10403,56 +10921,39 @@ SQLite is authoritative for the managed records. Workspace JSON, decision logs, 
 
 `intermediate/` holds every other output. `reviews/<role>/<root assignment id>/series.json` and `<NN>-<assignment id>.<run id>.json` show each reviewer series, the turns of one lineage (an adjudicator's turns are grouped by session): `series.json` lists each turn with its link, slot, packet reference, runs, their status, error, usage, refusal and correction, the selected run and the record that adopted the turn, and the file of a run holds its output; a correction's output is `<NN>-<assignment id>.<correction id>.json`. A run of an ordinary call that has started and has no recorded attempt has the status `pending`, and so has a correction whose call has no recorded result. The turns of a parts v2 series are grouped under the series id, each with a `review_parts` progress object (`protocol`, `adapter`, `series_assignment_id`, `kind`, `turn`, the allowances, the estimates, the evaluated progress and the next actions) and each run with `output_path`: the outputs of read, combine and check turns and the request form of a final stay here, and the selected final output of a complete series is written under `final/reviews/<role>/<series assignment id>/`, an ordinary final as `<NN>-<assignment id>.<run id>.json` and a corrected final as `<NN>-<assignment id>.<correction id>.corrected.json` (`corrected_output_path`); the index entries of both carry `series_assignment_id`, `turn`, `adapter` and `review_parts_kind`. When the assignment of a turn is of a posted statement, the `next` list of its `review_parts` object is `[]` ([Problem creation](#problem-creation)). A controller's turn of a staged review adds `raw_output_digest` and `effective`, with its effective output in `<NN>-<assignment id>.effective.json`, and a child's turn names its `task_id`; `reviews/staged/<kind>/<id>.json` holds the records of the staged reviews (epochs, tasks, execution plans, task executions, reservations, observations, acceptance receipts, pool memberships, the capacity policy, slot heads, dispatch records and composition plans) and, under `review_call_observation`, the captured answers of the ordinary reviewer calls. The other entries are `reviews/routes/<route id>/route.json` and `probes/<probe id>.json`; `reviews/usage.json`, the review call usage with the allowance, the charged calls and the remaining calls under `review_budget`; `reviews/packets/<assignment id>/` and `reviews/packets/<kind>-r<revision>/`, the default destinations of the packet exports, with a numeric suffix when the directory exists; `problem/candidates/<record id>.json`; `problem/forming/<record id>.json` for each forming call and `problem/form-outcomes/<record id>.json` for each outcome of a form, where the index entry of an outcome that a later outcome of the same item supersedes names it under `superseded_by`; `lab/probes/<probe id>/probe.json`, `lab/artifacts/<id>.json` for a local artifact that no pin ties to a probe, `lab/runs/<admission id>/run.json`, `result.json` and `log.txt`, and `lab/executions/<id>.json` for an execution that no outcome names; `study/bundles/<bundle id>.json` for the bundles that were neither selected nor deposited, `study/score-history.json` (every recorded manuscript review in recorded order), `study/remote-intents/` and `study/remote-observations/`; `checks/citation-check.json` and `checks/derivation-check.json`, copies of the reports in `.exactory/`; `literature/exports/`, the destination of `export --kind foundation`; `legacy/<original path>/`, the copies that a session moved there once; and `math/<rel>/`, rendered by the controller. A run output of at most 1 MiB is copied; a larger, sealed, missing or corrupt one is listed in `series.json` with `output_listed` set to `over_1_mib`, `sealed`, `artifact_missing` or `artifact_corrupt`.
 
-Each folder has `README.md` and `index.json`. The index lists every file with its `type` (`view`, `controller`, `export`, `legacy`), the `kind`, `id`, `recorded_revision` and `status` of its record (`current`, `superseded`, `historical`, `not_selected`), an `error` when the file could not be written, and every other file under `unowned`. The marker `.exactory/output-views.json` records the rendered revision, the digest of the event at that revision, the plugin version and the size, modification time and digest of every owned file. Each recording command of `exactory-research`, `exactory-lab`, `exactory-draft`, `exactory-cohort` and `exactory` (`submit`, `verify`, `reconcile`) renders once after its last commit, outside every store lock, under its own lock `.exactory/output-views.lock`; read commands and `--check` render nothing. `review-series` also renders after each action that it executes and at a terminal stop ([Review chains and `review-series`](#review-chains-and-review-series)), and a problem export renders every view before it returns. A command that starts an ordinary reviewer call renders once more, after the start record of the new call is committed and before the request is sent: `review-run` of an assignment that is no task of a staged review, `review-probe` and `review-output-correction`. This also holds when `review-series` executes such a `review-run`. When this render gets the renderer lock, the views show the call while it runs: `series.json` lists its run with the status `pending`, and `reviews/routes/<route id>/probes/<probe id>.json` holds the `invocation` of a route probe with `probe` null. The render at the start of a call does not wait for the lock. When another renderer holds it, the request is sent at once, and the views show the call after a later render. A replay, a call that resumes a committed start and a task of a staged review render nothing at their start. A render that does not get the lock writes the dirty marker `.exactory/output-views-dirty.json` and tries the lock once more without a wait. The render at the end of a command waits up to one second for the lock first. A render that holds the lock looks for the dirty marker after its pass. When it finds one, it runs one more pass, which reads the records again, and it runs no third pass. A marker that is left is consumed by the next render that takes the lock, which renders every view again. This automatic render builds no model when nothing needs an update: the marker shows a complete render under the installed plugin version with the current inputs, no dirty marker is pending, and no record of a view kind changed since the marker's revision; the marker then takes the current revision. Otherwise, and on every `export --kind outputs`, the render builds the whole model from the records and writes it: a file whose bytes are unchanged and that has no write bits stays in place, a writable owned file is published again even when its bytes match, a file whose bytes differ is written, and the owned files that the model no longer produces are removed; the render never overwrites a file that it does not own (`output_view_conflict` on the entry). The read-only mode is not a condition for reading a view. A failed render prints one warning line on stderr and leaves the command's result and exit status unchanged. `export --kind outputs` renders every view again and returns `{revision, files: {final, intermediate}, errors}`. `status` and `next` carry `advisories` with one `output_views_stale` entry while the views may not show the current records; its `reason` is `shared_workspace_root` (a store at a controller root whose parent also holds a store renders nothing), `marker_unreadable`, `render_failed` (with `path` and `error`), `file_errors` (the first path with an error), `render_deferred` (a render did not get the renderer lock and left the dirty marker, named in `path`, and no later render has finished that work; the next recording command or `export --kind outputs` renders every view again), `not_rendered`, `plugin_changed`, `history_changed` or `behind`. When several of these hold, the entry has the first of them in this order, so a failure of the last render is reported before a deferred render. A field that does not apply to the reason is null. `status --summary` and `next --summary` add `advisories: [{code, reason}]` only when the list is not empty. The advisory never changes `ready`, `obligations`, `counts` or `next`, and no gate reads it. The guard hook refuses `Write`, `Edit` and `NotebookEdit` into `<workspace root>/final/` and `<workspace root>/intermediate/` (only these two direct children, so `draft/final/` is not guarded), except `intermediate/legacy/`, when the workspace root holds `.exactory/output-views.json`, or a folder in it holds `.search/output-views.json` (a controller root), or a controller root in it (`.search/tree.json`) holds `.exactory/output-views.json` (a research store located at the controller root); shell commands are not inspected, and each render checks the files it owns.
-
-A genuine hot SQLite rollback journal makes default reads return `store_recovery_required`. Use `exactory-research recover`, optionally with `--expected-revision`, to request native SQLite rollback recovery after path checks. This preserves committed history, migrates no schema, resets no accounts, and satisfies no research gate.
+Use `exactory research export --workspace W` to regenerate shared output
+views when authorized. Use `exactory math search render` with revision and
+request ID separately for managed math views. Neither is a resume check.
 
 ### Record check
 
-`record-check --workspace W [--keep-clone DIR] [--time-budget SECONDS]` qualifies a copy of a research record offline, in six steps, and prints a JSON report. `--workspace` is required, and the command has no `--check` flag. It never opens a SQLite connection on `W`. It copies `W` file by file (APFS `clonefile` on macOS) into a clone in a new temporary directory outside `W` and checks the copy (`PRAGMA integrity_check` and the store's full history validation); it copies up to three times until one copy is consistent, otherwise the `snapshot` step fails with `record_snapshot_inconsistent`. The clone is removed when the command ends. `--keep-clone DIR` keeps the clone at `DIR`, which must not exist and must be outside `W` (`unsafe_path` otherwise).
+```sh
+exactory research record-check --workspace W
+```
 
-Since 0.90.0 the report holds `series_stops` beside `steps`: the endings of `review-series` that the record retains (the receipt of an ending, in [Review chains and `review-series`](#review-chains-and-review-series)). The command reads them from the `review_series_stop` records of the clone and from the files under `.exactory/series-endings/` of `W`. The list holds the latest ending of each head assignment and every ending whose code has no row in the stop registry. An entry gives `place` (`store` or `workspace`), `id` or `path`, `assignment_id`, `state`, `code`, `stop_class`, `listed`, `refused_action` and `recorded_revision`. An ending with `listed: false` carries `finding: "record_unlisted_stop"`. A file that is not a valid ending is listed with `finding: "record_json_invalid"` and its `error`. The files are read before the copy, so the list holds them also when `snapshot` fails; it then holds one more entry, `{place: "store", status: "not_read", error, message}`, with the error of the snapshot, because the endings of the store were not read. An entry with a `finding` or with `status: "not_read"` keeps `ready` false, whatever the steps report. The step `continuation` fails with `record_unlisted_stop` when the plan of a chain head is a `handoff` or a `stop` whose code has no row; the details are that plan.
+The command opens the existing v2 store, replays its snapshot and verifies
+referenced artifacts. It checks each distinct path, digest and size binding.
+For example, a healthy store can return
 
-The six steps run in this order. The first failed step ends the check, and the later steps do not run:
+```json
+{"ready":true,"revision":10,"checked_records":8,"checked_artifacts":3,"issues":[]}
+```
 
-1. `snapshot`: the consistent copy, with its revision and the number of copies.
-2. `integrity`: every artifact of the store named by any historical event verifies, superseded records included. An artifact of the store is a reference whose `path` is under `research/sources/objects` or `research/sources/sealed`. The result counts the verified artifacts as `artifacts`. Any other descriptor with `path`, `sha256` and `media_type` (for example the publication scope's projection of a workspace file) is not read. The result counts those descriptors as `workspace_descriptors`. A store reference that lacks a field or whose bytes differ fails the step. When the record holds a carry ([Carried objections](#carried-objections)), the step also opens every retained proof and verifies each carry from it, without opening a source workspace. The result counts them as `problem_objection_carries`. A proof that does not reproduce its carry fails the step with `problem_objection_provenance_invalid`.
-3. `reconstruction`: every retained probe request, reviewer request, output-correction request and frozen staged request must rebuild byte for byte under a supported fit order or an applicable historical form, described below. Since 0.74.0, when no supported fit order rebuilds a retained probe or reviewer request whose observation is `failed` with a null `output`, and the invocation, request, route, packet, prompt and history bindings of that observation match, the step also tries five historical forms against the whole serialized request, byte for byte: the unlabelled probe request (for a probe) and, for a reviewer invocation, the labelled pre-fit local request, the Codex order before source capacity, the Claude order before the full-text steps and complete-source exact text v1. A match is reported in the step's `invocations` entry of that request as `historical_profile` (`unlabelled-probe`, `labelled-pre-fit-local`, `codex-order-before-source-capacity`, `claude-order-before-full-text-steps` or `complete-source-exact-text-v1`) and authenticates nothing: the observation stays failed, and dispatch, authentication and `ci/record_fingerprint.py` are unchanged. If neither a supported fit order nor an applicable historical form rebuilds the request, the step fails with `record_request_changed`, also when the previous release fails on the same request. Its details name `kind` and `invocation_id` for a probe, reviewer or correction request, and `assignment_id` and `id` for a frozen staged request; a probe whose instructions no longer match their manifest has no details.
-4. `authentication`: each observation authenticates as before and keeps its classification; failed, imported and pending history stays as it is (a failed attempt need not become ready). The result lists every assignment under `assignments`, keyed by its id, as `{ready, attempt_id, refusal_codes}`, where `refusal_codes` holds the codes of the obligations of its state. When the record holds openness findings, the result lists each of them under `openness_findings`, keyed by its id, as `{minimum_version, obligations}`, with the obligations that the finding has against the statement and the evidence of today. An assignment that is not ready and a stale finding do not fail the step. When the record holds link records of `search deliver-attempt` (`native_acceptance_review`), the step also compares each link with the review that the store holds: the final turn of the linked review is a ready native mathematical review with the assignment, the attempt, the output digest and the reviewer attestation that the link names. The result lists the links under `acceptance_reviews`. A link that does not match fails the step with `record_acceptance_review_changed`, whose details give `link_id` and `acceptance_id`. One case fails earlier and under another code. When the linked review ran as a reading chain or as a series in parts, the step first finds the final turn of that chain or series. When no final turn returned the result, or the chain or series has more than one live continuation, the step fails with the code and the details of that check: `openness_reading_incomplete` or `review_parts_incomplete`, each with `assignment_id`, or `review_source_continuation_fork` with `assignment_ids`.
-5. `continuation`: for every chain head, `plan_next` and the transitions that stay local. The offline executor runs only `review-assignment`, `value-review`, `review-adjudication` and `problem-openness`, and only on the clone. A `review-run` action (`run`, `wait`, `resume`) is never executed: its request is rebuilt, its delivery validated and `review_preflight.check_request` applied. Each chain ends at a boundary: `done`; `run` or `wait` (the prospective request is rebuilt and passes its checks); `pending` (a live worker or a call to finish); `handoff` or `stop` with a code that the check accepts (the handoffs and the outcomes of [Review chains and `review-series`](#review-chains-and-review-series), except `review_input_too_large` and `review_format_unsupported`, which fail the step when a plan stops with them); `decision` (below); or `controller` (a native head that is not an openness chain belongs to the math-solver controller, which the `report` step reads). The step fails on an unknown stop code, an action outside the allowlist (`qualification_unavailable`), an unknown plan state (`record_unknown_action`) or a repeated unchanged action (`review_series_no_progress`).
-6. `report`: the three report readers, `status`, `next` and `obligations` (one page of each obligation code), each run under the time budget (below). The math-solver readers run under the same budget. They are `exactory-math search status` and `search next`, which read each math-solver controller found on disk inside the clone (never through the registry of absolute paths), with `--attack-root` set to the cloned root. A reader that does not stay within the budget fails with `record_command_timeout`, and a math-solver reader that refuses fails with `record_math_read_failed`. A failed reader fails the step with `record_report_failed`, and the step keeps its `result`. The `result` gives a row for each report reader under `commands` and a row for the math-solver readers under `math`. Each row gives `seconds` (the elapsed time), `processor_seconds` and, after a failure, the reader's `error`.
+Use both exit status 0 and `ready: true`. Artifact failures give `ready: false`,
+exit 1 and `issues` with `kind`, `key`, `path` and `error`. A missing or
+invalid store can fail before a JSON report exists. Preserve the record and
+report the failure. Do not initialize a substitute store.
 
-Decision stops. A refusal of an allowed action for route capacity means that the chain cannot finish on that route with that material; the next step is a decision (a route with a larger limit, or less material). The codes are `review_chain_projection_over_limit` (since 0.90.0: a reading chain cannot keep its requests within the route limit), `review_input_too_large` in the phase `final_preflight` (the same refusal of the mandatory final input in a record of an earlier release), `review_parts_frame_too_large`, `review_parts_inventory_too_large` and `review_parts_final_too_large`. Each is listed under the continuation result's `decision_stops` with `head_id`, `command`, `code` and `details`, and the record passes the step. Every other refusal keeps its result.
-
-`--time-budget SECONDS` bounds the processor time of each reader of the `report` step, to catch a runaway cost. It is a finite positive number of seconds, at most 100000000, default 10800. Input that the option parser rejects, for example `abc`, ends the command with a usage error and exit status 2, and a value that the parser accepts but that is not finite or is outside this range is refused with `invalid_input` before the command copies `W`. The maximum is a limit of the harness, chosen inside the range of values that macOS accepts for an interval timer. The default rests on two measurements made for 0.85.3 on one machine. A report reader of the largest live record used 1,186 to 1,231 seconds of processor time. A fixed Python workload used 3.1 to 3.7 times as much processor time when it ran on the efficiency cores of that machine.
-
-Since 0.85.3 the budget counts processor time (user and system time), not elapsed time. The processor time of a reader is that of the check process during the reader, plus that of the child processes that ended during the reader. The time that a reader waits while other processes use the machine is not processor time. A reader can therefore take longer than the budget in elapsed time and pass.
-
-- A report reader runs in the check process, under a processor-time timer (`ITIMER_PROF`, signal `SIGPROF`) that the check arms with the budget. The timer stops the reader when the check process has used the budget during the reader. A `SIGPROF` that arrives after the reader returns, before the check disarms the timer, counts as the same stop.
-- A math-solver reader runs as a child process. A short launcher arms the same kind of timer with the budget and then replaces itself with the reader command (`os.execv`). The timer stays armed in the reader, and `SIGPROF` ends the reader when the reader has used the budget.
-
-After a reader of either kind ends, the check compares the reader's processor time with the budget. A reader that the timer stopped, or whose processor time is larger than the budget, fails with `record_command_timeout`.
-
-The message of `record_command_timeout` names the reader and the budget. The details give `command`, `budget_seconds`, `processor_seconds` and `seconds`. For a report reader, `command` is the reader's name. For a math-solver reader, it is the reader command without the launcher, and the details add `attack_root`. When the timer stops a reader before the reader finishes, `processor_seconds` shows where the reader stopped, not what the reader needs. The error decides nothing about the record. When a reader fails with `record_command_timeout`, run `record-check` again with a larger `--time-budget`. The comparison with the previous release is part of the release procedure, not of the command.
-
-Local tool limits. A local tool has its own limit of elapsed time, which `--time-budget` does not change. For example, `pdftoppm` has 60 seconds to render one page of a PDF that a review cites. When a tool does not finish within its limit, the step or the reader that reached the tool fails with `local_tool_timeout`. The details give `tool` and `budget_seconds`, which is the limit of the tool. The error decides nothing about the record. The harness records no refusal and keeps no result of the unfinished tool, and a review whose page did not render keeps its standing. Outside `record-check`, a command of `exactory-research`, `exactory`, `exactory-draft` or `exactory-lab` that reaches such a tool ends with the same code in a JSON error and with exit status 1. When the machine has less load, run the command again.
-
-Local reads. The command permits, and records in `local_reads`, the reads of a reviewer runtime (`route_runtime:<adapter>`: a Codex route reads `codex --version`; the Claude route launches nothing), the runtime fingerprint of a route, and `pdf_render` (the pinned PDF renderer `pdftoppm`; its temporary files stay inside the clone). Every row has `kind` and, inside a step, `step`; a runtime row has `executable` (null when nothing is launched); a `pdf_render` row has `executable` and `directory`; a fingerprint row has neither. Every other external effect is refused: network connections, acquisitions, reviewer calls, publication, worker launches and other processes. A step that needs one fails with `qualification_unavailable` and its step and reason.
-
-Isolation. On macOS the steps after `snapshot` run under `/usr/bin/sandbox-exec` with a profile that denies outbound network, every read under `W`, and writes outside the clone and the report directory; the report says `isolation` `sandbox-exec`. Where the profile cannot be applied (for example inside another sandbox), `isolation` is `unavailable` with `isolation_reason`, and the refusal of external effects inside the process stays active.
-
-The report: `ready`, `workspace`, `clone`, `steps` (each with `step`, `status`, `seconds`, `processor_seconds` and `result` or `error`), `local_reads`, `time_budget_seconds`, `isolation` (and `isolation_reason`) and `runtime` (`harness_version`, `harness_root`, `python_executable`, `python_version`). `runtime` names the version and the files that actually ran; run through a record's own wrapper, the command shows the version that the wrapper runs. The command prints the report and exits 0 when `ready` is true, 1 otherwise. An error before the report (`invalid_input`, `unsafe_path`) prints the error JSON on stderr and exits 1.
-
-Activation of a new version for a record:
-
-1. Before an existing managed record is used with a new harness version, run `record-check` with that version on the record; the command makes the copy. This holds for every record: one whose wrapper pins a version, and one that runs the harness from PATH.
-2. When the report says `ready` true, update the version that the record's wrapper pins, or the command resolution that the record uses. Verify the executable path and the version that the record's command actually runs (the report's `runtime`, when the check ran through that command). Start a new session so that the new hooks load.
-3. When `ready` is false, the record stays on the version it runs. Report the failed step and its `error` in the summary. Continue the work on that version. A historical request that no release rebuilds fails the `reconstruction` step under every version, so such a record stays on its version.
-4. A running session keeps the version it loaded; the plugin cache is updated only when no session that loaded it runs.
-
-The release procedure for live records is for maintainers; `misc/harness-improvement/LIVE-RECORDS.md` states it.
+There is no clone, migration, repair, runtime identification, review execution
+or controller replay. The report has no `steps` or `runtime` fields. Check
+`command -v exactory` and `exactory --version` directly. Follow
+[Stage 0](#stage-0-resume) to inspect native history and independently replay
+each associated managed objective before changing versions.
 
 ### Import an original OAI cohort traversal
+
+**Historical compatibility.** This section describes retained OAI imports.
+The Rust research CLI has no command to initiate this legacy operation.
 
 `import-oai-cohort` repairs enumeration of an existing collection without changing its four-field frozen definition. It supports primary category `math-ph` and the official `physics:math-ph` subject set only. Supply one original XML response per `pages` entry, ordered from the first `ListRecords` request through the terminating response. `response_file` is relative to the research workspace; absolute paths, traversal and symlinks are rejected. The command validates every record before filtering, including records outside the frozen submission window. It rejects incomplete or repeated tokens, duplicate article identities, protocol errors, deleted records, malformed fields, missing categories, invalid dates and incomplete version-number histories.
 

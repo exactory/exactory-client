@@ -160,6 +160,7 @@ fn cli_multiphase_replay_isolated_review_standing_and_pivot_literature_check() -
     );
 
     // Propose + isolated same-family review + render + status via CLI.
+    seed_study_blobs(&ws.path().join("attack"))?;
     let prop_path = ws.path().join("work/prop.json");
     fs::write(
         &prop_path,
@@ -173,9 +174,9 @@ fn cli_multiphase_replay_isolated_review_standing_and_pivot_literature_check() -
             "claim": claim,
             "task": {"kind": "proof"},
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "spectral", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "spectral", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 12, "max_runs": 10, "timeout_seconds": 120, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -267,5 +268,23 @@ fn cli_multiphase_replay_isolated_review_standing_and_pivot_literature_check() -
     let tree_md = fs::read_to_string(ws.path().join("attack/SEARCH_TREE.md"))?;
     assert!(tree_md.contains("isolated_same_family_review"));
     assert!(tree_md.contains("## Pivot Literature Checks"));
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
+    }
     Ok(())
 }

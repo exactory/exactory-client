@@ -119,4 +119,4 @@ of statement, stage, or direction.
   the enemy before step 6 weights it.
 - An entry dispatched before the study record exists. Check:
   `journal add` refuses a move whose `study/replace-existence-with-probability.md` is missing
-  or empty (`../harness/README.md`).
+  or empty ([study before dispatch](../SKILL.md#the-walk)).

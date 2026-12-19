@@ -99,10 +99,11 @@ fn build_proposal(
         "native_parent": native_parent,
         "claim": claim,
         "task": {"kind": "proof"},
+        "retreat_criteria": ["switch methods"],
         "studies": {
-            "problem": "a".repeat(64),
-            "novelty": "b".repeat(64),
-            "strategies": [{"method": method, "digest": "c".repeat(64)}]
+            "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+            "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+            "strategies": [{"method": method, "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
         },
         "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 120, "workers": 1},
         "account": {"mode": "new", "historical_usage": "known"}
@@ -1013,6 +1014,7 @@ fn round4_reg03_p0_c_explicit_proof_dependency_conflicted_invalidates_witness_an
     let verifier_td = tempdir()?;
     let verifier_dir = verifier_td.path().join("verifier");
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let contract = build_contract("n-root", "reviewed");
     let claim_root = contract["original_claim"].clone();
     let claim_dep = build_claim(
@@ -1144,7 +1146,7 @@ fn round4_reg03_p0_c_explicit_proof_dependency_conflicted_invalidates_witness_an
     rev = run(
         "begin",
         Some(&n_dep),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-dep",
     )?["revision"]
@@ -1157,7 +1159,7 @@ fn round4_reg03_p0_c_explicit_proof_dependency_conflicted_invalidates_witness_an
             "kind": "proof",
             "obligation_id": ob_dep,
             "claim": claim_dep,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_dep]
         }),
         rev,
@@ -1220,7 +1222,7 @@ fn round4_reg03_p0_c_explicit_proof_dependency_conflicted_invalidates_witness_an
     rev = run(
         "retreat",
         Some(&n_dep),
-        json!({"reason": "done"}),
+        json!({"criterion_id":"switch methods","reason": "done"}),
         rev,
         "ret-dep",
     )?["revision"]
@@ -1231,7 +1233,7 @@ fn round4_reg03_p0_c_explicit_proof_dependency_conflicted_invalidates_witness_an
     rev = run(
         "begin",
         Some(&n_root),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-root",
     )?["revision"]
@@ -1244,7 +1246,7 @@ fn round4_reg03_p0_c_explicit_proof_dependency_conflicted_invalidates_witness_an
             "kind": "proof",
             "obligation_id": "obligation-000001",
             "claim": claim_root,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_root],
             "dependency_ids": [acc_dep_id]
         }),
@@ -1320,21 +1322,13 @@ fn round4_reg03_p0_c_explicit_proof_dependency_conflicted_invalidates_witness_an
     rev = run(
         "retreat",
         Some(&n_root),
-        json!({"reason": "recheck dep"}),
+        json!({"criterion_id":"switch methods","reason": "recheck dep"}),
         rev,
         "ret-root",
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    rev = run(
-        "begin",
-        Some(&n_dep),
-        json!({"move": 2, "author_id": "author-1", "runs_used": 1}),
-        rev,
-        "beg-dep2",
-    )?["revision"]
-        .as_u64()
-        .ok_or("rev")?;
+    // The later independent result needs no new execution on the retired node.
     let (ev_cex, _) = write_step_evidence(
         &attack_root,
         "n-dep",
@@ -1351,7 +1345,7 @@ fn round4_reg03_p0_c_explicit_proof_dependency_conflicted_invalidates_witness_an
             "intended_outcome": "counterexample",
             "obligation_id": ob_dep,
             "claim": claim_dep,
-            "origin": {"kind": "journal_move", "move": 2},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-2"},
             "evidence_digests": [ev_cex]
         }),
         rev,
@@ -1436,6 +1430,7 @@ fn round4_reg04_p0_d_strict_policy_conclusion_refuses_weaker_route_and_premise()
     let verifier_td = tempdir()?;
     let verifier_dir = verifier_td.path().join("verifier");
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let contract = build_contract("n-root", "lean-kernel");
     let claim_root = contract["original_claim"].clone();
     let claim_sub = build_claim(
@@ -1576,7 +1571,7 @@ fn round4_reg04_p0_d_strict_policy_conclusion_refuses_weaker_route_and_premise()
     rev = run(
         "begin",
         Some(&n_sub),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-sub",
     )?["revision"]
@@ -1590,7 +1585,7 @@ fn round4_reg04_p0_d_strict_policy_conclusion_refuses_weaker_route_and_premise()
             "obligation_id": "obligation-000002",
             "claim": claim_sub,
             "formal_target": ft_sub_lean,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_sub_lean],
             "standard": "lean-kernel"
         }),
@@ -1654,6 +1649,7 @@ fn round4_reg04_p0_d_strict_policy_conclusion_refuses_weaker_route_and_premise()
     // Now test (b): computational "certificate" contract refuses "reviewed" computational claim.
     let ws2 = tempdir()?;
     let ar2 = ws2.path().join("attack");
+    seed_study_blobs(&ar2)?;
     let contract2 = build_contract("n-comp", "certificate");
     let claim2 = contract2["original_claim"].clone();
     let run2 = |cmd: &str, target: Option<&str>, spec: Value, r: u64, req: &str| {
@@ -1715,7 +1711,7 @@ fn round4_reg04_p0_d_strict_policy_conclusion_refuses_weaker_route_and_premise()
     r2 = run2(
         "begin",
         Some(&n2),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         r2,
         "beg2",
     )?["revision"]
@@ -1730,7 +1726,7 @@ fn round4_reg04_p0_d_strict_policy_conclusion_refuses_weaker_route_and_premise()
             "kind": "proof",
             "obligation_id": "obligation-000001",
             "claim": claim2,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev2],
             "classification": "computational",
             "standard": "reviewed"
@@ -1789,6 +1785,7 @@ fn round4_reg05_p0_e_checkpoint_outcome_and_candidate_binding_refuses_reuse() ->
     let verifier_td = tempdir()?;
     let verifier_dir = verifier_td.path().join("verifier");
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let contract = build_contract("n-root", "reviewed");
     let claim_root = contract["original_claim"].clone();
     let claim_other = build_claim(
@@ -1874,7 +1871,7 @@ fn round4_reg05_p0_e_checkpoint_outcome_and_candidate_binding_refuses_reuse() ->
     rev = run(
         "begin",
         Some(&n_root),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-root",
     )?["revision"]
@@ -1898,7 +1895,7 @@ fn round4_reg05_p0_e_checkpoint_outcome_and_candidate_binding_refuses_reuse() ->
             "obligation_id": "obligation-000001",
             "route_id": "route-000001",
             "claim": claim_other,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev]
         }),
         rev,
@@ -1917,7 +1914,7 @@ fn round4_reg05_p0_e_checkpoint_outcome_and_candidate_binding_refuses_reuse() ->
             "kind": "proof",
             "obligation_id": "obligation-000001",
             "claim": claim_root,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev]
         }),
         rev,
@@ -2480,6 +2477,7 @@ fn round4_reg09_p1_c_closure_delivery_exact_lineage_live_evidence_and_invalidate
     let verifier_dir = verifier_td.path().join("verifier");
     let mut prob_rev = init_problem_with_openai_route(ws.path(), None)?;
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let contract = build_contract("n-root", "reviewed");
     let claim_root = contract["original_claim"].clone();
     let claim_side = build_claim(
@@ -2557,7 +2555,7 @@ fn round4_reg09_p1_c_closure_delivery_exact_lineage_live_evidence_and_invalidate
     rev = run(
         "begin",
         Some(&n_root),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-root",
     )?["revision"]
@@ -2578,7 +2576,7 @@ fn round4_reg09_p1_c_closure_delivery_exact_lineage_live_evidence_and_invalidate
             "kind": "proof",
             "obligation_id": "obligation-000001",
             "claim": claim_root,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_root]
         }),
         rev,
@@ -2624,7 +2622,7 @@ fn round4_reg09_p1_c_closure_delivery_exact_lineage_live_evidence_and_invalidate
     rev = run(
         "retreat",
         Some(&n_root),
-        json!({"reason": "side"}),
+        json!({"criterion_id":"switch methods","reason": "side"}),
         rev,
         "ret-root",
     )?["revision"]
@@ -2671,7 +2669,7 @@ fn round4_reg09_p1_c_closure_delivery_exact_lineage_live_evidence_and_invalidate
     rev = run(
         "begin",
         Some(&n_side),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-side",
     )?["revision"]
@@ -2692,7 +2690,7 @@ fn round4_reg09_p1_c_closure_delivery_exact_lineage_live_evidence_and_invalidate
             "kind": "proof",
             "obligation_id": ob_side,
             "claim": claim_side,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_side]
         }),
         rev,
@@ -2820,21 +2818,13 @@ fn round4_reg09_p1_c_closure_delivery_exact_lineage_live_evidence_and_invalidate
     rev = run(
         "retreat",
         Some(&n_side),
-        json!({"reason": "back"}),
+        json!({"criterion_id":"switch methods","reason": "back"}),
         rev,
         "ret-side",
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    rev = run(
-        "begin",
-        Some(&n_root),
-        json!({"move": 2, "author_id": "author-1", "runs_used": 1}),
-        rev,
-        "beg-root2",
-    )?["revision"]
-        .as_u64()
-        .ok_or("rev")?;
+    // The later independent result needs no new execution on the retired node.
     let (ev_cex, _) = write_step_evidence(
         &attack_root,
         "n-root",
@@ -2851,7 +2841,7 @@ fn round4_reg09_p1_c_closure_delivery_exact_lineage_live_evidence_and_invalidate
             "intended_outcome": "counterexample",
             "obligation_id": "obligation-000001",
             "claim": claim_root,
-            "origin": {"kind": "journal_move", "move": 2},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-2"},
             "evidence_digests": [ev_cex]
         }),
         rev,
@@ -2920,6 +2910,7 @@ fn round4_reg10_p1_d_invalidating_old_reduction_preserves_independent_route_revi
     let verifier_td = tempdir()?;
     let verifier_dir = verifier_td.path().join("verifier");
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let contract = build_contract("n-root", "reviewed");
     let claim_root = contract["original_claim"].clone();
     let claim_sub = build_claim(
@@ -3033,7 +3024,7 @@ fn round4_reg10_p1_d_invalidating_old_reduction_preserves_independent_route_revi
     rev = run(
         "begin",
         Some(&n_root),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-root",
     )?["revision"]
@@ -3055,7 +3046,7 @@ fn round4_reg10_p1_d_invalidating_old_reduction_preserves_independent_route_revi
             "obligation_id": "obligation-000001",
             "route_id": "route-000001",
             "claim": claim_root,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_red]
         }),
         rev,
@@ -3126,11 +3117,12 @@ fn round4_reg10_p1_d_invalidating_old_reduction_preserves_independent_route_revi
         .as_u64()
         .ok_or("rev")?;
 
+    rev=run("set-aside",Some(&ck_red_id),json!({"objective_id":"objective-000001","session_id":"codex:test","message_id":"defer-reduction","instruction":"Set aside the invalidated reduction.","provenance":{"source":"reported_by_agent"}}),rev,"defer-reduction")?["revision"].as_u64().ok_or("revision")?;
     // 4. Prove ob2 and complete objective -> MUST SUCCEED because fresh route_review survived!
     rev = run(
         "retreat",
         Some(&n_root),
-        json!({"reason": "prove sub"}),
+        json!({"criterion_id":"switch methods","reason": "prove sub"}),
         rev,
         "ret-root",
     )?["revision"]
@@ -3139,7 +3131,7 @@ fn round4_reg10_p1_d_invalidating_old_reduction_preserves_independent_route_revi
     rev = run(
         "begin",
         Some(&n_sub),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-sub",
     )?["revision"]
@@ -3160,7 +3152,7 @@ fn round4_reg10_p1_d_invalidating_old_reduction_preserves_independent_route_revi
             "kind": "proof",
             "obligation_id": "obligation-000002",
             "claim": claim_sub,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_sub]
         }),
         rev,
@@ -3248,6 +3240,7 @@ fn round4_reg11_p1_e_p1_f_policy_downgrade_contract_tamper_output_digest_and_rec
     let verifier_dir = verifier_td.path().join("verifier");
     let mut prob_rev = init_problem_with_openai_route(ws.path(), None)?;
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let contract = build_contract("n-root", "reviewed");
     let claim_root = contract["original_claim"].clone();
 
@@ -3318,7 +3311,7 @@ fn round4_reg11_p1_e_p1_f_policy_downgrade_contract_tamper_output_digest_and_rec
     rev = run(
         "begin",
         Some(&n_root),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-root",
     )?["revision"]
@@ -3339,7 +3332,7 @@ fn round4_reg11_p1_e_p1_f_policy_downgrade_contract_tamper_output_digest_and_rec
             "kind": "proof",
             "obligation_id": "obligation-000001",
             "claim": claim_root,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev1]
         }),
         rev,
@@ -3421,6 +3414,21 @@ fn round4_reg11_p1_e_p1_f_policy_downgrade_contract_tamper_output_digest_and_rec
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
+    rev = run(
+        "set-aside",
+        Some(&ck1_id),
+        json!({
+            "objective_id": "objective-000001",
+            "session_id": "codex:p1ef",
+            "message_id": "defer-proof-1",
+            "instruction": "Set aside the invalidated first proof.",
+            "provenance": {"source": "reported_by_agent"}
+        }),
+        rev,
+        "defer-proof-1",
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
     let (ev2, _) = write_step_evidence(
         &attack_root,
         "n-root",
@@ -3436,7 +3444,7 @@ fn round4_reg11_p1_e_p1_f_policy_downgrade_contract_tamper_output_digest_and_rec
             "kind": "proof",
             "obligation_id": "obligation-000001",
             "claim": claim_root,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev2]
         }),
         rev,
@@ -3987,6 +3995,7 @@ fn round4_reg13_p1_h_concurrent_parent_finish_and_child_admit_and_hierarchy_conf
     for round in 0..8u32 {
         let ws = tempdir()?;
         let attack_root = ws.path().join("attack");
+        seed_study_blobs(&attack_root)?;
         let contract = build_contract("parent-a", "reviewed");
         let claim_p = contract["original_claim"].clone();
         let claim_c = build_claim(
@@ -4129,6 +4138,7 @@ fn round4_reg13_p1_h_concurrent_parent_finish_and_child_admit_and_hierarchy_conf
     // Also test conflicting parent.json vs tree.json -> hierarchy_conflict!
     let ws = tempdir()?;
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let contract = build_contract("p-root", "reviewed");
     let claim_p = contract["original_claim"].clone();
     let claim_c = build_claim(
@@ -4271,6 +4281,7 @@ fn round4_reg13_p1_h_concurrent_parent_finish_and_child_admit_and_hierarchy_conf
 fn round4_reg14_p1_i_finish_receipt_nonexistent_and_duplicate_units_rejected() -> TestResult {
     let ws = tempdir()?;
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let contract = build_contract("n-parent", "reviewed");
     let claim_p = contract["original_claim"].clone();
     let claim_c = build_claim(
@@ -4766,6 +4777,7 @@ fn round4_reg17_p1_l_interpreter_script_operand_resolution_and_untrusted_paths()
     let td = tempdir()?;
     let ws = td.path().join("workspace");
     let attack_root = ws.join("attack");
+    seed_study_blobs(&attack_root)?;
     fs::create_dir_all(&ws)?;
     let _ = execute_search_command(
         &attack_root,
@@ -4992,6 +5004,7 @@ async fn round4_reg18_p2_a_b_d_readonly_preview_nested_experiment_path_and_focus
     // P2-D: Focus projection repaired on retry, and retrying an older focus never overwrites a newer focus!
     let ws_d = tempdir()?;
     let ar_d = ws_d.path().join("attack");
+    seed_study_blobs(&ar_d)?;
     let contract_d = build_contract("root-d", "reviewed");
     let mut rev_d = execute_search_command(
         &ar_d,
@@ -5233,6 +5246,24 @@ async fn round4_reg19_p2_c_hashless_newer_install_no_downgrade_and_semver_build_
             ),
             "build metadata difference alone must not trigger upgrade: {outcome2:?}"
         );
+    }
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
     }
     Ok(())
 }

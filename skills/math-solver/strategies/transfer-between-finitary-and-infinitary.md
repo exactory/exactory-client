@@ -126,4 +126,4 @@ composes with any direction or mode move.
   missing. Check: question 7's answer, and both implications marked.
 - An entry dispatched before the study record exists. Check:
   `journal add` refuses a move whose `study/transfer-between-finitary-and-infinitary.md` is missing
-  or empty (`../harness/README.md`).
+  or empty ([study before dispatch](../SKILL.md#the-walk)).

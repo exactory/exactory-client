@@ -166,10 +166,11 @@ fn build_proposal(
         "native_parent": native_parent,
         "claim": claim,
         "task": {"kind": "proof"},
+        "retreat_criteria": ["switch methods"],
         "studies": {
-            "problem": "a".repeat(64),
-            "novelty": "b".repeat(64),
-            "strategies": [{"method": method, "digest": "c".repeat(64)}]
+            "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+            "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+            "strategies": [{"method": method, "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
         },
         "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
         "account": {"mode": "new", "historical_usage": "known"}
@@ -361,6 +362,7 @@ fn round18_p0_1_well_founded_order_invariance_and_four_obligation_example() -> T
         let td = tempdir()?;
         let ws = td.path().join("ws");
         let att = td.path().join("att");
+        seed_study_blobs(&att)?;
         let stmt_a = "For every positive integer n >= 1, well-founded target obligation A(n) holds uniformly.";
         let stmt_b = "For every positive integer n >= 1, well-founded helper obligation B(n) holds uniformly.";
         let stmt_c = "For every positive integer n >= 1, well-founded helper obligation C(n) holds uniformly.";
@@ -487,7 +489,7 @@ fn round18_p0_1_well_founded_order_invariance_and_four_obligation_example() -> T
                     "obligation_id": oid,
                     "claim": claim,
                     "dependency_ids": deps,
-                    "origin": {"kind": "journal_move", "move": 1},
+                    "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                     "evidence_digests": [ev_sha]
                 }),
                 Some(*trev),
@@ -535,7 +537,7 @@ fn round18_p0_1_well_founded_order_invariance_and_four_obligation_example() -> T
                     *trev = run_t(
                         "begin",
                         Some(nid),
-                        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+                        json!({"move": 1, "author_id": "author-1"}),
                         Some(*trev),
                         &format!("beg-{tag}"),
                     )?["revision"]
@@ -545,7 +547,7 @@ fn round18_p0_1_well_founded_order_invariance_and_four_obligation_example() -> T
                     *trev = run_t(
                         "retreat",
                         Some(nid),
-                        json!({"reason": "switch node"}),
+                        json!({"criterion_id":"switch methods","reason": "switch node"}),
                         Some(*trev),
                         &format!("ret-{tag}"),
                     )?["revision"]
@@ -995,6 +997,7 @@ fn round18_p0_2_reviewed_witness_tampering_route_review_auth_and_v1_downgrade_re
     let td = tempdir()?;
     let ws = td.path().join("ws");
     let att = td.path().join("att");
+    seed_study_blobs(&att)?;
     let stmt_root = "For every positive integer n >= 1, root theorem R18(n) holds uniformly over all instances.";
     let stmt_lem = "For every positive integer n >= 1, helper lemma L18(n) holds uniformly over all instances.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt_root)?;
@@ -1121,7 +1124,7 @@ fn round18_p0_2_reviewed_witness_tampering_route_review_auth_and_v1_downgrade_re
     trev = run_t(
         "begin",
         Some(&nid_lem),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         Some(trev),
         "beg-lem",
     )?["revision"]
@@ -1138,7 +1141,7 @@ fn round18_p0_2_reviewed_witness_tampering_route_review_auth_and_v1_downgrade_re
             "standard": "reviewed",
             "obligation_id": oid_lem,
             "claim": claim_lem,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_lem]
         }),
         Some(trev),
@@ -2926,5 +2929,23 @@ async fn round18_p2_1_colab_stream_drain_and_missing_stdio_refused() -> TestResu
         "valid failed Colab manifest with sealed stdout/stderr must pass rescan: {:?}",
         scan_ok.skipped_errors
     );
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
+    }
     Ok(())
 }

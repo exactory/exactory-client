@@ -9,7 +9,7 @@ Read the [research constitution](../../RESEARCH_CONSTITUTION.md) and execute the
 [managed research workflow](../../docs/research-workflow.md). It contains the
 actual acquisition, reading, synthesis, gate, and continuation commands; the
 [CLI reference](../../docs/research-cli.md) gives complete payload shapes.
-Start with `exactory-research status --summary` and `next --summary`, and retain the current profile,
+Start with `exactory research status --summary` and `next --summary`, and retain the current profile,
 complete objective or exact target, original source versions, and resource limits.
 
 ## State the tool call
@@ -67,55 +67,29 @@ promoted, doctrine and pending families are read at abstract depth, excluded
 families are sampled and audited, and `require-fulltext` families and unresolved
 references keep their obligations whatever the screen says.
 
-Capture and inventory each original body and inspect its required text, proofs,
-equations, figures, tables, appendices, bibliography, and supplements. A figure
-unit of an HTML page that has a `style` element or a stylesheet link keeps a
-`visual_document_style_unsupported` item, so its full reading stays `partial`
-even after `visual` acquired its image. The figure units of a PDF capture of the
-same version, with `pdf` locators, can complete. Keep source bytes and exact
-inspection locations as `span` locators (offsets and the hash of the exact
-substring), never as whole-document quotes. Read the extraction
-diagnostics on a capture before dispatching a reader. `fulltext` keeps the
-plain text of a PDF by itself when layout mode pads the text, and records that
-choice in `extraction.layout_selection`. It makes the choice only for a
-request that gives no `layout` option and no OCR, and only after a layout
-extraction that succeeded. When the record already holds a padded capture of a
-PDF (a whitespace fraction above 0.90 or an expansion ratio above 2.0),
-acquire the PDF again with such a request, under a new request id. Confirm
-that the new capture is available with an extracted text: when the plain
-extraction fails, the capture is `pending` and cannot be chosen. Then choose
-the new capture with `select-main-capture`: until that choice the first
-capture of an original stays its main capture, whose text a review chain
-delivers. The CLI reference gives the conditions of that command.
-Acquire a
-large PDF original, or a PDF transfer or extraction that a single `fulltext`
-call cannot finish within its limits, as a full-text job: `fulltext-start`
-records the job, `fulltext-resume` runs it in bounded invocations until it is
-complete, and `fulltext-status --job-id ID` shows its state and the next
-action. A job extracts PDF originals only; an HTML or XML original stays with
-`fulltext` and its limits, so for one that `fulltext` cannot read, acquire a
-PDF of the same version or record the gap. A pending job is not a capture and
-grants no reading credit; the finished capture is read like any other. A
-download is
-acquisition; a source-linked reading records the actual inspection. A reading
-stays current while its bundle's units are unchanged; parsed bibliography entries
-do not require re-reading. Record critical missing sources as pending. For an
-article of the Springer Nature Meta API v2 (a DOI under `10.1007` or
-`10.1038`), import its complete captured HTTP response with `publisher_capture`
-on `import-response`, in place of `mappings` (the CLI reference, format
-`springer-meta-json-v1`). That import records the DOI's complete abstract. A
-mapped excerpt of a publisher page stays partial.
+Use `exactory research query --list-providers` to check live search support.
+Acquire a work by provider and exact identifier. To import a locally saved
+full text, use the same work identity and the real acquisition history.
+For example, replace the placeholders with the saved file's provenance.
 
-Identity conflicts stay stored: provider families are never merged. Before an
-import that registers the arXiv version of a paper the store knows by its DOI,
-run `exactory-research import-response --preview --file PAYLOAD` to see the
-DOI families that the batch makes ambiguous; the real import then reports the
-same under `identity_conflicts` and continues. A reference that the conflict
-turns `reference_identity_ambiguous`, in an earlier reading or in the new
-bundle, is repaired by a new `bundle` of its body whose entry or resolution
-names `target_family`, the acquired family that the evidence supports, with the
-same link and reason as any entry. The choice resolves that occurrence only; the
-conflicting assertions and the original evidence stay recorded.
+```sh
+exactory research acquire --provider arxiv --identifier 2301.00001 --request-id acquire-001
+exactory research import-fulltext --identifier arxiv:2301.00001 --file original.pdf \
+  --saved-by WHO --obtained-from URL --obtained-at RFC3339 --statement "HOW_THE_FILE_WAS_OBTAINED" \
+  --request-id import-001
+```
+
+The Rust CLI has no generic provider-response import, resumable full-text
+job or main-capture selector. Retain original responses, including partial
+publisher excerpts, and mark gaps in coverage. Resolve ambiguous identities
+against the evidence for each occurrence. Keep conflicting provider
+assertions and the original versions.
+
+Inspect the required text, proofs, equations, figures, tables, appendices,
+bibliography and supplements. Check extraction quality against the original.
+Use `exactory research read` or `exactory research read-batch` with the exact
+work, version, inspected locations and source-grounded notes. A download or
+a partial extraction alone earns no full reading credit.
 
 The five-purpose preparation preset covers `direct`, `originals`, `theory`, `adjacent`,
 and `recent`. Choose the purposes the question needs, retaining original
@@ -166,42 +140,29 @@ keeps those source judgments distinct from independent support/value approval.
 
 ### The five-purpose loop (lineage-v1)
 
-Stage 1 is the five captured searches above plus two local sources. The first is
-`exactory-research population-query --terms TERM [TERM ...] --limit N`, which
-ranks the enumerated population's stored abstracts by terms taken from the
-complete objective and the parent's title and abstract. Its result is one page:
-`remaining` counts the matches after it, and `--cursor` with its `next_cursor`
-returns the next page of the same query, so a first page with matches remaining
-is not the whole matching population. Pass the result straight
-to `exactory-research batches --destination DIR --loop --candidates FILE`, which
-exports the selected searches' unread hits together with those candidates and
-records the page's coverage in its `manifest.json`. Read that manifest before
-the batch files: it is complete only after the whole export, and it counts the
-members without an abstract as missing. The
-second is the papers that cite the parent within the window, an OpenAlex query
-with the filter `cites:<parent id>` saved with `import-response` and recorded as
-a `recent` search response. Bind the whole filter value as that response's
-query, for example `cites:W123,from_publication_date:2025-01-01` when the filter
-also holds the window's date clause.
+Combine the five captured searches with two more sources. Query stored
+works with `exactory research population-query --terms TERM --limit 50`.
+Choose terms from the objective and parent paper. Follow each non-null
+`next_cursor` with `--cursor` on the same query. Also inspect papers that cite
+the parent within the window. Preserve the provider's exact query, date
+filter, responses and any gaps. Keep external captures distinct from
+queries observed by the harness.
 
-Read every exported abstract and register it with `read-batch` as one loop entry
-carrying `loop: {purposes, disposition, source}`, where source is `search`,
-`population`, `citing` or `author`. A purpose is covered when one loop reading
-judged `relevant` or `contradictory` answers its question, or when two distinct
-captured queries for that purpose returned no relevant hit. For each uncovered
-purpose, capture a new query and read up to 20 more abstracts. The loop stops
-when every purpose is covered, when a round adds no `relevant` or
-`contradictory` paper to any uncovered purpose, or at the call's effective study limit (default 100, `loop_limit_reached`)
-or development-round limit (default 40, `round_loop_limit_reached`). `status` reports the
-registered readings, the limit and the covered purposes under `limits.loop`.
+Read each selected abstract. Use `exactory research example read-batch`
+to prepare `exactory research read-batch --file notes.json --request-id loop-read-001`.
+Retain the purposes, disposition and source (search, population, citing or
+author). A purpose is covered when a relevant or contradictory reading
+answers it or two distinct captured queries returned no relevant hit.
+For uncovered purposes, capture a new query and read up to 20 more abstracts.
+Stop when all purposes are covered, a round adds no relevant or contradictory
+paper for an uncovered purpose, or the effective limit is reached (default
+100 for a study and 40 for a development round).
 
-Close the loop with `exactory-research loop-close`, which records all five
-purposes at once, each `covered` or `gap` with a note, and keeps the queries
-each purpose tried and its effective limit; uncovered purposes are recorded gaps.
-Later defaults leave a saved closure's recorded amount unchanged. A loop
-reading or search recorded after the closure reports `loop_closure_stale`, and
-no closure at all reports `loop_closure_missing`. Promote a paper that a claim
-rests on out of the loop with `require-fulltext`.
+Record all five outcomes, queries, limits, stopping reason and remaining
+gaps in the synthesis notes. Revisit them after new readings or searches.
+The Rust CLI has no reader batch export or loop closure command. Keep any
+required formal closure pending. Use `exactory research require-fulltext`
+for papers that support a claim.
 
 ## Synthesis notes and direction evidence
 
@@ -289,20 +250,8 @@ group and the next eligible time; the arXiv interval and every `Retry-After`
 cooldown are shared by all processes and workspaces of this user on the machine. A pause, availability
 qualification, old receipt, or completed form does not discharge current work.
 
-When an acquisition command is refused with `store_busy`, read its message. A
-message of the acquisition says what is recorded, and which request ID the
-command goes on with. When it says that the store did not admit the operation,
-run the same command again with the same request ID. Do the same when it says
-that a full-text job was not started. When it says that a result or a page was
-not recorded, the command goes on with a new request ID. The message of the
-store itself names the same request: run it again. When the same request ID
-then returns `operation_incomplete`, the operation was admitted before the
-refusal. Then run the command with a new request ID. When `fulltext-resume`
-returns `store_busy` as an item of `pending`, the command was not refused.
-Continue the job with `fulltext-resume` and a new request ID.
-
-An acquisition command is admitted when the store is at `--expected-revision`
-or at a later revision. A command with a new request ID is therefore admitted
-also when another command acquired the same target after your last read. It
-then sends its requests again. Before you acquire a target, make sure that no
-other command acquired it after your last read.
+If acquisition returns `store_busy`, check the recorded state before
+retrying. Reuse the original request ID, expected revision and payload for
+an interrupted request. For a new operation, read the current revision and
+use a new ID. Preserve the last successful capture and avoid duplicating
+a request that another process has completed.

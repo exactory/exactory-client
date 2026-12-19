@@ -84,7 +84,7 @@ resolution criterion stays exact instead of being paraphrased into prose.
 Do not run `post-challenge` until every locator resolves.
 
 1. For the DOI and arXiv locators, write a reference list file in the shape
-   `exactory-check lookup --refs-json` reads: a JSON array with one entry for
+   `exactory check lookup --refs-json` reads: a JSON array with one entry for
    each citation. For a DOI locator, the file with one entry is
    `[{"referenceString": "<the citation>", "bibliography": {"doi": "<doi>", "title": "<title>", "authors": ["<author>", "<author>"]}}]`.
    For an arXiv locator, give `"arxivId": "<arxiv-id>"` in place of `"doi"`.
@@ -96,7 +96,7 @@ Do not run `post-challenge` until every locator resolves.
    lists authors, because the author comparison catches a fabricated citation
    that carries a real identifier.
 2. Run
-   `exactory-check lookup --refs-json challenge-refs.json --out challenge-citation-report.json`.
+   `exactory check lookup --refs-json challenge-refs.json --out challenge-citation-report.json`.
    Always give `--out`: the default report path belongs to a draft
    workspace's citation gate, and this check must not overwrite it.
 3. The command exits non-zero when a reference blocks, and while an entry is

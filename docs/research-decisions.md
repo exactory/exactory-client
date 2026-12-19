@@ -12,7 +12,7 @@ investigation tranche, selecting a result for writing, or deciding a manuscript
 round. Use the [tool catalog](research-tools.md) for freely ordered actions and
 the [managed workflow](research-workflow.md) for milestone gates, source preparation,
 execution and publication, and the [CLI reference](research-cli.md) and
-`exactory-research example OPERATION` for the exact current payloads. Examples
+`exactory research example OPERATION` for the exact current payloads. Examples
 require actual evidence, identities and digests before they can be recorded.
 
 ## Scope and authority
@@ -411,11 +411,12 @@ a final value or support review. A bar request also retains its unassessed
 objective and method fields. Slate and result request turns may defer their
 remaining findings until the requested evidence is supplied.
 
-`exactory-research review-series --assignment ID` continues that review with
-a new assignment whose context keeps the context keys of the head
-(`native_packet`, `verification_task_id`, `review_ids`, `objection_id`,
-`correction` and `source_delivery`) and adds `prior_assignment_id` (state
-`continue`; [Review chains and `review-series`](research-cli.md#review-chains-and-review-series)).
+Inspect the assignment with `exactory review series --assignment-id ID`.
+A continuation needs a new verified assignment with the context keys of
+the head (`native_packet`, `verification_task_id`, `review_ids`, `objection_id`,
+`correction` and `source_delivery` as applicable) and `prior_assignment_id`.
+Keep the original route, reviewer and slot. If the required continuation
+cannot be delivered, preserve the request as unresolved.
 The harness supplies the requested inventory pages or native captured source
 content and preserves the assessor's own exchange. The continuation retains the
 same reviewer, dossier, role, route and original slot.
@@ -521,8 +522,8 @@ and `context: {"verification_task_id": "<bound task digest>"}`. It requires the
 same verified actual context but no author strategy or research-decision gates.
 The exact prepared paper and comparison evidence are bound to that task. Its
 response is `{verdict, checks}`, with separate soundness, novelty and impact
-checks. `bind-verdict` requires `assessment.assignment_id` and the unchanged
-observed verdict body and checks. The verifier's current cohort sample and
+checks. Keep the assignment ID and unchanged verdict body and checks.
+The Rust CLI cannot create the legacy verdict binding. The verifier's current cohort sample and
 derived prediction are permitted evidence; earlier reviewers' scores are not.
 
 An independent assignment needs a verified actual route and version. Record
@@ -564,7 +565,7 @@ dossier must retain and assess new evidence on that objection; an earlier
 favorable adjudication cannot override current unresolved findings.
 
 Failed calls remain operational failures with attempt identity and cost.
-`review-series` retries the same packet under the outcomes of a failed reviewer
+Respect the recorded limits on retries of the same packet after a failed reviewer
 call ([Review chains and `review-series`](research-cli.md#review-chains-and-review-series));
 do not replace an unfavorable scientific answer by selecting another assessor. An ordinary replacement for a
 failed initial assignment inherits its fixed slot. Replacing a failed repair
@@ -625,65 +626,72 @@ paper-review packet is not a substitute for these native subjects.
 
 ## Commands and shared state
 
-All mutations below except `review-series` use the existing `--file`,
-`--workspace`, `--expected-revision` and `--request-id` conventions. Use the
-current revision for a new mutation and the original payload, revision and
-identity for its replay. `review-series` takes `--workspace`,
-`--assignment HEAD` and a refused `--check` only; the driver supplies the
-revision and the request id of each action it executes.
+Use `--file`, `--workspace`, `--expected-revision` and `--request-id` where
+supported. Use the current revision for new work. Preserve the request ID,
+revision and payload for an interrupted retry.
+
+The historical review driver described in older records could schedule
+and execute whole chains. The Rust command
+`exactory review series --assignment-id ID` reports one assignment.
+It returns `done` (exit 0), `stop` or `handoff` (exit 3), or `wait` (exit 4).
+A stop can write an ending receipt. Inspect `exactory review state --assignment-id ID`
+for readiness and obligations. Neither command invokes the reviewer.
 
 | Command | Record |
 | --- | --- |
-| `intent` | Versioned instruction, scope, resource and delivery contract. |
-| `strategy` | Versioned candidate/result dossier and exact dependencies. |
-| `work-item` | Persistent obligation, disposition and execution evidence. |
-| `research-lead` | Versioned discrepancy provenance and research disposition. |
-| `review-route` | Actual route and versioned configuration. |
-| `review-probe` | Observed invocation testing intended input delivery and context exclusions for that route. |
-| `review-assignment` | Role, packet/prompt binding, identity and delivery context; an exact prior assignment can continue a pending bar source request or the series of a review in fresh parts. A packet that does not fit one input is delivered as a series of fresh-input turns when an adapter applies to its role (a problem result or adjudicator packet, a context repair, a verification or readiness packet, a native packet without an openness minimum; [Reviews in fresh parts](#reviews-in-fresh-parts)) and its route is `claude_cli_v1`, `codex_cli_v1` or `codex_cli_framed_v1` with a local input limit, a recorded 0.69.x result series continues in parts, and a staged review opens only through an explicit `staged_upgrade` of a recorded slot; `{controller_assignment_id}` plans and assigns its next task, and a child context runs one task ([Staged problem reviews](#staged-problem-reviews)). |
-| `review-run` | Invoke the assigned canonical packet, retaining observed output, failure and usage. For a turn of a series in fresh parts: the turn's own call, checked under the contract of its kind. For a staged task: the owned worker's call, its committed capture and its acceptance. |
-| `review-series` | The records of the actions it executes: it runs, continues, replaces, resumes and records one review chain through the same operations as the CLI, until the chain is done or needs the agent ([Review chains and `review-series`](research-cli.md#review-chains-and-review-series)). |
-| `review-attempt` | Import historical invocation evidence; imported assertions alone do not verify a route. |
-| `review-context` | Later exposure or context status affecting the assignment. |
-| `review-adjudication` | Evidence-bound disposition of a specific objection or correction. |
-| `value-review` | Independent support/consequence response bound to the assignment. |
-| `research-decision` | Phase-specific action and complete evidence/objection dispositions. |
-| `source-impact` | Exact new/changed-source declaration for the selected decision; affected science still needs reassessment. |
+| `exactory research intent` | Versioned instruction, scope, resource and delivery contract. |
+| `exactory research strategy` | Versioned candidate/result dossier and exact dependencies. |
+| `exactory research work-item` | Persistent obligation, disposition and execution evidence. |
+| `exactory research research-lead` | Versioned discrepancy provenance and research disposition. |
+| `exactory review route` | Actual route and versioned configuration. |
+| `exactory review probe` | Observed invocation testing intended input delivery and context exclusions for that route. |
+| `exactory review assignment` | Role, packet/prompt binding, identity and delivery context; an exact prior assignment can continue a pending bar source request or the series of a review in fresh parts. A packet that does not fit one input is delivered as a series of fresh-input turns when an adapter applies to its role (a problem result or adjudicator packet, a context repair, a verification or readiness packet, a native packet without an openness minimum; [Reviews in fresh parts](#reviews-in-fresh-parts)) and its route is `claude_cli_v1`, `codex_cli_v1` or `codex_cli_framed_v1` with a local input limit, a recorded 0.69.x result series continues in parts, and a staged review opens only through an explicit `staged_upgrade` of a recorded slot; `{controller_assignment_id}` plans and assigns its next task, and a child context runs one task ([Staged problem reviews](#staged-problem-reviews)). |
+| `exactory review run` | Invoke the assigned canonical packet, retaining observed output, failure and usage. For a turn of a series in fresh parts: the turn's own call, checked under the contract of its kind. For a staged task: the owned worker's call, its committed capture and its acceptance. |
+| `exactory review series` | Assignment state and any outstanding handoff, stop or wait. |
+| `exactory review attempt` | Import historical invocation evidence; imported assertions alone do not verify a route. |
+| `exactory review context` | Later exposure or context status affecting the assignment. |
+| `exactory review adjudication` | Evidence-bound disposition of a specific objection or correction. |
+| `exactory review value-review` | Independent support/consequence response bound to the assignment. |
+| `exactory research research-decision` | Phase-specific action and complete evidence/objection dispositions. |
+| `exactory research source-impact` | Exact new/changed-source declaration for the selected decision; affected science still needs reassessment. |
 
-These interfaces expose delivery material and the same obligations used by
-managed transition entrypoints. `review-route-assess` and
-`research-decision-assess` only read. `strategy-packet` changes no revision, but
-it can store a file in the artifact store while it builds the packet, for
-example a projected claim file, and it refuses `--check` with
-`check_unsupported`:
+Inspect the actual route and build the appropriate strategy packet.
+Packet construction can store artifacts and refuses `--check`. The Rust CLI
+has no separate decision assessment command. Inspect the recorded decision
+and its evidence at each boundary. Use the relevant gate for readiness.
 
 ```sh
-exactory-research strategy-packet --dossier-id DOSSIER --role ROLE --reviewer-id REVIEWER
-exactory-research review-route-assess --route-id ROUTE
-exactory-research research-decision-assess --boundary write
-exactory-research research-decision-assess --boundary cycle --decision-id DECISION
+exactory review strategy-packet --dossier-id DOSSIER --role ROLE --reviewer-id REVIEWER
+exactory review route-assess --route-id ROUTE
+exactory research gate direction
+exactory research gate readiness
+exactory research gate publication
+exactory research gate round
 ```
 
-Boundary values are `target`, `cycle`, `write`, `publication` and `round`. Use
-actual identifiers and the role appropriate to the current delivery phase.
-`status`, `next`, readiness, cycle/round admission, manuscript preparation/pinning
-and publication planning consume the same current decision requirements.
-Assessment reports obligations; it does not manufacture scientific approval from
-nonempty text fields. Material dependency changes require affected reassessment;
-unrelated metadata changes do not invalidate the entire dossier.
-A successor dossier invalidates the earlier decision for new commitments,
-including when the caller supplies the old decision ID explicitly. Manuscript
-assignments use the exact stored publication bundle. A matching caller-supplied
-digest cannot substitute different manuscript bytes or evidence.
+A gate cannot replace independent scientific approval. Reassess material
+dependency changes. A successor dossier invalidates the earlier decision for
+new commitments. Manuscript assignments require the stored publication
+bundle and matching evidence bytes.
 
-Set up a supported route, run its probe, inspect `review-route-assess`, and only
-then create independent assignments. `review-probe` uses `{"id": "probe-id",
-"route_id": "route-id"}`; `review-run` uses `{"id": "attempt-id",
-"assignment_id": "assignment-id"}`. Use actual unique IDs and the usual mutation
-identity flags. These commands perform real provider calls; run them only within
-the user's authorized resources. Load a needed credential into that process,
-never into a payload or artifact. A replay of a completed request returns its
-recorded result without a new call. Since 0.71.0 `review-probe`, `review-run`
+Use an authorized live route for an observed probe. Inspect the route
+before assigning a reviewer. Once assigned, use the actual assignment ID.
+Use unique IDs and the current revision for each new mutation.
+
+```sh
+exactory review probe --execute --route-id ROUTE --id PROBE --expected-revision REVISION --request-id probe-001
+exactory review route-assess --route-id ROUTE
+exactory review run --execute --assignment-id ASSIGNMENT --id ATTEMPT --expected-revision REVISION --request-id run-001
+```
+
+Keep credentials out of payloads and artifacts. Without `--execute`, file
+mode imports a record. An import cannot establish instrumented independence.
+
+**Historical review driver.** The following retry and transport notes
+describe earlier records. Preserve their original provenance and costs.
+Rust does not automate these sequences with the series command.
+
+Since 0.71.0 `review-probe`, `review-run`
 and `review-output-correction` capture the reviewer's answer before they record
 it: when the transport returns, the process that made the call commits one
 immutable `review_call_observation` record. The capture binds the operation and
@@ -790,22 +798,18 @@ record. Every plan and `review-assignment` read the installed runtime as
 `review-run` does. While the installed runtime of a route cannot be read, for
 example while
 the Codex CLI is missing, `review-assignment` records a new assignment as
-before, and `review-run` then refuses it with `review_runtime_missing`. Under
-`record-check` the reading of an HTTPS route holds its adapter and the hash of
-its transport file alone, and these two members are compared with the same two
-members of the pinned runtime. A change of the host, the platform or the Python
-version of an HTTPS route then shows at the command and not in the check. The
-0.66.0 release changed the bytes of the three Codex transports, so every Codex
-route recorded before it is stale.
-The `openai_responses_v1` route pins the SHA-256 of the shared transport module
-`research_harness/review_transport.py`, with the host name, the platform and
-the Python version of the recording process. The 0.67.0 release changed the
-bytes of that module, so every HTTPS route recorded before it is stale: record
-a new route with the same model, endpoint and configuration, probe it, and
-assign new reviews on it. The Claude transport and the three Codex transports
-are unchanged in 0.67.0, so their routes keep their pins. The 0.85.1 release
-changed the bytes of the three Codex transports again, so every Codex route
-recorded before it is stale.
+before, and `review-run` then refuses it with `review_runtime_missing`. For v2 stores, `exactory research record-check --workspace W` verifies
+referenced artifacts. Assess the live route separately with
+`exactory review route-assess --route-id ROUTE`.
+
+Historical transport pins identify the runtime that made an earlier call.
+The three Codex transports changed in 0.66.0 and again in 0.85.1, invalidating
+earlier pins. The historical `openai_responses_v1` route recorded the SHA-256
+of the retired Python module `research_harness/review_transport.py` along
+with the host, platform and Python version. Release 0.67.0 changed that module
+and invalidated earlier HTTPS pins. It left Claude and Codex pins intact.
+Use `exactory review route-assess --route-id ROUTE` to inspect a current Rust
+route. A historical pin alone cannot establish its current isolation.
 
 The subscription-backed route uses this shape:
 
@@ -942,12 +946,17 @@ never removes another issue. The response retains the original
 bytes of every system event, in order, under `execution.system_events`, up to
 4,096 events and 4 MiB. It records the bounds, the observed and retained counts and
 bytes, a truncation flag and the digest of the list. Inspection continues over the
-whole stream after retention stops. `inspect_retained_system_events` in
-`research_harness.review_claude_transport` classifies the retained events again,
-offline, without the CLI and without changing the recorded result. It refuses a
-response without retention (`review_system_events_unavailable`) and a retention
-that fails its digest or bounds (`review_system_events_invalid`). A truncated
-prefix says nothing about the omitted events. `effort` is one of `low`,
+whole stream after retention stops.
+
+The retired Python module `research_harness.review_claude_transport` provided
+`inspect_retained_system_events` for offline reclassification without changing
+the recorded result. It reported `review_system_events_unavailable` for missing
+events and `review_system_events_invalid` for invalid digests or bounds.
+A truncated prefix says nothing about omitted events. Rust has no equivalent
+for reclassification. Use `exactory review state --assignment-id ID` to
+inspect the selected attempt and its outstanding obligations.
+
+`effort` is one of `low`,
 `medium`, `high`, `xhigh` or `max`; `timeout_seconds` is at most 3600. The
 route limit is 1,300,000 characters of input; a larger request is refused before
 an invocation exists, with `review_input_too_large` and `phase:
@@ -1303,9 +1312,7 @@ decisive statements quoted character for character, and the harness binds
 every quotation to its span in the source or gives the record that carries it
 no credit. The originals are read again at an original check and can be
 requested again at integration and at the final, so a summary never replaces
-a reading that a question needs. The reviewer texts of every task type were
-written for this release and are the constants of
-`research_harness/review_staged_prompts.py`.
+a reading that a question needs. Preserve the original task prompts with historical staged reviews.
 
 The harness plans, the operator runs. The harness freezes the frame tasks
 when it records the controller and plans every later task from the accepted

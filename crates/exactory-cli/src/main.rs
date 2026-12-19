@@ -4,6 +4,7 @@ mod cli;
 mod dispatch;
 mod suite;
 
+use std::ffi::OsString;
 use std::io::{ErrorKind, IsTerminal, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -16,7 +17,10 @@ use clap::Parser;
 use exactory_agent::ui::prompt_update_confirmation;
 use exactory_core::config::{ApiBaseUrl, resolve_app_config_path, resolve_home_dir};
 use exactory_core::error::{CoreError, CoreResult, EXIT_CODE_ERROR, EXIT_CODE_OK};
-use exactory_core::plugin::{execute_plugin_hook, format_stdin_read_error, generate_plugin_files};
+use exactory_core::plugin::{
+    MULTICALL_WRAPPER_NAMES, execute_plugin_hook, format_hook_argument_error,
+    format_hook_output_error, format_stdin_read_error, generate_plugin_files,
+};
 use exactory_core::settings::{UpdateMode, load_app_config};
 use exactory_core::update::{
     PLUGIN_ARCHIVE_TIMEOUT_SECS, PLUGIN_CHECKSUM_TIMEOUT_SECS, PluginStartupSyncOptions,
@@ -33,7 +37,7 @@ use crate::cli::{
     AgentConfigCommand, AgentRouteCommand, Cli, Command, ConfigCommand, KeysCommand, MathCommand,
     PluginCommand, SkillsCommand, ZenodoCommand,
 };
-use crate::dispatch::{RuntimeContext, dispatch_command};
+use crate::dispatch::{RuntimeContext, dispatch_command, dispatch_math_audit};
 
 const MAX_HOOK_STDIN_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -141,20 +145,17 @@ fn rewrite_multicall_args(
     if raw_args.is_empty() {
         return raw_args;
     }
-    let argv0_name = raw_args[0]
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(raw_args[0].as_str());
-    let argv0_base = argv0_name.strip_suffix(".exe").unwrap_or(argv0_name);
-    // Never let an inherited EXACTORY_INVOKED_AS alias hijack `exactory plugin ...`.
-    let effective_override =
-        if argv0_base == "exactory" && raw_args.get(1).map(String::as_str) == Some("plugin") {
-            None
-        } else {
-            invoked_override
-        };
+    // Explicit plugin commands are also run through exactory-native.
+    let is_plugin = raw_args
+        .iter()
+        .skip(1)
+        .find(|arg| arg.as_str() != "--verbose")
+        .is_some_and(|arg| arg == "plugin");
+    if is_plugin {
+        return raw_args;
+    }
     let base = {
-        let invoked = effective_override
+        let invoked = invoked_override
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| raw_args[0].as_str());
         let name = invoked.rsplit(['/', '\\']).next().unwrap_or(invoked);
@@ -169,7 +170,7 @@ fn rewrite_multicall_args(
             let first = rest[sub_idx].clone();
             if matches!(first.as_str(), "forming" | "form-outcome") {
                 target_group = "problem";
-            } else if first == "value-review" {
+            } else if matches!(first.as_str(), "value-review" | "strategy-packet") {
                 target_group = "review";
             } else if first == "export"
                 && let Some((rel_start, rel_end, kind)) =
@@ -203,6 +204,8 @@ fn rewrite_multicall_args(
                 rest[sub_idx] = stripped.to_string();
             } else if first == "collect" {
                 target_group = "cohort";
+                // The workspace option belongs to collect, not the cohort group.
+                rest[..=sub_idx].rotate_right(1);
             }
         }
         let mut rewritten = Vec::with_capacity(rest.len() + 2);
@@ -212,17 +215,10 @@ fn rewrite_multicall_args(
         return rewritten;
     }
 
-    let prefix: Option<&str> = match base.as_str() {
-        "exactory-check" => Some("check"),
-        "exactory-cohort" => Some("cohort"),
-        "exactory-derive" => Some("derive"),
-        "exactory-draft" => Some("draft"),
-        "exactory-lab" => Some("lab"),
-        "exactory-math" => Some("math"),
-        "exactory-problem" => Some("problem"),
-        "exactory-review" => Some("review"),
-        _ => None,
-    };
+    let prefix = MULTICALL_WRAPPER_NAMES
+        .iter()
+        .find(|&&name| name == base)
+        .and_then(|name| name.strip_prefix("exactory-"));
 
     let mut rewritten = Vec::with_capacity(rest.len() + 2);
     rewritten.push(program);
@@ -231,6 +227,19 @@ fn rewrite_multicall_args(
     }
     rewritten.extend(rest);
     rewritten
+}
+
+fn prepare_cli_args(raw: &[OsString], invoked_override: Option<&str>) -> Option<Vec<String>> {
+    let args = raw
+        .iter()
+        .map(|arg| arg.to_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    Some(rewrite_multicall_args(args, invoked_override))
+}
+
+fn write_hook_diagnostic(text: &str) {
+    // stderr may have gone away. Never panic or prevent delivery on stdout.
+    let _ = writeln!(std::io::stderr().lock(), "{text}");
 }
 
 fn read_bounded_stdin(limit_bytes: u64) -> std::result::Result<String, String> {
@@ -273,11 +282,23 @@ pub(crate) fn run_sync_plugin_command(action: PluginCommand) -> CoreResult<i32> 
                 }
                 Err(msg) => format_stdin_read_error(core_host, core_event, core_target, &msg),
             };
-            if let Some(err_text) = response.stderr {
-                eprintln!("{err_text}");
-            }
+            // An undelivered hook decision must bypass ordinary CLI broken-pipe handling.
             if let Some(out_text) = response.stdout {
-                write_stdout_line(&out_text)?;
+                let mut stdout = std::io::stdout().lock();
+                if writeln!(stdout, "{out_text}")
+                    .and_then(|()| stdout.flush())
+                    .is_err()
+                {
+                    write_hook_diagnostic(&format_hook_output_error(
+                        core_host,
+                        core_event,
+                        core_target,
+                    ));
+                    return Ok(2);
+                }
+            }
+            if let Some(err_text) = response.stderr {
+                write_hook_diagnostic(&err_text);
             }
             Ok(response.exit_code)
         }
@@ -344,10 +365,47 @@ fn format_exit(result: Result<i32>) -> ExitCode {
 
 fn main() -> ExitCode {
     let invoked_override = std::env::var("EXACTORY_INVOKED_AS").ok();
-    let argv = rewrite_multicall_args(std::env::args().collect(), invoked_override.as_deref());
-    let parsed = Cli::parse_from(argv);
+    let raw: Vec<_> = std::env::args_os().collect();
+    let mut commands = raw.iter().skip(1).filter(|arg| *arg != "--verbose");
+    let is_hook = commands.next().is_some_and(|arg| arg == "plugin")
+        && commands.next().is_some_and(|arg| arg == "hook");
+    let Some(argv) = prepare_cli_args(&raw, invoked_override.as_deref()) else {
+        if is_hook {
+            // Clap can recover the typed identity even when a PathBuf isn't Unicode.
+            let identity = match Cli::try_parse_from(&raw)
+                .ok()
+                .and_then(|parsed| parsed.command)
+            {
+                Some(Command::Plugin {
+                    action:
+                        PluginCommand::Hook {
+                            host,
+                            event,
+                            target,
+                            ..
+                        },
+                }) => Some((host.into_core(), event.into_core(), target.into_core())),
+                _ => None,
+            };
+            write_hook_diagnostic(&format_hook_argument_error(identity));
+        } else {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "error: CLI arguments must be valid UTF-8"
+            );
+        }
+        return ExitCode::from(2);
+    };
+    let parsed = match Cli::try_parse_from(argv) {
+        Ok(parsed) => parsed,
+        Err(err) if is_hook && err.use_stderr() => {
+            write_hook_diagnostic(&format_hook_argument_error(None));
+            return ExitCode::from(2);
+        }
+        Err(err) => err.exit(),
+    };
 
-    // Execute plugin hooks, manifest generation, and skill-dir synchronously.
+    // Keep these commands independent of configuration, updates and the async runtime.
     match parsed.command {
         Some(Command::Plugin { action }) => {
             return format_exit(run_sync_plugin_command(action).map_err(Into::into));
@@ -356,6 +414,16 @@ fn main() -> ExitCode {
             action: MathCommand::SkillDir,
             ..
         }) => return format_exit(run_math_skill_dir().map_err(Into::into)),
+        Some(Command::Math {
+            attack_root,
+            workspace_root,
+            action: MathCommand::Audit { args },
+        }) => {
+            return format_exit(
+                dispatch_math_audit(&attack_root, workspace_root.as_deref(), args)
+                    .map_err(Into::into),
+            );
+        }
         _ => {}
     }
 
@@ -768,6 +836,302 @@ mod tests {
             Some("exactory-research"),
         );
         assert_eq!(rev_budget, vec!["exactory", "review", "budget", "--help"]);
+    }
+
+    fn parse_multicall(name: &str, args: &[&str]) -> Result<Cli> {
+        let raw = std::iter::once(name)
+            .chain(args.iter().copied())
+            .map(str::to_owned)
+            .collect();
+        Ok(Cli::try_parse_from(rewrite_multicall_args(raw, None))?)
+    }
+
+    #[test]
+    fn parses_all_multicall_names() -> Result<()> {
+        use crate::cli::{
+            CheckCommand, CohortCommand, DeriveCommand, DraftCommand, LabCommand, ProblemCommand,
+            ResearchCommand, ReviewCommand,
+        };
+        assert!(matches!(
+            parse_multicall("exactory-check", &["gate"])?.command,
+            Some(Command::Check {
+                action: CheckCommand::Gate { .. }
+            })
+        ));
+        assert!(matches!(
+            parse_multicall("exactory-cohort", &["status"])?.command,
+            Some(Command::Cohort {
+                action: CohortCommand::Status { .. }
+            })
+        ));
+        assert!(matches!(
+            parse_multicall("exactory-derive", &["check", "--steps-file", "s"])?.command,
+            Some(Command::Derive {
+                action: DeriveCommand::Check { .. }
+            })
+        ));
+        assert!(matches!(
+            parse_multicall("exactory-draft", &["attach-problem"])?.command,
+            Some(Command::Draft {
+                action: DraftCommand::AttachProblem { .. }
+            })
+        ));
+        assert!(matches!(
+            parse_multicall("exactory-lab", &["keys"])?.command,
+            Some(Command::Lab {
+                action: LabCommand::Keys
+            })
+        ));
+        assert!(matches!(
+            parse_multicall("exactory-math", &["skill-dir"])?.command,
+            Some(Command::Math {
+                action: MathCommand::SkillDir,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_multicall("exactory-problem", &["readiness"])?.command,
+            Some(Command::Problem {
+                action: Some(ProblemCommand::Readiness),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_multicall("exactory-research", &["status"])?.command,
+            Some(Command::Research {
+                action: ResearchCommand::Status { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_multicall("exactory-review", &["budget"])?.command,
+            Some(Command::Review {
+                action: ReviewCommand::Budget { .. },
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_multicall_paths_and_unified_invocations() -> Result<()> {
+        for (name, args, root) in [
+            (
+                "exactory-math",
+                vec![
+                    "--workspace-root",
+                    "/workspace β",
+                    "--attack-root=relative dir",
+                    "search",
+                    "next",
+                    "--spec",
+                    "file π.json",
+                ],
+                "relative dir",
+            ),
+            (
+                "exactory",
+                vec![
+                    "math",
+                    "search",
+                    "next",
+                    "--file=file π.json",
+                    "--workspace=/workspace β",
+                    "--attack-root",
+                    "/absolute dir",
+                ],
+                "/absolute dir",
+            ),
+        ] {
+            let Some(Command::Math {
+                workspace_root,
+                attack_root,
+                action: MathCommand::Search { spec, command, .. },
+            }) = parse_multicall(name, &args)?.command
+            else {
+                anyhow::bail!("expected math search")
+            };
+            assert_eq!(command, "next");
+            assert_eq!(workspace_root.as_deref(), Some(Path::new("/workspace β")));
+            assert_eq!(attack_root, Path::new(root));
+            assert_eq!(spec.as_deref(), Some(Path::new("file π.json")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn relocates_research_collect_with_leading_workspace() -> Result<()> {
+        for mut args in [
+            vec!["--workspace", "workspace β", "--verbose"],
+            vec!["--verbose", "--workspace=workspace β"],
+        ] {
+            args.extend([
+                "collect",
+                "--request-id",
+                "req 1",
+                "--definition",
+                "file π.json",
+            ]);
+            let parsed = parse_multicall("exactory-research", &args)?;
+            assert!(parsed.verbose);
+            let Some(Command::Cohort {
+                action: cli::CohortCommand::Collect(opts),
+            }) = parsed.command
+            else {
+                anyhow::bail!("expected cohort collect")
+            };
+            assert_eq!(opts.workspace.as_deref(), Some(Path::new("workspace β")));
+            assert_eq!(opts.definition.as_deref(), Some(Path::new("file π.json")));
+            assert_eq!(opts.request_id, "req 1");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parses_research_relocations() -> Result<()> {
+        for (group, commands) in [
+            ("problem", RELOCATED_PROBLEM_SUBCOMMANDS),
+            ("review", RELOCATED_REVIEW_SUBCOMMANDS),
+        ] {
+            for command in commands {
+                let args: &[&str] = match *command {
+                    "readiness" | "budget" | "export" => &[],
+                    "openness-export" => &["--preview"],
+                    "stage-claim-links" => &["--export-dir", "dir", "--links-file", "links"],
+                    "route-assess" => &["--route-id", "id"],
+                    "strategy-packet" => &["--role", "role", "--reviewer-id", "id"],
+                    "series" | "state" => &["--assignment-id", "id"],
+                    _ => &["--file", "input.json", "--check"],
+                };
+                let alias = format!("{group}-{command}");
+                let mut flags = vec!["--workspace=workspace β", alias.as_str()];
+                flags.extend_from_slice(args);
+                let parsed = parse_multicall("exactory-research", &flags)?;
+                match (group, parsed.command) {
+                    (
+                        "problem",
+                        Some(Command::Problem {
+                            workspace,
+                            action: Some(_),
+                            ..
+                        }),
+                    )
+                    | ("review", Some(Command::Review { workspace, .. })) => {
+                        assert_eq!(workspace.as_deref(), Some(Path::new("workspace β")))
+                    }
+                    _ => anyhow::bail!("incorrect relocation for {alias}"),
+                }
+            }
+        }
+        let packet = parse_multicall(
+            "exactory-research",
+            &["strategy-packet", "--role", "role", "--reviewer-id", "id"],
+        )?;
+        assert!(matches!(
+            packet.command,
+            Some(Command::Review {
+                action: cli::ReviewCommand::StrategyPacket { .. },
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rewrites_research_exports_preserving_options() -> Result<()> {
+        for kind in ["problem", "problem-override"] {
+            let parsed = parse_multicall(
+                "exactory-research",
+                &["export", "--kind", kind, "--destination", "out dir"],
+            )?;
+            let Some(Command::Problem {
+                action:
+                    Some(cli::ProblemCommand::Export {
+                        kind: parsed_kind,
+                        destination,
+                    }),
+                ..
+            }) = parsed.command
+            else {
+                anyhow::bail!("expected problem export")
+            };
+            assert_eq!(parsed_kind, kind);
+            assert_eq!(destination.as_deref(), Some(Path::new("out dir")));
+        }
+        let parsed = parse_multicall(
+            "exactory-research",
+            &[
+                "export",
+                "--spec",
+                "test file",
+                "--kind=problem-openness",
+                "--accept-gaps",
+            ],
+        )?;
+        let Some(Command::Problem {
+            action:
+                Some(cli::ProblemCommand::OpennessExport {
+                    accept_gaps, spec, ..
+                }),
+            ..
+        }) = parsed.command
+        else {
+            anyhow::bail!("expected openness export")
+        };
+        assert!(accept_gaps);
+        assert_eq!(spec.as_deref(), Some(Path::new("test file")));
+        let parsed = parse_multicall(
+            "exactory-research",
+            &["export", "--kind=outputs", "--workspace", "my dir"],
+        )?;
+        let Some(Command::Research {
+            action: cli::ResearchCommand::Export,
+            workspace,
+        }) = parsed.command
+        else {
+            anyhow::bail!("expected research export")
+        };
+        assert_eq!(workspace.as_deref(), Some(Path::new("my dir")));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_non_utf8_args_without_lossy_path_rewriting() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = [
+            "exactory",
+            "plugin",
+            "hook",
+            "--host",
+            "codex",
+            "--event",
+            "pre-tool-use",
+            "guard-attack-files",
+            "--plugin-root",
+        ]
+        .map(std::ffi::OsString::from)
+        .into_iter()
+        .chain([std::ffi::OsString::from_vec(vec![0xff])])
+        .collect::<Vec<_>>();
+        assert!(prepare_cli_args(&raw, Some("exactory-review")).is_none());
+    }
+
+    #[test]
+    fn ignores_inherited_alias_for_plugin() -> Result<()> {
+        for name in ["exactory", "/bin/exactory-native"] {
+            let raw = [name, "plugin", "generate", "--check"]
+                .map(str::to_owned)
+                .to_vec();
+            let parsed = Cli::try_parse_from(rewrite_multicall_args(raw, Some("exactory-lab")))?;
+            assert!(matches!(
+                parsed.command,
+                Some(Command::Plugin {
+                    action: PluginCommand::Generate { check: true, .. }
+                })
+            ));
+        }
+        Ok(())
     }
 
     #[test]

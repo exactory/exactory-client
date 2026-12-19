@@ -140,6 +140,101 @@ jobs:
               shasum -a 256 "$archive" > "${archive}.sha256"
             fi
           )
+      - name: Check shell syntax and smoke test the archive in a regular-file-only plugin
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          unset EXACTORY_BIN EXACTORY_INVOKED_AS
+          export EXACTORY_UPDATE_MODE=off
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          stage="$tmp_dir/plugin with spaces"
+          mkdir -p "$stage/bin" "$stage/scripts"
+          names=(check cohort derive draft lab math problem research review)
+          for script in bin/_resolve_exactory.sh bin/exactory bin/exactory-hook scripts/install.sh "${names[@]/#/bin/exactory-}"; do
+            if [[ -L "$script" || ! -f "$script" ]]; then
+              echo "Expected a regular file at $script" >&2
+              exit 1
+            fi
+            sh -n "$script"
+            cp -p "$script" "$stage/$script"
+          done
+          archive="exactory-${VERSION}-${TARGET}.tar.gz"
+          tar -xzf "dist/$archive" -C "$stage" exactory
+          mv "$stage/exactory" "$stage/bin/exactory-native"
+          for name in "${names[@]}"; do
+            wrapper="$stage/bin/exactory-$name"
+            [[ -f "$wrapper" && ! -L "$wrapper" && -x "$wrapper" ]]
+            cmp "$stage/bin/exactory" "$wrapper"
+            "$stage/bin/exactory" "$name" --help > "$stage/expected"
+            "$wrapper" --help > "$stage/actual"
+            diff -u "$stage/expected" "$stage/actual"
+          done
+
+          # Exercise the installer against this job's local archive and digest.
+          # The cross-built Intel archive has a different uname on Apple Silicon.
+          if [[ "$TARGET" != x86_64-apple-darwin || "$(uname -m)" == x86_64 ]]; then
+            export RELEASE_DIR="$PWD/dist"
+            cp "dist/$archive.sha256" dist/SHA256SUMS
+            cat > "$stage/curl" <<'EOF'
+          #!/bin/sh
+          set -eu
+          while [ "$1" != -o ]; do shift; done
+          cp "$RELEASE_DIR/${3##*/}" "$2"
+          EOF
+            chmod +x "$stage/curl"
+            rm "$stage/bin/exactory-native" "$stage/bin/exactory-research" "$stage/bin/exactory-review"
+            export PATH="$stage:$PATH"
+            mkdir "$stage/.claude-plugin"
+            cp .claude-plugin/plugin.json "$stage/.claude-plugin/"
+            chmod 0700 "$stage/bin/exactory" "$stage/bin/exactory-math"
+            chmod 0644 "$stage/bin/exactory-hook"
+            if "$stage/scripts/install.sh" --plugin-bin 2>"$stage/error"; then
+              echo 'Installer accepted a non-executable hook' >&2
+              exit 1
+            fi
+            grep -q 'bin/exactory-hook' "$stage/error"
+            [[ ! -e "$stage/bin/exactory-native" ]]
+            chmod 0755 "$stage/bin/exactory-hook"
+
+            # Omit --version to exercise the installer's own manifest parser.
+            "$stage/scripts/install.sh" --plugin-bin | tee "$stage/install.log"
+            grep -Fq "Installed exactory $VERSION to " "$stage/install.log"
+            cmp "target/$TARGET/release/exactory" "$stage/bin/exactory-native"
+            for launcher in "$stage/bin/exactory" "${names[@]/#/$stage/bin/exactory-}"; do
+              [[ -n "$(find "$launcher" -type f -perm 0755 -print)" ]]
+            done
+            "$stage/bin/exactory-research" --help >/dev/null
+            "$stage/bin/exactory-review" --help >/dev/null
+
+            # Stage the standalone demo under a custom attack root.
+            workspace="$tmp_dir/workspace"
+            mkdir -p "$workspace/projects/graphs"
+            cp -R crates/exactory-cli/tests/fixtures/v0952/native-only/workspace/attack "$workspace/projects/graphs/attacks"
+            cp -R "$workspace" "$tmp_dir/before"
+            "$stage/bin/exactory" math audit --workspace-root "$workspace" --attack-root projects/graphs/attacks --json > "$tmp_dir/audit.json"
+            jq -e '.command == "math audit" and .read_only and .ok and .complete and
+              .summary.attacks == 1 and .summary.journal_moves == 1 and .summary.errors == 0' "$tmp_dir/audit.json"
+            diff -r "$tmp_dir/before" "$workspace"
+
+            for name in "${names[@]}"; do rm "$stage/bin/exactory-$name"; done
+            "$stage/scripts/install.sh" --version "$VERSION" --plugin-bin
+            for name in "${names[@]}"; do
+              wrapper="$stage/bin/exactory-$name"
+              [[ -f "$wrapper" && ! -L "$wrapper" && -x "$wrapper" ]]
+              cmp "$stage/bin/exactory" "$wrapper"
+            done
+            echo unrelated > "$stage/bin/exactory-review"
+            if "$stage/scripts/install.sh" --version "$VERSION" --plugin-bin 2>"$stage/error"; then
+              echo 'Installer accepted an unknown wrapper' >&2
+              exit 1
+            fi
+            grep -q 'bin/exactory-review' "$stage/error"
+            grep -qx unrelated "$stage/bin/exactory-review"
+          fi
       - name: Upload release archive and checksum
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

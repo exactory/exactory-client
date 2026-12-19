@@ -130,4 +130,4 @@ direction move composes with any component.
   Check: the unit's claim names the principle.
 - An entry dispatched before the study record exists. Check:
   `journal add` refuses a move whose `study/attack-the-negative-side.md` is missing
-  or empty (`../harness/README.md`).
+  or empty ([study before dispatch](../SKILL.md#the-walk)).

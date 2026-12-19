@@ -33,11 +33,24 @@ which objects were attached, which model settings were used, which
 computations settled which ranges, which barriers were proved, and where
 each attempt stopped.
 
-`plan` validates the complete `problem.json` and every required precondition
-question and cited field. It does not read `study/problem.md`, so complete inputs
-permit planning and beginning a move without that local file. The proposal's
-reviewed study digests and their pinned bytes remain required admission evidence;
-explicit `unknown` is the honest input when the study leaves a feature unsettled.
+### Study freshness
+
+On resume, follow [Stage 0](SKILL.md#stage-0-resume-the-original-objective).
+An old study can explain a past decision. Check its scope and bytes before
+relying on it again. Preserve earlier evidence when a study changes.
+
+| Boundary | What to check |
+|---|---|
+| `check-problem` | Supply a complete claim, quadruple, 15 shape fields and `known`. Use `"unknown"` for unsettled features. |
+| `plan` | Answer every numbered question, including optional ones. Cite the specified problem field. Use either [preconditions.json encoding](SKILL.md#stage-4-precondition-scan). Planning needs no local `study/problem.md`. |
+| `search propose` and `search admit` | Pin nonempty problem, novelty and method studies as immutable artifacts. Verify actual bytes against `studies.problem`, `studies.novelty` and every `studies.strategies[].digest`. |
+| `search begin NODE` | Match the admitted method, claim, current plan and eligible entry. The chosen `study/<strategy>.md` must be nonempty even when the problem study was imported. Native `journal add` checks the strategy study too. |
+| `search run NODE` | Recheck admission, studies, foundation, strategy assessment, dependencies and the frozen input snapshot before launch. |
+
+After relevant changes, retain failure records, update affected answers, run
+`plan` and `rank`, and read `search strategy-context --json`. When required,
+obtain [reviewed reassessment](SEARCH.md#mandatory-strategy-reassessment).
+A plan refresh alone grants no authority to resume spending.
 
 ## What the study produces
 
@@ -74,9 +87,13 @@ with `formulation` and common `literature_search` `search_digest`, exact common
 `reading_digests`, and `settling_work_id` (null for `supported_open`). Each
 formulation needs at least one bound search whose `question` is that
 formulation's exact text, character for character. A search whose `queries`
-contain that text also addresses it. Export the minimum through the `openness`
-field of `search review-packet --spec FILE --json`. The export refuses a false
-declaration before it writes the packet, with the `openness_*` code and details
+contain that text also addresses it. For a prospective result, include `openness`
+with `kind`, `subject`, `claim_digest`, `reviewer` and `inputs` in
+`exactory math search review-packet --spec FILE --json`. For a stored proposal
+or checkpoint, use its positional ID. Omit both ID and spec for closure.
+[Packet export](SEARCH.md#observed-native-review-delivery) checks a prospective
+declaration against the associated store and refuses a false minimum
+with the `openness_*` code and details
 that `accept` and `complete` give for the same defect. The observed review
 returns the minimum as `findings.openness.minimum`. Each query's `coverage`
 must record `complete`, `top_k` or `bounded_unordered` and `inspected_count`;
@@ -106,7 +123,7 @@ every other deliverable; a settling source cannot replace them.
 After version 2 closure, a new native checkpoint reopens the final openness and
 closure review while retaining accepted proofs and the earlier closure record.
 
-Exploratory `exactory-lab probe` calls run in the common workspace, outside managed
+Exploratory `exactory lab probe` calls run in the common workspace, outside managed
 math execution, under the common budget with exploratory provenance and no native
 credit. A computation whose result any recorded strategy decision, proof, finite
 check, counterexample or acceptance relies on requires native admission,
@@ -120,11 +137,12 @@ Native import retains raw and canonical content identities and resolves the
 common probe origins again at fresh reliance. Copying probe output into a `proof`
 artifact, nesting a digest in JSON, or choosing an `analytical` manifest cannot
 grant credit (`exploratory_evidence`). A `hypothesis` checkpoint can retain an
-exploratory observation for inventory; a decision relying on it still needs
+exploratory observation for inventory. A decision relying on it still needs
 admitted native evidence. Historical accepted imports replay unchanged.
 
-Before proposing finite execution, cite these saved facts in the version 2
-computation preflight from `SEARCH.md#computation-admission-and-mandatory-interpretation`.
+Before proposing finite execution, cite these saved facts in the schema-1
+computation preflight of a schema-3 proposal under
+[Computation admission](SEARCH.md#computation-admission-and-mandatory-interpretation).
 They establish what was inspected, what is already determined, the cheapest
 sufficient unresolved check, and the failure signal. A study, available program,
 small domain, or reproducible checker does not itself authorize a run. A necessary

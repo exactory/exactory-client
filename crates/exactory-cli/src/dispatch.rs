@@ -61,11 +61,15 @@ use exactory_core::math_preflight::{
     format_origin, format_retry_advice, load_math_receipt_for_verify,
     post_math_problem_with_receipt, run_math_problem_preflight_only, verify_math_receipt,
 };
+use exactory_core::math_search::native_audit::{
+    NativeAuditRequest, audit_native_attacks, format_native_audit_human,
+};
 use exactory_core::math_search::{
-    SearchCommandRequest, StepVerifyKind, TaskAction, add_journal_move, check_attack_unit,
-    check_problem, compute_attack_budget, compute_attack_status, execute_search_command,
-    finish_attack, format_search_command_help, init_attack, manage_attack_task,
-    mark_strategy_failed, plan_attack, rank_attack, stall_attack, verify_attack_step,
+    SearchCommandRequest, StepVerifyKind, TaskAction, add_journal_move_with_problem_before,
+    check_attack_unit, check_problem, compute_attack_budget, compute_attack_status,
+    execute_search_command, finish_attack, format_search_command_help, init_attack,
+    manage_attack_task, mark_strategy_failed, plan_attack, rank_attack, stall_attack,
+    validate_search_arguments, verify_attack_step,
 };
 use exactory_core::openness::{export_openness_packet_with_options, record_problem_openness};
 use exactory_core::package::build_deposit_package;
@@ -121,9 +125,9 @@ use serde_json::{Value, json};
 
 use crate::cli::{
     AddFormalStatementArgs, CheckCommand, CohortCommand, Command, DeclaredProblemStatus,
-    DeriveCommand, DraftCommand, LabCommand, LabStateCommand, MathCommand, MathJournalCommand,
-    MathTaskCommand, MathVerifyCommand, OnOff, PostChallengeArgs, PostLeanCheckArgs,
-    PostProblemArgs, PostProofArgs, ProblemCommand, ProofClaim, ResearchCommand,
+    DeriveCommand, DraftCommand, LabCommand, LabStateCommand, MathAuditArgs, MathCommand,
+    MathJournalCommand, MathTaskCommand, MathVerifyCommand, OnOff, PostChallengeArgs,
+    PostLeanCheckArgs, PostProblemArgs, PostProofArgs, ProblemCommand, ProofClaim, ResearchCommand,
     ResearchJsonMutationArgs, ResearchQueryArgs, ReviewCommand, SkillsCommand, SubmitArgs,
     VerifyProblemArgs,
 };
@@ -2657,15 +2661,78 @@ fn refuse_math_check(check: bool, subcommand: &str) -> CoreResult<()> {
     }
 }
 
+fn resolve_math_roots(
+    cwd: &Path,
+    workspace_root: Option<&Path>,
+    attack_root: &Path,
+) -> (Option<PathBuf>, PathBuf) {
+    let workspace = workspace_root.map(|ws| resolve_path_against(cwd, ws));
+    let root = resolve_path_against(workspace.as_deref().unwrap_or(cwd), attack_root);
+    (workspace, root)
+}
+
+fn collect_audit_pairs(values: &[String]) -> Vec<(String, String)> {
+    // Clap enforces exactly two values per occurrence before flattening them.
+    let (pairs, _) = values.as_chunks::<2>();
+    pairs.iter().cloned().map(Into::into).collect()
+}
+
+fn expand_audit_temp_path(path: PathBuf) -> PathBuf {
+    // macOS spells the system temp directory /var/folders/... in TMPDIR.
+    // Expand only that fixed prefix lexically. Canonicalizing a caller's path
+    // would hide symlinks from the descriptor-relative reader.
+    if cfg!(target_os = "macos")
+        && let Some(text) = path.to_str()
+        && text.starts_with("/var/folders/")
+    {
+        return PathBuf::from(format!("/private{text}"));
+    }
+    path
+}
+
+pub(crate) fn dispatch_math_audit(
+    attack_root: &Path,
+    workspace_root: Option<&Path>,
+    args: MathAuditArgs,
+) -> CoreResult<i32> {
+    let request = NativeAuditRequest {
+        slugs: args.slugs,
+        markdown_files: args.markdown_files,
+        source_pairs: collect_audit_pairs(&args.source),
+        expected_digests: collect_audit_pairs(&args.expect),
+    };
+    let cwd = std::env::current_dir().map_err(|e| CoreError::format_io(Path::new("."), e))?;
+    let (workspace, root) = resolve_math_roots(&cwd, workspace_root, attack_root);
+    let workspace = expand_audit_temp_path(workspace.unwrap_or(cwd));
+    let root = expand_audit_temp_path(root);
+    // The core validates every slug and expected digest as Usage before opening the workspace.
+    let report = audit_native_attacks(&workspace, &root, &request)?;
+    let passed = report.ok && report.complete;
+    if args.human {
+        write_stdout(&format_native_audit_human(&report))?;
+    } else {
+        let value = serde_json::to_value(report).map_err(|e| CoreError::Json(e.to_string()))?;
+        if args.json {
+            write_stdout_line(&encode_canonical_json(&value)?)?;
+        } else {
+            print_json(&value)?;
+        }
+    }
+    Ok(if passed {
+        EXIT_CODE_OK
+    } else {
+        EXIT_CODE_ERROR
+    })
+}
+
 async fn dispatch_math(
     ctx: &RuntimeContext,
     attack_root: PathBuf,
     workspace_root: Option<PathBuf>,
     action: MathCommand,
 ) -> CoreResult<i32> {
-    let resolved_workspace = workspace_root.map(|ws| resolve_path_against(&ctx.cwd, &ws));
-    let attack_base = resolved_workspace.as_deref().unwrap_or(&ctx.cwd);
-    let root = resolve_path_against(attack_base, &attack_root);
+    let (resolved_workspace, root) =
+        resolve_math_roots(&ctx.cwd, workspace_root.as_deref(), &attack_root);
     match action {
         MathCommand::Init {
             slug,
@@ -2708,6 +2775,9 @@ async fn dispatch_math(
             print_json(&compute_attack_status(&root, &slug)?)?;
             Ok(EXIT_CODE_OK)
         }
+        MathCommand::Audit { args } => {
+            dispatch_math_audit(&attack_root, workspace_root.as_deref(), args)
+        }
         MathCommand::Fail {
             slug,
             strategy,
@@ -2726,11 +2796,18 @@ async fn dispatch_math(
             MathJournalCommand::Add {
                 slug,
                 move_json,
+                problem_before,
                 check,
             } => {
                 refuse_math_check(check, "journal add")?;
                 let parsed = parse_strict_json(&move_json, DEFAULT_JSON_MAX_DEPTH)?;
-                print_json(&add_journal_move(&root, &slug, parsed)?)?;
+                let before = problem_before.map(|path| resolve_path_against(&ctx.cwd, &path));
+                print_json(&add_journal_move_with_problem_before(
+                    &root,
+                    &slug,
+                    parsed,
+                    before.as_deref(),
+                )?)?;
                 Ok(EXIT_CODE_OK)
             }
         },
@@ -2793,6 +2870,14 @@ async fn dispatch_math(
             json: compact,
             check,
         } => {
+            validate_search_arguments(
+                &command,
+                target.as_deref(),
+                spec.is_some(),
+                check,
+                expected_revision,
+                request_id.as_deref(),
+            )?;
             if command == "help" {
                 print_json(&format_search_command_help(target.as_deref())?)?;
                 return Ok(EXIT_CODE_OK);
