@@ -79,10 +79,11 @@ fn build_proposal(
         "native_parent": native_parent,
         "claim": claim,
         "task": {"kind": "proof"},
+        "retreat_criteria": ["switch methods"],
         "studies": {
-            "problem": "a".repeat(64),
-            "novelty": "b".repeat(64),
-            "strategies": [{"method": method, "digest": "c".repeat(64)}]
+            "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+            "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+            "strategies": [{"method": method, "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
         },
         "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
         "account": {"mode": "new", "historical_usage": "known"}
@@ -283,6 +284,7 @@ fn init_attack_with_root_node(
     statement: &str,
     proof_policy: &str,
 ) -> Result<(u64, String, Value), Box<dyn Error>> {
+    seed_study_blobs(att)?;
     let contract = build_contract(slug, statement, proof_policy);
     let claim = contract["original_claim"].clone();
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
@@ -352,7 +354,7 @@ fn init_attack_with_root_node(
     rev = run(
         "begin",
         Some(&nid),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-root",
     )?["revision"]
@@ -589,6 +591,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
         let verifier_dir = verifier_td.path().join("verifier");
         let ws = td.path().join("ws");
         let att = td.path().join("att");
+        seed_study_blobs(&att)?;
         let mut prob_rev = init_problem_with_openai_route(&ws, stmt)?;
         let (mut rev, nid1, root_claim) = init_attack_with_root_node(
             &att,
@@ -610,7 +613,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                     "obligation_id": "obligation-000001",
                     "claim": root_claim,
                     "formal_target": ft_s1,
-                    "origin": {"kind": "journal_move", "move": 1},
+                    "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                     "outcome": "proof",
                     "standard": "lean-kernel",
                     "verification_status": "verified",
@@ -749,7 +752,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                     "obligation_id": "obligation-000001",
                     "claim": root_claim,
                     "formal_target": ft_s2,
-                    "origin": {"kind": "journal_move", "move": 2},
+                    "origin": {"kind": "external_result", "source_id": "deterministic-step-2"},
                     "outcome": "counterexample",
                     "standard": "lean-kernel",
                     "verification_status": "verified",
@@ -922,6 +925,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
         let verifier_dir = verifier_td.path().join("verifier");
         let ws = td.path().join("ws");
         let att = td.path().join("att");
+        seed_study_blobs(&att)?;
         let mut prob_rev = init_problem_with_openai_route(&ws, stmt)?;
         let (mut rev, nid_rt, root_claim) = init_attack_with_root_node(
             &att,
@@ -1009,7 +1013,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             &SearchCommandRequest {
                 command: "begin",
                 target: Some(&nid_lem),
-                spec: json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+                spec: json!({"move": 1, "author_id": "author-1"}),
                 workspace_root: Some(&ws),
                 expected_revision: Some(rev),
                 request_id: Some("beg-lem"),
@@ -1030,7 +1034,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                     "obligation_id": lem_ob_id,
                     "claim": lem_claim,
                     "formal_target": ft_slem,
-                    "origin": {"kind": "journal_move", "move": 1},
+                    "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                     "outcome": "proof",
                     "standard": "lean-kernel",
                     "verification_status": "verified",
@@ -1148,7 +1152,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             &SearchCommandRequest {
                 command: "begin",
                 target: Some(&nid_rt2),
-                spec: json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+                spec: json!({"move": 1, "author_id": "author-1"}),
                 workspace_root: Some(&ws),
                 expected_revision: Some(rev),
                 request_id: Some("beg-rt2"),
@@ -1169,7 +1173,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                     "obligation_id": "obligation-000001",
                     "claim": root_claim,
                     "formal_target": ft_srt,
-                    "origin": {"kind": "journal_move", "move": 1},
+                    "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                     "outcome": "proof",
                     "standard": "lean-kernel",
                     "verification_status": "verified",
@@ -1319,7 +1323,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             &SearchCommandRequest {
                 command: "begin",
                 target: Some(&nid_lcex),
-                spec: json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+                spec: json!({"move": 1, "author_id": "author-1"}),
                 workspace_root: Some(&ws),
                 expected_revision: Some(rev),
                 request_id: Some("beg-lcex"),
@@ -1346,7 +1350,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                     "obligation_id": lem_ob_id,
                     "claim": lem_claim,
                     "formal_target": ft_slcex,
-                    "origin": {"kind": "journal_move", "move": 1},
+                    "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                     "outcome": "counterexample",
                     "standard": "lean-kernel",
                     "verification_status": "verified",
@@ -2326,7 +2330,7 @@ fn round7_p1_7_p1_8_v1_review_provenance_legacy_string_claim_and_v1_digest_tampe
                     "obligation_id": "obligation-000001",
                     "claim": orig_claim,
                     "formal_target": ft_sv2,
-                    "origin": {"kind": "journal_move", "move": 2},
+                    "origin": {"kind": "external_result", "source_id": "deterministic-step-2"},
                     "outcome": "proof",
                     "standard": "lean-kernel",
                     "verification_status": "verified",
@@ -2465,7 +2469,7 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
                     "obligation_id": "obligation-000001",
                     "claim": claim_a,
                     "formal_target": ft_sa,
-                    "origin": {"kind": "journal_move", "move": 1},
+                    "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                     "outcome": "proof",
                     "standard": "lean-kernel",
                     "verification_status": "verified",
@@ -2520,7 +2524,7 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
                     "obligation_id": "obligation-000001",
                     "claim": claim_b,
                     "formal_target": ft_sb,
-                    "origin": {"kind": "journal_move", "move": 1},
+                    "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                     "outcome": "proof",
                     "standard": "lean-kernel",
                     "verification_status": "verified",
@@ -2776,7 +2780,7 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
                     "obligation_id": "obligation-000001",
                     "claim": root_claim,
                     "formal_target": ft_s1,
-                    "origin": {"kind": "journal_move", "move": 1},
+                    "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                     "outcome": "proof",
                     "standard": "lean-kernel",
                     "verification_status": "verified",
@@ -2958,6 +2962,7 @@ fn round7_p1_11_exact_executable_identity_and_posix_path_semantics() -> TestResu
     let trusted_bin = plugin_root.join("bin");
     let untrusted_bin = untrusted_td.path().join("evil-bin");
     let attack_root = td.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     fs::create_dir_all(&trusted_bin)?;
     fs::create_dir_all(&untrusted_bin)?;
     let _ = execute_search_command(
@@ -3129,7 +3134,7 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
                 "obligation_id": "obligation-000001",
                 "claim": root_claim,
                 "formal_target": ft_s1,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "outcome": "proof",
                 "standard": "lean-kernel",
                 "verification_status": "verified",
@@ -3752,5 +3757,23 @@ async fn round7_p2_1_p2_2_p2_3_cas_string_inputs_top_level_script_backend_and_co
     let r2 = t2.join().map_err(|_| "t2 panicked")??;
     assert_eq!(r1["ok"], json!(true), "r1 failed: {r1}");
     assert_eq!(r2["ok"], json!(true), "r2 failed: {r2}");
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
+    }
     Ok(())
 }

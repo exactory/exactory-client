@@ -169,9 +169,9 @@ fn build_proposal(method: &str, slug: &str, claim: Value) -> Value {
         "claim": claim,
         "task": {"kind": "proof"},
         "studies": {
-            "problem": "a".repeat(64),
-            "novelty": "b".repeat(64),
-            "strategies": [{"method": method, "digest": "c".repeat(64)}]
+            "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+            "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+            "strategies": [{"method": method, "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
         },
         "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
         "account": {"mode": "new", "historical_usage": "known"}
@@ -428,6 +428,7 @@ async fn round12_p0_1_registry_standing_and_execution_id_disagreement_rejected_e
         "For every positive integer n >= 1, the right additive identity n + 0 = n holds in Nat.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt, None)?;
     let attack_root = td.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
         execute_search_command_in_verifier_dir(
             &attack_root,
@@ -507,7 +508,7 @@ async fn round12_p0_1_registry_standing_and_execution_id_disagreement_rejected_e
     rev = run(
         "begin",
         Some(&nid),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg",
     )?["revision"]
@@ -570,7 +571,7 @@ async fn round12_p0_1_registry_standing_and_execution_id_disagreement_rejected_e
             "obligation_id": "obligation-000001",
             "claim": claim_root.clone(),
             "formal_target": sim_ft,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [sim_res_sha]
         }),
         rev,
@@ -669,7 +670,7 @@ async fn round12_p0_1_registry_standing_and_execution_id_disagreement_rejected_e
             "obligation_id": "obligation-000001",
             "claim": claim_root,
             "formal_target": prod_ft,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [prod_res_sha]
         }),
         rev,
@@ -817,6 +818,7 @@ async fn round12_p0_2_real_lean4_authenticated_issuance_and_forged_record_refusa
         "For every positive integer n >= 1, the right additive identity n + 0 = n holds in Nat.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt, None)?;
     let attack_root = td.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
         execute_search_command_in_verifier_dir(
             &attack_root,
@@ -881,7 +883,7 @@ async fn round12_p0_2_real_lean4_authenticated_issuance_and_forged_record_refusa
     rev = run(
         "begin",
         Some(&nid),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg",
     )?["revision"]
@@ -980,7 +982,7 @@ async fn round12_p0_2_real_lean4_authenticated_issuance_and_forged_record_refusa
             "obligation_id": "obligation-000001",
             "claim": claim_root,
             "formal_target": prod_ft,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_sha]
         }),
         rev,
@@ -1251,6 +1253,7 @@ fn round12_p1_1_counterexample_assumptions_both_directions_and_proof_contrast() 
         let stmt = format!("For every n >= 1, property P_{label}(n) holds.");
         let mut ws_rev = init_problem_with_openai_route(&ws, &stmt, Some(parent_assumptions))?;
         let att_dir = td.path().join(format!("att-{label}"));
+        seed_study_blobs(&att_dir)?;
         let run_t = |cmd: &str, tgt: Option<&str>, spec: Value, rev: Option<u64>, req: &str| {
             execute_search_command(
                 &att_dir,
@@ -1313,7 +1316,7 @@ fn round12_p1_1_counterexample_assumptions_both_directions_and_proof_contrast() 
         trev = run_t(
             "begin",
             Some(&nid),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             Some(trev),
             "r12-beg",
         )?["revision"]
@@ -1341,7 +1344,7 @@ fn round12_p1_1_counterexample_assumptions_both_directions_and_proof_contrast() 
                 "standard": "reviewed",
                 "obligation_id": "obligation-000001",
                 "claim": root_claim,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [ev_sha]
             }),
             Some(trev),
@@ -2584,6 +2587,7 @@ fn round12_p2_1_strict_non_checkpoint_packet_requires_typed_subject_envelope() -
     let stmt = "For every integer n >= 1, non-checkpoint envelope E12(n) holds.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt, None)?;
     let attack_root = td.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
         execute_search_command(
             &attack_root,
@@ -3042,5 +3046,23 @@ async fn round12_p2_3_authentic_v0950_non_local_execution_schema_replay_and_drif
         err_bind.to_string().contains("request_id_conflict"),
         "expected request_id_conflict on binding_digest drift, got: {err_bind}"
     );
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
+    }
     Ok(())
 }

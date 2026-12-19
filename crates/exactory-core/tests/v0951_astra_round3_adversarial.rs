@@ -89,10 +89,11 @@ fn build_proposal(
         "native_parent": native_parent,
         "claim": claim,
         "task": {"kind": "proof"},
+        "retreat_criteria": ["switch methods"],
         "studies": {
-            "problem": "a".repeat(64),
-            "novelty": "b".repeat(64),
-            "strategies": [{"method": method, "digest": "c".repeat(64)}]
+            "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+            "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+            "strategies": [{"method": method, "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
         },
         "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 120, "workers": 1},
         "account": {"mode": "new", "historical_usage": "known"}
@@ -928,6 +929,7 @@ fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() ->
     let verifier_td = tempdir()?;
     let verifier_dir = verifier_td.path().join("verifier");
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let contract = build_contract("main-root");
 
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req_id: &str| {
@@ -1083,7 +1085,7 @@ fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() ->
     rev = run(
         "begin",
         Some(&n_root),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-root",
     )?["revision"]
@@ -1233,7 +1235,7 @@ fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() ->
             "kind": "reduction",
             "obligation_id": "obligation-000001",
             "claim": contract["original_claim"],
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_root]
         }),
         rev,
@@ -1254,7 +1256,7 @@ fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() ->
             "obligation_id": "obligation-000001",
             "route_id": "route-000001",
             "claim": contract["original_claim"],
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_root]
         }),
         rev,
@@ -1303,7 +1305,7 @@ fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() ->
     rev = run(
         "retreat",
         Some(&n_root),
-        json!({"reason": "switch to sub-lemma"}),
+        json!({"criterion_id":"switch methods","reason": "switch to sub-lemma"}),
         rev,
         "ret-root",
     )?["revision"]
@@ -1314,7 +1316,7 @@ fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() ->
     rev = run(
         "begin",
         Some(&n_d),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-d",
     )?["revision"]
@@ -1334,7 +1336,7 @@ fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() ->
     let ck_d = run(
         "checkpoint",
         Some(&n_d),
-        json!({"kind": "proof", "obligation_id": "obligation-000004", "claim": claim_d, "origin": {"kind": "journal_move", "move": 1}, "evidence_digests": [ev_d]}),
+        json!({"kind": "proof", "obligation_id": "obligation-000004", "claim": claim_d, "origin": {"kind": "external_result", "source_id": "deterministic-step-1"}, "evidence_digests": [ev_d]}),
         rev,
         "ck-d",
     )?;
@@ -1368,7 +1370,7 @@ fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() ->
     rev = run(
         "retreat",
         Some(&n_d),
-        json!({"reason": "switch to node-a"}),
+        json!({"criterion_id":"switch methods","reason": "switch to node-a"}),
         rev,
         "ret-d",
     )?["revision"]
@@ -1397,7 +1399,7 @@ fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() ->
     rev = run(
         "begin",
         Some(&n_a),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-a",
     )?["revision"]
@@ -1411,7 +1413,7 @@ fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() ->
             "obligation_id": "obligation-000001",
             "route_id": "route-000001",
             "claim": contract["original_claim"],
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_a]
         }),
         rev,
@@ -1437,7 +1439,7 @@ fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() ->
     let ck_a_ce = run(
         "checkpoint",
         Some(&n_a),
-        json!({"kind": "proof", "intended_outcome": "counterexample", "obligation_id": "obligation-000002", "claim": claim_a, "origin": {"kind": "journal_move", "move": 1}, "evidence_digests": [ev_a]}),
+        json!({"kind": "proof", "intended_outcome": "counterexample", "obligation_id": "obligation-000002", "claim": claim_a, "origin": {"kind": "external_result", "source_id": "deterministic-step-1"}, "evidence_digests": [ev_a]}),
         rev,
         "ck-a-ce",
     )?;
@@ -1571,6 +1573,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
     let verifier_dir = verifier_td.path().join("verifier");
     let mut p_rev = setup_problem_store_with_verified_route(ws.path(), None)?;
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let contract = build_contract("main-root");
 
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req_id: &str| {
@@ -1668,7 +1671,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
     rev = run(
         "begin",
         Some(&n_sub),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-sub",
     )?["revision"]
@@ -1679,7 +1682,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
     let ck_sub = run(
         "checkpoint",
         Some(&n_sub),
-        json!({"kind": "proof", "obligation_id": "obligation-000002", "claim": sub_claim, "origin": {"kind": "journal_move", "move": 1}, "evidence_digests": [ev_sub]}),
+        json!({"kind": "proof", "obligation_id": "obligation-000002", "claim": sub_claim, "origin": {"kind": "external_result", "source_id": "deterministic-step-1"}, "evidence_digests": [ev_sub]}),
         rev,
         "ck-sub",
     )?;
@@ -1895,6 +1898,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
     let ws2 = tempdir()?;
     let mut p_rev2 = setup_problem_store_with_verified_route(ws2.path(), None)?;
     let ar2 = ws2.path().join("attack");
+    seed_study_blobs(&ar2)?;
     let run2 = |cmd: &str, target: Option<&str>, spec: Value, r: u64, req_id: &str| {
         execute_search_command_in_verifier_dir(
             &ar2,
@@ -1999,7 +2003,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
     r2 = run2(
         "begin",
         Some(&nid_r),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         r2,
         "b-r",
     )?["revision"]
@@ -2010,7 +2014,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
     let ck_r = run2(
         "checkpoint",
         Some(&nid_r),
-        json!({"kind": "reduction", "obligation_id": "obligation-000001", "route_id": "route-000001", "claim": contract["original_claim"], "origin": {"kind": "journal_move", "move": 1}, "evidence_digests": [ev_r]}),
+        json!({"kind": "reduction", "obligation_id": "obligation-000001", "route_id": "route-000001", "claim": contract["original_claim"], "origin": {"kind": "external_result", "source_id": "deterministic-step-1"}, "evidence_digests": [ev_r]}),
         r2,
         "ck-r",
     )?;
@@ -2022,25 +2026,17 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
     r2 = run2(
         "retreat",
         Some(&nid_r),
-        json!({"reason": "switch to sub-lemma"}),
+        json!({"criterion_id":"switch methods","reason": "switch to sub-lemma"}),
         r2,
         "ret-r",
     )?["revision"]
         .as_u64()
         .ok_or("r")?;
-    r2 = run2(
-        "begin",
-        Some(&nid_s),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
-        r2,
-        "b-s",
-    )?["revision"]
-        .as_u64()
-        .ok_or("r")?;
+    // The reduction still needs review. Register the independently verified step without starting a new move.
     let ck_s = run2(
         "checkpoint",
         Some(&nid_s),
-        json!({"kind": "proof", "obligation_id": "obligation-000002", "claim": sub_claim, "origin": {"kind": "journal_move", "move": 1}, "evidence_digests": [ev_s]}),
+        json!({"kind": "proof", "obligation_id": "obligation-000002", "claim": sub_claim, "origin": {"kind": "external_result", "source_id": "deterministic-step-1"}, "evidence_digests": [ev_s]}),
         r2,
         "ck-s",
     )?;
@@ -2184,6 +2180,7 @@ fn round3_req5_semantic_referee_binding_and_isolated_artifact_strictness() -> Te
     let ws = tempdir()?;
     let mut p_rev = setup_problem_store_with_verified_route(ws.path(), None)?;
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let contract = build_contract("main-root");
 
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req_id: &str| {
@@ -2507,6 +2504,7 @@ fn round3_req6_exact_0950_golden_replay_multiple_approvals_delivery_and_metadata
 -> TestResult {
     let ws = tempdir()?;
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     fs::create_dir_all(attack_root.join(".search"))?;
     let contract = build_contract("main-root");
 
@@ -2528,7 +2526,7 @@ fn round3_req6_exact_0950_golden_replay_multiple_approvals_delivery_and_metadata
         "kind": "proof",
         "obligation_id": "obligation-000001",
         "claim": contract["original_claim"],
-        "origin": {"kind": "journal_move", "move": 1},
+        "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
         "evidence_digests": ["a".repeat(64)]
     });
     let rev_res_1 = json!({
@@ -2656,7 +2654,7 @@ fn round3_req6_exact_0950_golden_replay_multiple_approvals_delivery_and_metadata
             "r6",
             "begin",
             Some("node-000001"),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             json!({
                 "move_id": "move-node-000001-1",
                 "node_id": "node-000001"
@@ -2887,6 +2885,7 @@ fn round3_req7_recoverable_projections_reconcile_check_typed_finish_receipts_and
 -> TestResult {
     let ws = tempdir()?;
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let contract = build_contract("main-root");
 
     let run =
@@ -2948,8 +2947,14 @@ fn round3_req7_recoverable_projections_reconcile_check_typed_finish_receipts_and
 
     // Add 2 journal moves to lvl0 BEFORE admitting lvl1.
     let lvl0_dir = attack_root.join("lvl0");
-    fs::write(lvl0_dir.join("study/problem.md"), "study")?;
-    fs::write(lvl0_dir.join("novelty.md"), "novelty")?;
+    fs::write(
+        lvl0_dir.join("study/problem.md"),
+        "Problem statement and assumptions",
+    )?;
+    fs::write(
+        lvl0_dir.join("novelty.md"),
+        "Novelty compared with prior results",
+    )?;
     fs::write(
         lvl0_dir.join("preconditions.json"),
         serde_json::to_vec(&json!({
@@ -2964,8 +2969,19 @@ fn round3_req7_recoverable_projections_reconcile_check_typed_finish_receipts_and
         }))?,
     )?;
     let _ = rank_attack(&attack_root, "lvl0")?;
-    fs::write(lvl0_dir.join("study/algebraic.md"), "strategy")?;
+    fs::write(
+        lvl0_dir.join("study/algebraic.md"),
+        "Strategy and proof obligations",
+    )?;
     for mv in 1..=2 {
+        run(
+            "begin",
+            Some(&n0),
+            json!({"move":mv}),
+            rev,
+            &format!("reserve-{mv}"),
+            false,
+        )?;
         add_journal_move(
             &attack_root,
             "lvl0",
@@ -2986,6 +3002,9 @@ fn round3_req7_recoverable_projections_reconcile_check_typed_finish_receipts_and
                 "closes": false
             }),
         )?;
+        rev = run("status", None, json!({}), rev, "status", false)?["revision"]
+            .as_u64()
+            .ok_or("revision")?;
     }
 
     // Admit child lvl1 under lvl0 (opened_after_move == 2).
@@ -3030,6 +3049,7 @@ fn round3_req7_recoverable_projections_reconcile_check_typed_finish_receipts_and
     assert_eq!(parent_doc["opened_after_move"], json!(2));
 
     // Add move 3 to lvl0 AFTER lvl1 was admitted.
+    run("begin", Some(&n0), json!({}), rev, "reserve-3", false)?;
     add_journal_move(
         &attack_root,
         "lvl0",
@@ -3082,6 +3102,9 @@ fn round3_req7_recoverable_projections_reconcile_check_typed_finish_receipts_and
         "repaired projection must preserve original opened_after_move == 2, not current journal length 3"
     );
 
+    rev = run("status", None, json!({}), rev, "status", false)?["revision"]
+        .as_u64()
+        .ok_or("revision")?;
     // Delete parent.json again; reconcile --check previews read-only without rewriting disk.
     fs::remove_file(attack_root.join("lvl1/parent.json"))?;
     let rec_chk = run("reconcile", None, json!({}), rev, "req-rec-chk", true)?;
@@ -3632,6 +3655,7 @@ async fn round3_req9_hooks_env_poisoning_cycle_plan_extra_args_and_startup_sync_
     // (a) Hooks env-poisoning inside managed math root (P1-11).
     let mws = tempdir()?;
     let attack_root = mws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let _ = execute_search_command(
         &attack_root,
         &SearchCommandRequest {
@@ -3962,5 +3986,23 @@ async fn round3_req9_hooks_env_poisoning_cycle_plan_extra_args_and_startup_sync_
         ),
         "verified matching binary must suppress downgrade: {out_ok:?}"
     );
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
+    }
     Ok(())
 }

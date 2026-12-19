@@ -178,9 +178,9 @@ fn build_proposal(method: &str, slug: &str, claim: Value) -> Value {
         "claim": claim,
         "task": {"kind": "proof"},
         "studies": {
-            "problem": "a".repeat(64),
-            "novelty": "b".repeat(64),
-            "strategies": [{"method": method, "digest": "c".repeat(64)}]
+            "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+            "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+            "strategies": [{"method": method, "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
         },
         "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
         "account": {"mode": "new", "historical_usage": "known"}
@@ -475,6 +475,7 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
     let stmt = "∀ n m : Nat, n ≥ 1 → m ≥ 1 → (n + 0 = n ∧ m + 0 = m)";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt, None)?;
     let attack_root = td.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
         execute_search_command_in_verifier_dir(
             &attack_root,
@@ -539,7 +540,7 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
     rev = run(
         "begin",
         Some(&nid),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg",
     )?["revision"]
@@ -566,7 +567,7 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
             "obligation_id": "obligation-000001",
             "claim": claim_root.clone(),
             "formal_target": forged_ft.clone(),
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [forged_sha]
         }),
         rev,
@@ -671,7 +672,7 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
             "obligation_id": "obligation-000001",
             "claim": claim_root.clone(),
             "formal_target": sim_ft.clone(),
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [sim_res_sha]
         }),
         rev,
@@ -741,7 +742,7 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
             "standard": "certificate",
             "obligation_id": "obligation-000001",
             "claim": claim_root,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [cert_res_sha]
         }),
         rev,
@@ -1209,6 +1210,7 @@ fn round11_p1_1_conditional_native_root_cannot_resolve_unconditional_parent() ->
                 },
             )
         };
+        seed_study_blobs(att_dir)?;
         let cond_contract = build_contract("n-cond", stmt, "reviewed", &["A1"]);
         let init_r = run_t("init", None, cond_contract, None, &format!("i-{tag}"))?;
         let mut trev = init_r["revision"].as_u64().ok_or("trev")?;
@@ -1263,7 +1265,7 @@ fn round11_p1_1_conditional_native_root_cannot_resolve_unconditional_parent() ->
         trev = run_t(
             "begin",
             Some(&nid),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             Some(trev),
             &format!("beg-{tag}"),
         )?["revision"]
@@ -1290,7 +1292,7 @@ fn round11_p1_1_conditional_native_root_cannot_resolve_unconditional_parent() ->
                 "standard": "reviewed",
                 "obligation_id": "obligation-000001",
                 "claim": root_claim,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [ev_sha]
             }),
             Some(trev),
@@ -2638,6 +2640,7 @@ async fn round11_p2_1_checkpoint_envelope_packet_sha256_only_mutation_rejected()
     let stmt = "For every integer n >= 1, envelope consistency E_r11(n) holds.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt, None)?;
     let attack_root = td.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
         execute_search_command_in_verifier_dir(
             &attack_root,
@@ -2702,7 +2705,7 @@ async fn round11_p2_1_checkpoint_envelope_packet_sha256_only_mutation_rejected()
     rev = run(
         "begin",
         Some(&nid),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg",
     )?["revision"]
@@ -2771,7 +2774,7 @@ async fn round11_p2_1_checkpoint_envelope_packet_sha256_only_mutation_rejected()
             "obligation_id": "obligation-000001",
             "claim": claim_root.clone(),
             "formal_target": forged_ft,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [forged_sha]
         }),
         rev,
@@ -2858,7 +2861,7 @@ async fn round11_p2_1_checkpoint_envelope_packet_sha256_only_mutation_rejected()
             "obligation_id": "obligation-000001",
             "claim": claim_root,
             "formal_target": lean_ft,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_sha]
         }),
         rev,
@@ -3369,5 +3372,23 @@ async fn round11_p2_3_genuine_historical_non_local_receipt_replay_and_drift_reje
         err_bind.to_string().contains("request_id_conflict"),
         "binding_digest drift expected request_id_conflict, got: {err_bind}"
     );
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
+    }
     Ok(())
 }

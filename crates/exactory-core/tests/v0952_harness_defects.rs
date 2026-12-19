@@ -56,9 +56,9 @@ fn build_proposal(method: &str, slug: &str) -> Value {
         "claim": build_contract(slug)["original_claim"].clone(),
         "task": {"kind": "proof"},
         "studies": {
-            "problem": "a".repeat(64),
-            "novelty": "b".repeat(64),
-            "strategies": [{"method": method, "digest": "c".repeat(64)}]
+            "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+            "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+            "strategies": [{"method": method, "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
         },
         "limits": {"max_moves": 12, "max_runs": 10, "timeout_seconds": 120, "workers": 1},
         "account": {"mode": "new", "historical_usage": "known"}
@@ -283,6 +283,7 @@ fn default_closure_review_packet_normalizes_target_id_and_roundtrips_isolated_cl
 {
     let ws = tempdir()?;
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
 
     let init = execute_search_command(
         &attack_root,
@@ -704,6 +705,7 @@ fn standing_display_derives_verified_assignment_provenance_and_separates_closure
     let ws = tempdir()?;
     let mut ws_rev = init_workspace_with_verified_route(ws.path())?;
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
 
     let init = execute_search_command(
         &attack_root,
@@ -1205,6 +1207,7 @@ fn openness_minimum_is_validated_and_bound_to_referee_output_on_isolated_and_att
     });
 
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let init = execute_search_command(
         &attack_root,
         &SearchCommandRequest {
@@ -1781,6 +1784,7 @@ fn replan_pivot_literature_check_enforces_bounds_preserves_legacy_and_bounds_con
 {
     let ws = tempdir()?;
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let init = execute_search_command(
         &attack_root,
         &SearchCommandRequest {
@@ -2234,6 +2238,7 @@ fn round2_openness_fixes_cover_route_statements_nested_stores_live_recheck_and_l
     //    MUST still replay cleanly on status, next, and render (P1-2).
     let legacy_ws = tempdir()?;
     let legacy_attack = legacy_ws.path().join("attack");
+    seed_study_blobs(&legacy_attack)?;
     let leg_init = execute_search_command(
         &legacy_attack,
         &SearchCommandRequest {
@@ -2282,6 +2287,13 @@ fn round2_openness_fixes_cover_route_statements_nested_stores_live_recheck_and_l
     // Simulate a pre-0.95.2 policy-v2 review event with an incomplete schema-1 minimum.
     let leg_tree_path = legacy_attack.join(".search/tree.json");
     let mut leg_tree: Value = serde_json::from_slice(&fs::read(&leg_tree_path)?)?;
+    for event in leg_tree["events"].as_array_mut().ok_or("legacy events")? {
+        event["payload"]["policy_version"] = json!(2);
+        event["payload"]
+            .as_object_mut()
+            .ok_or("legacy payload")?
+            .remove("admission");
+    }
     let legacy_spec = json!({
         "target_id": leg_prop_id,
         "kind": "proposal",
@@ -2523,6 +2535,7 @@ fn round2_openness_fixes_cover_route_statements_nested_stores_live_recheck_and_l
 
     let nested_ws = ws.path().join("nested/deep");
     let attack_root = nested_ws.join("attack");
+    seed_study_blobs(&attack_root)?;
     fs::create_dir_all(&nested_ws)?;
     let init = execute_search_command(
         &attack_root,
@@ -3285,6 +3298,7 @@ fn round3_openness_standing_conflicts_dates_open_audit_route_proposal_and_delive
     // `openness_minimum_standing` MUST be rejected.
     let hist_td = tempdir()?;
     let hist_attack = hist_td.path().join("hist-attack");
+    seed_study_blobs(&hist_attack)?;
     let hist_search = hist_attack.join(".search");
     fs::create_dir_all(&hist_search)?;
     let hist_contract = build_contract("main");
@@ -3696,6 +3710,7 @@ fn round3_openness_standing_conflicts_dates_open_audit_route_proposal_and_delive
     });
 
     let attack_root = ws.path().join("attack-r3");
+    seed_study_blobs(&attack_root)?;
     let init = execute_search_command(
         &attack_root,
         &SearchCommandRequest {
@@ -4502,6 +4517,7 @@ fn round3_openness_standing_conflicts_dates_open_audit_route_proposal_and_delive
         }
     });
     let p_atk = prop_ws.path().join("attack-p");
+    seed_study_blobs(&p_atk)?;
     let p_init = execute_search_command(
         &p_atk,
         &SearchCommandRequest {
@@ -4949,5 +4965,23 @@ fn round3_openness_standing_conflicts_dates_open_audit_route_proposal_and_delive
         status_hist_no_out["review_standings"]["closure_review_standing"]["openness_minimum_standing"],
         json!("unvalidated_historical_minimum")
     );
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
+    }
     Ok(())
 }

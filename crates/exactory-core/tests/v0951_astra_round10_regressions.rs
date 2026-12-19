@@ -81,10 +81,11 @@ fn build_proposal(
         "native_parent": null,
         "claim": claim,
         "task": {"kind": "proof"},
+        "retreat_criteria": ["switch methods"],
         "studies": {
-            "problem": "a".repeat(64),
-            "novelty": "b".repeat(64),
-            "strategies": [{"method": method, "digest": "c".repeat(64)}]
+            "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+            "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+            "strategies": [{"method": method, "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
         },
         "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
         "account": {"mode": "new", "historical_usage": "known"}
@@ -469,6 +470,7 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
     let stmt = "For every integer n >= 1, the verified kernel theorem P_r10(n) holds without extra axioms.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt)?;
     let attack_root = td.path().join("attack");
+    seed_study_blobs(&attack_root)?;
 
     let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
         execute_search_command_in_verifier_dir(
@@ -535,7 +537,7 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
     rev = run(
         "begin",
         Some(&nid),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-root",
     )?["revision"]
@@ -577,7 +579,7 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
             "obligation_id": "obligation-000001",
             "claim": claim_root,
             "formal_target": fake_ft,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [fake_lean_sha]
         }),
         rev,
@@ -652,7 +654,7 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
             "obligation_id": "obligation-000001",
             "claim": claim_root,
             "formal_target": sim_ft.clone(),
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [compute_sha256_hex(&no_rcpt_bytes)]
         }),
         rev,
@@ -788,7 +790,7 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
             "obligation_id": "obligation-000001",
             "claim": claim_root.clone(),
             "formal_target": sim_ft,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [lean_sim_result_sha]
         }),
         rev,
@@ -852,7 +854,7 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
             "obligation_id": "obligation-000001",
             "claim": claim_root,
             "formal_target": lean_prod_ft,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [lean_prod_sha]
         }),
         rev,
@@ -977,6 +979,7 @@ fn round10_p0_2_dependency_assumption_context_containment_and_parent_credit() ->
         "For every integer n >= 1, unconditional theorem U_r10(n) holds without extra hypotheses.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt)?;
     let attack_root = td.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
         execute_search_command_in_verifier_dir(
             &attack_root,
@@ -1057,7 +1060,7 @@ fn round10_p0_2_dependency_assumption_context_containment_and_parent_credit() ->
     rev = run(
         "begin",
         Some(&nid_c),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-c",
     )?["revision"]
@@ -1082,7 +1085,7 @@ fn round10_p0_2_dependency_assumption_context_containment_and_parent_credit() ->
             "obligation_id": ob_cond,
             "claim": claim_cond,
             "formal_target": ft_c,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_c]
         }),
         rev,
@@ -1121,7 +1124,7 @@ fn round10_p0_2_dependency_assumption_context_containment_and_parent_credit() ->
     rev = run(
         "retreat",
         Some(&nid_c),
-        json!({"reason": "done cond"}),
+        json!({"criterion_id":"switch methods","reason": "done cond"}),
         rev,
         "ret-c",
     )?["revision"]
@@ -1190,7 +1193,7 @@ fn round10_p0_2_dependency_assumption_context_containment_and_parent_credit() ->
     rev = run(
         "begin",
         Some(&nid_r),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-r",
     )?["revision"]
@@ -1214,7 +1217,7 @@ fn round10_p0_2_dependency_assumption_context_containment_and_parent_credit() ->
             "obligation_id": "obligation-000001",
             "claim": claim_root,
             "formal_target": ft_r,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_r],
             "dependency_ids": [acc_c_id]
         }),
@@ -1317,6 +1320,7 @@ fn round10_p1_1_reduction_acceptance_upgrade_propagates_to_premises() -> TestRes
         let stmt = format!("For every integer n >= 1, reduction upgrade target {label}(n) holds.");
         let mut ws_rev = init_problem_with_openai_route(&ws, &stmt)?;
         let attack_root = td.path().join("attack");
+        seed_study_blobs(&attack_root)?;
         let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
             execute_search_command_in_verifier_dir(
                 &attack_root,
@@ -1441,7 +1445,7 @@ fn round10_p1_1_reduction_acceptance_upgrade_propagates_to_premises() -> TestRes
         rev = run(
             "begin",
             Some(&nid_r),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg-r",
         )?["revision"]
@@ -1463,7 +1467,7 @@ fn round10_p1_1_reduction_acceptance_upgrade_propagates_to_premises() -> TestRes
             "obligation_id": "obligation-000001",
             "route_id": route_id,
             "claim": claim_root,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_red],
             "dependency_ids": []
         });
@@ -1510,7 +1514,7 @@ fn round10_p1_1_reduction_acceptance_upgrade_propagates_to_premises() -> TestRes
         rev = run(
             "retreat",
             Some(&nid_r),
-            json!({"reason": "sub"}),
+            json!({"criterion_id":"switch methods","reason": "sub"}),
             rev,
             "ret-r",
         )?["revision"]
@@ -1521,7 +1525,7 @@ fn round10_p1_1_reduction_acceptance_upgrade_propagates_to_premises() -> TestRes
         rev = run(
             "begin",
             Some(&nid_p),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg-p",
         )?["revision"]
@@ -1550,7 +1554,7 @@ fn round10_p1_1_reduction_acceptance_upgrade_propagates_to_premises() -> TestRes
                 "standard": weak_prem_std,
                 "obligation_id": ob_p,
                 "claim": claim_prem,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [ev_p_weak],
                 "dependency_ids": []
             }),
@@ -1681,7 +1685,7 @@ fn round10_p1_1_reduction_acceptance_upgrade_propagates_to_premises() -> TestRes
             "standard": strong_prem_std,
             "obligation_id": ob_p,
             "claim": claim_prem,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_p_strong],
             "dependency_ids": []
         });
@@ -1954,6 +1958,7 @@ fn round10_p1_3_live_native_blind_packet_and_subject_envelope_revalidation() -> 
     let stmt = "For every integer n >= 1, live blind-packet property B_r10(n) holds uniformly.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt)?;
     let attack_root = td.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
         execute_search_command_in_verifier_dir(
             &attack_root,
@@ -2019,7 +2024,7 @@ fn round10_p1_3_live_native_blind_packet_and_subject_envelope_revalidation() -> 
     rev = run(
         "begin",
         Some(&nid),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg",
     )?["revision"]
@@ -2043,7 +2048,7 @@ fn round10_p1_3_live_native_blind_packet_and_subject_envelope_revalidation() -> 
             "obligation_id": "obligation-000001",
             "claim": claim_root,
             "formal_target": ft,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev]
         }),
         rev,
@@ -3089,5 +3094,23 @@ async fn round10_p1_6_p1_7_p1_8_p2_3_p2_4_sealed_reads_membership_colab_probe_an
         );
     }
 
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
+    }
     Ok(())
 }

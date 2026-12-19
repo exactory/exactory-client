@@ -959,6 +959,7 @@ fn problem_workflow_six_carried_over_examples_pass_live_validators() -> Result<(
     let stmt_digest = compute_statement_digest(&stmt_rcpt["result"])?;
 
     let attack_root = root.join("attack");
+    seed_study_blobs(&attack_root)?;
     let root_claim = json!({
         "statement": stmt_text,
         "quantifiers": ["forall n >= 1"],
@@ -1010,9 +1011,9 @@ fn problem_workflow_six_carried_over_examples_pass_live_validators() -> Result<(
             "claim": root_claim,
             "task": {"kind": "proof"},
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "balancing", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "balancing", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 12, "max_runs": 10, "timeout_seconds": 120, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -1112,9 +1113,9 @@ fn problem_workflow_six_carried_over_examples_pass_live_validators() -> Result<(
             },
             "task": {"kind": "proof"},
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "balancing", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "balancing", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 12, "max_runs": 10, "timeout_seconds": 120, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -1142,7 +1143,7 @@ fn problem_workflow_six_carried_over_examples_pass_live_validators() -> Result<(
         root,
         "begin",
         Some(&node_id),
-        json!({"move": 1, "author_id": "problem-author", "runs_used": 1}),
+        json!({"move": 1, "author_id": "problem-author"}),
         search_rev,
         "req-search-begin",
     )?)?;
@@ -1173,7 +1174,7 @@ fn problem_workflow_six_carried_over_examples_pass_live_validators() -> Result<(
             "obligation_id": "obligation-000001",
             "route_id": "route-000001",
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [result_sha]
         }),
         search_rev,
@@ -1515,5 +1516,23 @@ fn problem_workflow_six_carried_over_examples_pass_live_validators() -> Result<(
         exported["export_digest"]
     );
     assert_eq!(posted_rcpt["result"]["gate"], json!("passed"));
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
+    }
     Ok(())
 }

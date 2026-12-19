@@ -539,6 +539,7 @@ fn round20_p0_2_corrupt_or_removed_competing_counterexample_cannot_resolve_confl
     let td = tempdir()?;
     let ws = td.path().join("ws");
     let att_root = td.path().join("attack");
+    seed_study_blobs(&att_root)?;
     let verifier_dir = td.path().join("verifier");
     let stmt = "For every integer n >= 1, contested statement C(n) holds.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt)?;
@@ -701,10 +702,11 @@ fn round20_p0_2_corrupt_or_removed_competing_counterexample_cannot_resolve_confl
                 "native_parent": null,
                 "claim": claim,
                 "task": {"kind": "proof"},
+                "retreat_criteria": ["switch methods"],
                 "studies": {
-                    "problem": "a".repeat(64),
-                    "novelty": "b".repeat(64),
-                    "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                    "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                    "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                    "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
                 },
                 "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
                 "account": {"mode": "new", "historical_usage": "known"}
@@ -769,7 +771,7 @@ fn round20_p0_2_corrupt_or_removed_competing_counterexample_cannot_resolve_confl
                 "outcome": outcome,
                 "obligation_id": "obligation-000001",
                 "claim": claim,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [res_sha],
                 "standard": "reviewed",
                 "dependency_ids": []
@@ -4074,6 +4076,7 @@ async fn round20_p1_6_p2_1_lean_ancillary_include_str_nested_pkg_and_drift_detec
     let td = tempdir()?;
     let ws = td.path().join("ws");
     let att_root = td.path().join("attack-lean-anc");
+    seed_study_blobs(&att_root)?;
     let verifier_dir = td.path().join("verifier");
     let prop = "∀ n : Nat, n + outerZero = n";
     let stmt_ws = "For every natural number n, adding outerZero imported from nested package leaves n unchanged.";
@@ -4163,10 +4166,11 @@ async fn round20_p1_6_p2_1_lean_ancillary_include_str_nested_pkg_and_drift_detec
             "native_parent": null,
             "claim": claim_root,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "direct", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "direct", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -4377,7 +4381,7 @@ async fn round20_p1_6_p2_1_lean_ancillary_include_str_nested_pkg_and_drift_detec
             "obligation_id": "obligation-000001",
             "claim": claim_root,
             "formal_target": ft_doc,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [res_sha],
             "standard": "lean-kernel",
             "dependency_ids": []
@@ -4538,6 +4542,7 @@ async fn round21_p1_6_whole_attempt_formal_600_and_deep_summary_export_bounded()
     let td = tempdir()?;
     let ws = td.path().join("ws-formal-600");
     let att_root = td.path().join("att-formal-600");
+    seed_study_blobs(&att_root)?;
     let verifier_dir = td.path().join("verifier-600");
     let prop = "1 = 1";
     let stmt_ws =
@@ -5057,10 +5062,11 @@ async fn round21_p1_6_whole_attempt_formal_600_and_deep_summary_export_bounded()
             "native_parent": null,
             "claim": exp_claim,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -5203,7 +5209,7 @@ async fn round21_p1_6_whole_attempt_formal_600_and_deep_summary_export_bounded()
             "classification": "analytical",
             "obligation_id": "obligation-000001",
             "claim": exp_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [exp_res_sha],
             "standard": "reviewed",
             "dependency_ids": deps
@@ -5221,8 +5227,8 @@ async fn round21_p1_6_whole_attempt_formal_600_and_deep_summary_export_bounded()
             "kind": "proof",
             "node_id": exp_nid,
             "claim": exp_claim,
-            "origin": {"kind": "journal_move", "move": 1},
-            "origin_kind": "journal_move",
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
+            "origin_kind": "external_result",
             "evidence_digests": [exp_res_sha],
             "result_candidate": cand
         });
@@ -5577,10 +5583,11 @@ async fn round21_p1_6_whole_attempt_formal_600_and_deep_summary_export_bounded()
                     "native_parent": null,
                     "claim": d_claim(k),
                     "task": {"kind": "proof"},
+                    "retreat_criteria": ["switch methods"],
                     "studies": {
-                        "problem": "a".repeat(64),
-                        "novelty": "b".repeat(64),
-                        "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                        "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                        "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                        "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
                     },
                     "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
                     "account": {"mode": "new", "historical_usage": "known"}
@@ -6341,6 +6348,7 @@ fn round23_p1_2_shared_200_by_200_counterexample_dag_within_budget() -> TestResu
     let td = tempdir()?;
     let ws = td.path().join("ws-ce200");
     let att_root = td.path().join("att-ce200");
+    seed_study_blobs(&att_root)?;
     let root_stmt = "For every positive integer n >= 1, root theorem P(n) holds across the 200x200 shared counterexample DAG.";
     let root_claim = json!({
         "statement": root_stmt,
@@ -6418,10 +6426,11 @@ fn round23_p1_2_shared_200_by_200_counterexample_dag_within_budget() -> TestResu
             "native_parent": null,
             "claim": root_claim,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -6542,6 +6551,8 @@ fn round23_p1_2_shared_200_by_200_counterexample_dag_within_budget() -> TestResu
     // its own proof (negative self-exclusion control), plus root proof (`obligation-000001`).
     let tree_path = att_root.join(".search/tree.json");
     let mut tree_doc: Value = serde_json::from_slice(&fs::read(&tree_path)?)?;
+    // The hand-built events below are a v2 history, including its prefix.
+    project_v2_prefix(&mut tree_doc)?;
     let prop_snap_0 = store.load_snapshot()?;
     let prop_asg_tmpl = prop_snap_0
         .get_record("review_assignment", "asg-prop-ce200")
@@ -6616,10 +6627,11 @@ fn round23_p1_2_shared_200_by_200_counterexample_dag_within_budget() -> TestResu
                     "native_parent": null,
                     "claim": claim_obj,
                     "task": {"kind": "proof"},
+                    "retreat_criteria": ["switch methods"],
                     "studies": {
-                        "problem": "a".repeat(64),
-                        "novelty": "b".repeat(64),
-                        "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                        "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                        "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                        "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
                     },
                     "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
                     "account": {"mode": "new", "historical_usage": "known"}
@@ -6779,7 +6791,7 @@ fn round23_p1_2_shared_200_by_200_counterexample_dag_within_budget() -> TestResu
             "classification": "analytical",
             "obligation_id": ob_id,
             "claim": claim_obj,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_res_sha],
             "standard": "reviewed",
             "dependency_ids": deps
@@ -6797,8 +6809,8 @@ fn round23_p1_2_shared_200_by_200_counterexample_dag_within_budget() -> TestResu
             "kind": "proof",
             "node_id": owner_node_id,
             "claim": claim_obj,
-            "origin": {"kind": "journal_move", "move": 1},
-            "origin_kind": "journal_move",
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
+            "origin_kind": "external_result",
             "evidence_digests": [step_res_sha],
             "result_candidate": cand
         });
@@ -7150,6 +7162,7 @@ fn round23_p1_3_witness_resource_limit_and_invalid_active_closure_controls() -> 
     // --- Part A: Dense dependency graph exceeding MAX_WITNESS_WORK_UNITS (100,000) ---
     {
         let att_res = td.path().join("att-resource-limit");
+        seed_study_blobs(&att_res)?;
         let run_res = |cmd: &'static str,
                        target: Option<&str>,
                        spec: Value,
@@ -7214,10 +7227,11 @@ fn round23_p1_3_witness_resource_limit_and_invalid_active_closure_controls() -> 
                 "native_parent": null,
                 "claim": root_claim,
                 "task": {"kind": "proof"},
+                "retreat_criteria": ["switch methods"],
                 "studies": {
-                    "problem": "a".repeat(64),
-                    "novelty": "b".repeat(64),
-                    "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                    "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                    "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                    "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
                 },
                 "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
                 "account": {"mode": "new", "historical_usage": "known"}
@@ -7366,7 +7380,7 @@ fn round23_p1_3_witness_resource_limit_and_invalid_active_closure_controls() -> 
                 "classification": "analytical",
                 "obligation_id": "obligation-000001",
                 "claim": root_claim,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [res_step_sha],
                 "standard": "reviewed",
                 "dependency_ids": deps
@@ -7384,8 +7398,8 @@ fn round23_p1_3_witness_resource_limit_and_invalid_active_closure_controls() -> 
                 "kind": "proof",
                 "node_id": res_nid,
                 "claim": root_claim,
-                "origin": {"kind": "journal_move", "move": 1},
-                "origin_kind": "journal_move",
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
+                "origin_kind": "external_result",
                 "evidence_digests": [res_step_sha],
                 "result_candidate": cand
             });
@@ -7548,6 +7562,7 @@ fn round23_p1_3_witness_resource_limit_and_invalid_active_closure_controls() -> 
     // --- Part B: Invalid active closure with independently available valid root proof ---
     {
         let att_cls = td.path().join("att-invalid-closure");
+        seed_study_blobs(&att_cls)?;
         let run_cls = |cmd: &'static str,
                        target: Option<&str>,
                        spec: Value,
@@ -7612,10 +7627,11 @@ fn round23_p1_3_witness_resource_limit_and_invalid_active_closure_controls() -> 
                 "native_parent": null,
                 "claim": root_claim,
                 "task": {"kind": "proof"},
+                "retreat_criteria": ["switch methods"],
                 "studies": {
-                    "problem": "a".repeat(64),
-                    "novelty": "b".repeat(64),
-                    "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                    "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                    "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                    "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
                 },
                 "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
                 "account": {"mode": "new", "historical_usage": "known"}
@@ -7743,7 +7759,7 @@ fn round23_p1_3_witness_resource_limit_and_invalid_active_closure_controls() -> 
                     "classification": "analytical",
                     "standard": "reviewed",
                     "claim": root_claim,
-                    "origin": {"kind": "journal_move", "move": 1},
+                    "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                     "evidence_digests": [step_res_sha],
                     "dependency_ids": []
                 }),
@@ -8097,6 +8113,7 @@ fn round24_p0_1_adverse_decision_vocabulary_and_temporal_ordering_controls() -> 
     let td = tempdir()?;
     let ws = td.path().join("ws-r24-p01");
     let att_root = td.path().join("att-r24-p01");
+    seed_study_blobs(&att_root)?;
     let stmt = "For every positive integer n >= 1, property R24_P01(n) holds across decision and ordering checks.";
     let root_claim = json!({
         "statement": stmt,
@@ -8173,10 +8190,11 @@ fn round24_p0_1_adverse_decision_vocabulary_and_temporal_ordering_controls() -> 
             "native_parent": null,
             "claim": root_claim,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -8301,7 +8319,7 @@ fn round24_p0_1_adverse_decision_vocabulary_and_temporal_ordering_controls() -> 
             "classification": "analytical",
             "obligation_id": "obligation-000001",
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_sha],
             "standard": "reviewed",
             "dependency_ids": []
@@ -8435,7 +8453,7 @@ fn round24_p0_1_adverse_decision_vocabulary_and_temporal_ordering_controls() -> 
             "classification": "analytical",
             "obligation_id": "obligation-000001",
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_sha],
             "standard": "reviewed",
             "dependency_ids": []
@@ -8766,6 +8784,7 @@ fn round24_p1_1_deliver_attempt_prepublish_lifecycle_validation_preserves_store_
     let td = tempdir()?;
     let ws = td.path().join("ws-r24-p11");
     let att_root = td.path().join("att-r24-p11");
+    seed_study_blobs(&att_root)?;
     let stmt = "For every positive integer n >= 1, property R24_P11(n) holds across pre-publish delivery checks.";
     let root_claim = json!({
         "statement": stmt,
@@ -8842,10 +8861,11 @@ fn round24_p1_1_deliver_attempt_prepublish_lifecycle_validation_preserves_store_
             "native_parent": null,
             "claim": root_claim,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -8970,7 +8990,7 @@ fn round24_p1_1_deliver_attempt_prepublish_lifecycle_validation_preserves_store_
             "classification": "analytical",
             "obligation_id": "obligation-000001",
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_sha],
             "standard": "reviewed",
             "dependency_ids": []
@@ -9099,7 +9119,7 @@ fn round24_p1_1_deliver_attempt_prepublish_lifecycle_validation_preserves_store_
             "classification": "analytical",
             "obligation_id": "obligation-000001",
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_sha],
             "standard": "reviewed",
             "dependency_ids": []
@@ -9323,6 +9343,7 @@ fn round24_p1_3_opposing_proof_250_by_200_conflict_dag_within_budget() -> TestRe
     let td = tempdir()?;
     let ws = td.path().join("ws-opp250x200");
     let att_root = td.path().join("att-opp250x200");
+    seed_study_blobs(&att_root)?;
     let root_stmt = "For every positive integer n >= 1, root theorem O(n) holds across the 250x200 opposing-proof conflict DAG.";
     let root_claim = json!({
         "statement": root_stmt,
@@ -9400,10 +9421,11 @@ fn round24_p1_3_opposing_proof_250_by_200_conflict_dag_within_budget() -> TestRe
             "native_parent": null,
             "claim": root_claim,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -9518,6 +9540,8 @@ fn round24_p1_3_opposing_proof_250_by_200_conflict_dag_within_budget() -> TestRe
 
     let tree_path = att_root.join(".search/tree.json");
     let mut tree_doc: Value = serde_json::from_slice(&fs::read(&tree_path)?)?;
+    // The hand-built events below are a v2 history, including its prefix.
+    project_v2_prefix(&mut tree_doc)?;
     let prop_snap_0 = store.load_snapshot()?;
     let prop_asg_tmpl = prop_snap_0
         .get_record("review_assignment", "asg-prop-opp250")
@@ -9594,10 +9618,11 @@ fn round24_p1_3_opposing_proof_250_by_200_conflict_dag_within_budget() -> TestRe
                     "native_parent": null,
                     "claim": claim_obj,
                     "task": {"kind": "proof"},
+                    "retreat_criteria": ["switch methods"],
                     "studies": {
-                        "problem": "a".repeat(64),
-                        "novelty": "b".repeat(64),
-                        "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                        "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                        "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                        "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
                     },
                     "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
                     "account": {"mode": "new", "historical_usage": "known"}
@@ -9769,7 +9794,7 @@ fn round24_p1_3_opposing_proof_250_by_200_conflict_dag_within_budget() -> TestRe
             "classification": "analytical",
             "obligation_id": ob_id,
             "claim": claim_obj,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_res_sha],
             "standard": "reviewed",
             "dependency_ids": deps
@@ -9788,8 +9813,8 @@ fn round24_p1_3_opposing_proof_250_by_200_conflict_dag_within_budget() -> TestRe
             "kind": "proof",
             "node_id": owner_node_id,
             "claim": claim_obj,
-            "origin": {"kind": "journal_move", "move": 1},
-            "origin_kind": "journal_move",
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
+            "origin_kind": "external_result",
             "evidence_digests": [step_res_sha],
             "result_candidate": cand
         });
@@ -10033,10 +10058,11 @@ fn round24_p1_3_opposing_proof_250_by_200_conflict_dag_within_budget() -> TestRe
             "premises": all_opp_ids
         },
         "task": {"kind": "reduction"},
+        "retreat_criteria": ["switch methods"],
         "studies": {
-            "problem": "a".repeat(64),
-            "novelty": "b".repeat(64),
-            "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+            "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+            "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+            "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
         },
         "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
         "account": {"mode": "new", "historical_usage": "known"}
@@ -10351,8 +10377,8 @@ fn round24_p1_4_deep_600_transitive_adverse_supersession_memoized_and_bounded() 
             "kind": "proof",
             "node_id": "node-000001",
             "claim": claim,
-            "origin": {"kind": "journal_move", "move": 1},
-            "origin_kind": "journal_move",
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
+            "origin_kind": "external_result",
             "evidence_digests": ["a".repeat(64)],
             "result_candidate": cand
         });
@@ -10693,6 +10719,7 @@ fn round24_p1_5_mutation_and_next_action_propagate_witness_resource_limit() -> T
     let td = tempdir()?;
     let ws = td.path().join("ws-r24-p15");
     let att_root = td.path().join("att-r24-p15");
+    seed_study_blobs(&att_root)?;
     let root_stmt =
         "For every positive integer n >= 1, theorem P15(n) holds across witness error propagation.";
     let root_claim = json!({
@@ -10770,10 +10797,11 @@ fn round24_p1_5_mutation_and_next_action_propagate_witness_resource_limit() -> T
             "native_parent": null,
             "claim": root_claim,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -10903,7 +10931,7 @@ fn round24_p1_5_mutation_and_next_action_propagate_witness_resource_limit() -> T
             "classification": "analytical",
             "obligation_id": "obligation-000001",
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_sha],
             "standard": "reviewed",
             "dependency_ids": []
@@ -11100,7 +11128,7 @@ fn round24_p1_5_mutation_and_next_action_propagate_witness_resource_limit() -> T
             "classification": "analytical",
             "obligation_id": "obligation-000001",
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_sha],
             "standard": "reviewed",
             "dependency_ids": []
@@ -11326,7 +11354,7 @@ fn round24_p1_5_mutation_and_next_action_propagate_witness_resource_limit() -> T
             "classification": "analytical",
             "obligation_id": "obligation-000001",
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_sha],
             "standard": "reviewed",
             "dependency_ids": deps
@@ -11344,8 +11372,8 @@ fn round24_p1_5_mutation_and_next_action_propagate_witness_resource_limit() -> T
             "kind": "proof",
             "node_id": node_id,
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
-            "origin_kind": "journal_move",
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
+            "origin_kind": "external_result",
             "evidence_digests": [step_sha],
             "result_candidate": cand
         });
@@ -11539,8 +11567,8 @@ fn round24_p1_5_mutation_and_next_action_propagate_witness_resource_limit() -> T
         "kind": "proof",
         "node_id": node_id,
         "claim": root_claim,
-        "origin": {"kind": "journal_move", "move": 1},
-        "origin_kind": "journal_move",
+        "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
+        "origin_kind": "external_result",
         "evidence_digests": [step_sha]
     });
     let live_ck_ex_sha = compute_checkpoint_canonical_digest(&live_ck_ex_rec)?;
@@ -11643,6 +11671,7 @@ fn round24_p1_5_mutation_and_next_action_propagate_witness_resource_limit() -> T
     //      with `witness_solver_resource_limit` BEFORE committing a journal event!
     {
         let att_acc = td.path().join("att-r24-p15-accept");
+        seed_study_blobs(&att_acc)?;
         let run_acc = |cmd: &'static str,
                        target: Option<&str>,
                        spec: Value,
@@ -11707,10 +11736,11 @@ fn round24_p1_5_mutation_and_next_action_propagate_witness_resource_limit() -> T
                 "native_parent": null,
                 "claim": root_claim,
                 "task": {"kind": "proof"},
+                "retreat_criteria": ["switch methods"],
                 "studies": {
-                    "problem": "a".repeat(64),
-                    "novelty": "b".repeat(64),
-                    "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                    "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                    "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                    "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
                 },
                 "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
                 "account": {"mode": "new", "historical_usage": "known"}
@@ -11857,7 +11887,7 @@ fn round24_p1_5_mutation_and_next_action_propagate_witness_resource_limit() -> T
                 "classification": "analytical",
                 "obligation_id": "obligation-000001",
                 "claim": root_claim,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [step_sha],
                 "standard": "reviewed",
                 "dependency_ids": deps
@@ -11875,8 +11905,8 @@ fn round24_p1_5_mutation_and_next_action_propagate_witness_resource_limit() -> T
                 "kind": "proof",
                 "node_id": an_id,
                 "claim": root_claim,
-                "origin": {"kind": "journal_move", "move": 1},
-                "origin_kind": "journal_move",
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
+                "origin_kind": "external_result",
                 "evidence_digests": [step_sha],
                 "result_candidate": cand
             });
@@ -11979,7 +12009,7 @@ fn round24_p1_5_mutation_and_next_action_propagate_witness_resource_limit() -> T
                 "classification": "analytical",
                 "obligation_id": "obligation-000001",
                 "claim": root_claim,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [step_sha],
                 "standard": "reviewed",
                 "dependency_ids": []
@@ -11997,8 +12027,8 @@ fn round24_p1_5_mutation_and_next_action_propagate_witness_resource_limit() -> T
                 "kind": "proof",
                 "node_id": an_id,
                 "claim": root_claim,
-                "origin": {"kind": "journal_move", "move": 1},
-                "origin_kind": "journal_move",
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
+                "origin_kind": "external_result",
                 "evidence_digests": [step_sha],
                 "result_candidate": cand
             });
@@ -12098,7 +12128,7 @@ fn round24_p1_5_mutation_and_next_action_propagate_witness_resource_limit() -> T
                 "classification": "analytical",
                 "obligation_id": "obligation-000001",
                 "claim": root_claim,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [step_sha],
                 "standard": "reviewed",
                 "dependency_ids": abase_ids
@@ -12297,8 +12327,8 @@ fn round25_p0_1_selective_transitive_supersession_refused_and_later_reapproval_a
             "kind": "proof",
             "node_id": "node-000001",
             "claim": claim,
-            "origin": {"kind": "journal_move", "move": 1},
-            "origin_kind": "journal_move",
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
+            "origin_kind": "external_result",
             "evidence_digests": [ev_dig],
             "result_candidate": cand
         });
@@ -13012,6 +13042,7 @@ fn round25_p1_1_prepublish_conflicting_existing_lifecycle_refused_preserving_sto
     let setup_tree_and_ws = |tag: &str| -> Result<SetupTreeWsResult, Box<dyn Error>> {
         let ws = td.path().join(format!("ws-r25-p11-{tag}"));
         let att_root = td.path().join(format!("att-r25-p11-{tag}"));
+        seed_study_blobs(&att_root)?;
         let mut ws_rev = init_problem_with_openai_route(&ws, root_stmt)?;
         let store = ResearchStore::open(&ws, false)?;
         let arts = store.build_artifact_store();
@@ -13079,10 +13110,11 @@ fn round25_p1_1_prepublish_conflicting_existing_lifecycle_refused_preserving_sto
                 "native_parent": null,
                 "claim": root_claim,
                 "task": {"kind": "proof"},
+                "retreat_criteria": ["switch methods"],
                 "studies": {
-                    "problem": "a".repeat(64),
-                    "novelty": "b".repeat(64),
-                    "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                    "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                    "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                    "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
                 },
                 "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
                 "account": {"mode": "new", "historical_usage": "known"}
@@ -13201,7 +13233,7 @@ fn round25_p1_1_prepublish_conflicting_existing_lifecycle_refused_preserving_sto
                     "classification": "analytical",
                     "obligation_id": "obligation-000001",
                     "claim": root_claim,
-                    "origin": {"kind": "journal_move", "move": 1},
+                    "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                     "evidence_digests": [step_sha],
                     "standard": "reviewed",
                     "dependency_ids": []
@@ -13839,8 +13871,8 @@ fn round25_p1_4_bulk_controller_invalidation_and_assignment_scans_bounded() -> T
             "kind": "proof",
             "node_id": "node-000001",
             "claim": claim,
-            "origin": {"kind": "journal_move", "move": 1},
-            "origin_kind": "journal_move",
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
+            "origin_kind": "external_result",
             "evidence_digests": ["a".repeat(64)],
             "result_candidate": cand
         });
@@ -14035,8 +14067,8 @@ fn round25_p1_4_bulk_controller_invalidation_and_assignment_scans_bounded() -> T
             "kind": "proof",
             "node_id": "node-000001",
             "claim": claim,
-            "origin": {"kind": "journal_move", "move": 1},
-            "origin_kind": "journal_move",
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
+            "origin_kind": "external_result",
             "evidence_digests": ["a".repeat(64)],
             "result_candidate": cand
         });
@@ -14342,6 +14374,7 @@ fn round26_p0_1_stale_delivery_cannot_resurrect_superseded_acceptance() -> TestR
     let td = tempdir()?;
     let ws = td.path().join("ws-r26-p01");
     let att_root = td.path().join("att-r26-p01");
+    seed_study_blobs(&att_root)?;
     let root_stmt =
         "For every n >= 1, terminal supersession non-resurrection theorem R26(n) holds.";
     let root_claim = json!({
@@ -14418,10 +14451,11 @@ fn round26_p0_1_stale_delivery_cannot_resurrect_superseded_acceptance() -> TestR
             "native_parent": null,
             "claim": root_claim,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -14537,7 +14571,7 @@ fn round26_p0_1_stale_delivery_cannot_resurrect_superseded_acceptance() -> TestR
             "classification": "analytical",
             "obligation_id": "obligation-000001",
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_sha],
             "standard": "reviewed",
             "dependency_ids": []
@@ -15286,6 +15320,7 @@ fn round26_p1_1_two_independent_adverse_reviews_on_shared_dependent_remain_deliv
     let td = tempdir()?;
     let ws = td.path().join("ws-r26-p11");
     let att_root = td.path().join("att-r26-p11");
+    seed_study_blobs(&att_root)?;
     let root_stmt = "For every n >= 1, shared-dependent dual adverse review theorem D2(n) holds.";
     let root_claim = json!({
         "statement": root_stmt,
@@ -15381,10 +15416,11 @@ fn round26_p1_1_two_independent_adverse_reviews_on_shared_dependent_remain_deliv
                 "native_parent": null,
                 "claim": claim,
                 "task": {"kind": "proof"},
+                "retreat_criteria": ["switch methods"],
                 "studies": {
-                    "problem": "a".repeat(64),
-                    "novelty": "b".repeat(64),
-                    "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                    "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                    "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                    "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
                 },
                 "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
                 "account": {"mode": "new", "historical_usage": "known"}
@@ -15536,7 +15572,7 @@ fn round26_p1_1_two_independent_adverse_reviews_on_shared_dependent_remain_deliv
                 "classification": "analytical",
                 "obligation_id": ob_id,
                 "claim": claim,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [step_sha],
                 "standard": "reviewed",
                 "dependency_ids": deps
@@ -16003,6 +16039,7 @@ async fn round26_p1_3_and_p1_5_certificate_route_nested_classification_and_route
     let td = tempdir()?;
     let ws = td.path().join("ws-r26-p13");
     let att_root = td.path().join("att-r26-p13");
+    seed_study_blobs(&att_root)?;
     let vdir = td.path().join("verifier-r26-p13");
     let root_stmt = "For every n >= 1, certificate route nested classification theorem C(n) holds.";
     let root_claim = json!({
@@ -16088,10 +16125,11 @@ async fn round26_p1_3_and_p1_5_certificate_route_nested_classification_and_route
             "native_parent": null,
             "claim": lemma_claim,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -16212,10 +16250,11 @@ async fn round26_p1_3_and_p1_5_certificate_route_nested_classification_and_route
                 "classification": "analytical"
             },
             "task": {"kind": "reduction"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -16261,7 +16300,7 @@ async fn round26_p1_3_and_p1_5_certificate_route_nested_classification_and_route
             "classification": "analytical",
             "obligation_id": ob_l,
             "claim": lemma_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_sha],
             "standard": "certificate",
             "dependency_ids": []
@@ -16789,8 +16828,8 @@ fn round26_p1_4_and_p2_1_parent_indexed_scans_and_projected_budget_boundary() ->
             "kind": "proof",
             "node_id": "node-000001",
             "claim": claim,
-            "origin": {"kind": "journal_move", "move": 1},
-            "origin_kind": "journal_move",
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
+            "origin_kind": "external_result",
             "evidence_digests": ["a".repeat(64)],
             "result_candidate": cand
         });
@@ -17292,6 +17331,7 @@ fn round27_p1_2_deliver_closure_enforces_destination_lifecycle_scoped_to_witness
     let td = tempdir()?;
     let ws = td.path().join("ws-r27-p12");
     let att_root = td.path().join("att-r27-p12");
+    seed_study_blobs(&att_root)?;
     let root_stmt = "For every n >= 1, closure lifecycle scope theorem K(n) holds.";
     let root_claim = json!({
         "statement": root_stmt,
@@ -17375,10 +17415,11 @@ fn round27_p1_2_deliver_closure_enforces_destination_lifecycle_scoped_to_witness
             "native_parent": null,
             "claim": root_claim,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -17490,10 +17531,11 @@ fn round27_p1_2_deliver_closure_enforces_destination_lifecycle_scoped_to_witness
             "native_parent": null,
             "claim": lemma_u_claim,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -17626,7 +17668,7 @@ fn round27_p1_2_deliver_closure_enforces_destination_lifecycle_scoped_to_witness
             "classification": "analytical",
             "obligation_id": ob_u,
             "claim": lemma_u_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_sha],
             "standard": "reviewed",
             "dependency_ids": []
@@ -17764,6 +17806,10 @@ fn round27_p1_2_deliver_closure_enforces_destination_lifecycle_scoped_to_witness
         .ok_or("seq")?;
     ws_rev = store.load_snapshot()?.revision;
 
+    seq=run("set-aside",Some(&ck_u_id),json!({
+        "objective_id":"objective-000001","session_id":"codex:test","message_id":"defer-unrelated",
+        "instruction":"Defer the superseded lemma.","provenance":{"source":"reported_by_agent"}
+    }),Some(seq),Some("defer-unrelated"))?["revision"].as_u64().ok_or("seq")?;
     // Now prove and complete the root obligation with an INDEPENDENT acceptance (`acceptance-000002`,
     // zero dependency on U!).
     let ck_r = run(
@@ -17775,7 +17821,7 @@ fn round27_p1_2_deliver_closure_enforces_destination_lifecycle_scoped_to_witness
             "classification": "analytical",
             "obligation_id": "obligation-000001",
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_sha],
             "standard": "reviewed",
             "dependency_ids": []
@@ -18123,6 +18169,7 @@ fn round27_p1_3_superseded_review_assignment_refused_in_delivery_and_parent() ->
     let td = tempdir()?;
     let ws = td.path().join("ws-r27-p13");
     let att_root = td.path().join("att-r27-p13");
+    seed_study_blobs(&att_root)?;
     let root_stmt = "For every n >= 1, active assignment supersession parity theorem S(n) holds.";
     let root_claim = json!({
         "statement": root_stmt,
@@ -18207,10 +18254,11 @@ fn round27_p1_3_superseded_review_assignment_refused_in_delivery_and_parent() ->
             "native_parent": null,
             "claim": lemma_claim,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -18330,10 +18378,11 @@ fn round27_p1_3_superseded_review_assignment_refused_in_delivery_and_parent() ->
                 "classification": "analytical"
             },
             "task": {"kind": "reduction"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -18371,7 +18420,7 @@ fn round27_p1_3_superseded_review_assignment_refused_in_delivery_and_parent() ->
             "classification": "analytical",
             "obligation_id": ob_l,
             "claim": lemma_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_sha],
             "standard": "reviewed",
             "dependency_ids": []
@@ -18919,6 +18968,7 @@ fn round28_p0_1_and_p1_1_checkpoint_adverse_chronology_across_all_surfaces() -> 
     let td = tempdir()?;
     let ws = td.path().join("ws-r28-p01");
     let att_root = td.path().join("att-r28-p01");
+    seed_study_blobs(&att_root)?;
     let root_stmt = "For every n >= 1, checkpoint adverse chronology invariant Q(n) holds.";
     let root_claim = json!({
         "statement": root_stmt,
@@ -18995,10 +19045,11 @@ fn round28_p0_1_and_p1_1_checkpoint_adverse_chronology_across_all_surfaces() -> 
             "native_parent": null,
             "claim": root_claim,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -19110,7 +19161,7 @@ fn round28_p0_1_and_p1_1_checkpoint_adverse_chronology_across_all_surfaces() -> 
             "classification": "analytical",
             "obligation_id": "obligation-000001",
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_sha],
             "standard": "reviewed",
             "dependency_ids": []
@@ -20187,7 +20238,7 @@ fn round28_p2_1_and_p2_2_indexed_lifecycle_conflicts_and_full_parent_lean_aux_sc
             "obligation_id": oid,
             "kind": "proof",
             "claim": claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [],
             "result_candidate": rcand
         });
@@ -20496,6 +20547,7 @@ fn round29_p0_1_and_p1_1_result_role_packet_derived_integrity_and_mismatched_out
         let td = tempdir()?;
         let ws = td.path().join(format!("ws-r29-{mode_label}"));
         let att_root = td.path().join(format!("att-r29-{mode_label}"));
+        seed_study_blobs(&att_root)?;
         let root_stmt = format!("Round 29 chronology theorem ({mode_label}): P(n) holds.");
         let root_claim = json!({
             "statement": root_stmt,
@@ -20571,10 +20623,11 @@ fn round29_p0_1_and_p1_1_result_role_packet_derived_integrity_and_mismatched_out
                 "native_parent": null,
                 "claim": root_claim,
                 "task": {"kind": "proof"},
+                "retreat_criteria": ["switch methods"],
                 "studies": {
-                    "problem": "a".repeat(64),
-                    "novelty": "b".repeat(64),
-                    "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                    "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                    "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                    "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
                 },
                 "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
                 "account": {"mode": "new", "historical_usage": "known"}
@@ -20686,7 +20739,7 @@ fn round29_p0_1_and_p1_1_result_role_packet_derived_integrity_and_mismatched_out
                 "classification": "analytical",
                 "obligation_id": "obligation-000001",
                 "claim": root_claim,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [step_sha],
                 "standard": "reviewed",
                 "dependency_ids": []
@@ -21898,6 +21951,7 @@ fn round29_p1_3_superseded_proposal_review_before_first_accept_audit_delivery_pa
     let td = tempdir()?;
     let ws = td.path().join("ws-r29-p13");
     let att_root = td.path().join("att-r29-p13");
+    seed_study_blobs(&att_root)?;
     let root_stmt = "Proposal-review audit and delivery parity theorem before first accept.";
     let root_claim = json!({
         "statement": root_stmt,
@@ -21973,10 +22027,11 @@ fn round29_p1_3_superseded_proposal_review_before_first_accept_audit_delivery_pa
             "native_parent": null,
             "claim": root_claim,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -22130,7 +22185,7 @@ fn round29_p1_3_superseded_proposal_review_before_first_accept_audit_delivery_pa
     seq = run(
         "retreat",
         Some(&node_id),
-        json!({"reason": "replaced by clean branch"}),
+        json!({"criterion_id":"switch methods","reason": "replaced by clean branch"}),
         Some(seq),
         Some("retreat-1"),
     )?["revision"]
@@ -22177,6 +22232,7 @@ fn round29_p2_1_and_p2_2_repeated_checkpoint_chronology_cache_and_real_deliver_l
     let td = tempdir()?;
     let ws = td.path().join("ws-r29-p2");
     let att_root = td.path().join("att-r29-p2");
+    seed_study_blobs(&att_root)?;
     let root_stmt = "Repeated-checkpoint chronology caching and real deliver lifecycle index.";
     let root_claim = json!({
         "statement": root_stmt,
@@ -22252,10 +22308,11 @@ fn round29_p2_1_and_p2_2_repeated_checkpoint_chronology_cache_and_real_deliver_l
             "native_parent": null,
             "claim": root_claim,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -22367,7 +22424,7 @@ fn round29_p2_1_and_p2_2_repeated_checkpoint_chronology_cache_and_real_deliver_l
             "classification": "analytical",
             "obligation_id": "obligation-000001",
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_sha],
             "standard": "reviewed",
             "dependency_ids": []
@@ -23177,6 +23234,7 @@ fn round30_p0_1_and_p1_1_historical_digest_only_and_approve_with_blocking_object
     let td = tempdir()?;
     let ws = td.path().join("ws-r30-p11-approve-blocking");
     let att_root = td.path().join("att-r30-p11-approve-blocking");
+    seed_study_blobs(&att_root)?;
     let root_stmt = "Approval carrying blocking objections chronology theorem.";
     let root_claim = json!({
         "statement": root_stmt,
@@ -23248,10 +23306,11 @@ fn round30_p0_1_and_p1_1_historical_digest_only_and_approve_with_blocking_object
             "native_parent": null,
             "claim": root_claim,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -23363,7 +23422,7 @@ fn round30_p0_1_and_p1_1_historical_digest_only_and_approve_with_blocking_object
             "classification": "analytical",
             "obligation_id": "obligation-000001",
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_sha],
             "standard": "reviewed",
             "dependency_ids": []
@@ -23985,6 +24044,7 @@ fn round32_p0_1_and_p1_1_contradictory_subject_kind_and_delayed_earlier_adverse_
     let td = tempdir()?;
     let ws = td.path().join("ws-r32");
     let att_root = td.path().join("att-r32");
+    seed_study_blobs(&att_root)?;
     let root_stmt = "Contradictory provenance and delayed earlier adverse review theorem.";
     let root_claim = json!({
         "statement": root_stmt,
@@ -24060,10 +24120,11 @@ fn round32_p0_1_and_p1_1_contradictory_subject_kind_and_delayed_earlier_adverse_
             "native_parent": null,
             "claim": root_claim,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -24176,7 +24237,7 @@ fn round32_p0_1_and_p1_1_contradictory_subject_kind_and_delayed_earlier_adverse_
             "classification": "analytical",
             "obligation_id": "obligation-000001",
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_sha],
             "standard": "reviewed",
             "dependency_ids": []
@@ -25050,6 +25111,7 @@ fn round33_p1_1_route_and_closure_bidirectional_ordering_controls() -> TestResul
     let td = tempdir()?;
     let ws = td.path().join("ws-r33");
     let att_root = td.path().join("att-r33");
+    seed_study_blobs(&att_root)?;
     let root_stmt = "Bidirectional route and objective-closure ordering theorem.";
     let root_claim = json!({
         "statement": root_stmt,
@@ -25209,10 +25271,11 @@ fn round33_p1_1_route_and_closure_bidirectional_ordering_controls() -> TestResul
             "native_parent": null,
             "claim": lemma_claim,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -25308,7 +25371,7 @@ fn round33_p1_1_route_and_closure_bidirectional_ordering_controls() -> TestResul
             "classification": "analytical",
             "obligation_id": ob_l,
             "claim": lemma_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_sha],
             "standard": "reviewed",
             "dependency_ids": []
@@ -25398,10 +25461,11 @@ fn round33_p1_1_route_and_closure_bidirectional_ordering_controls() -> TestResul
                 "classification": "analytical"
             },
             "task": {"kind": "reduction"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -25995,6 +26059,7 @@ fn round34_p0_1_reduction_acceptance_route_chronology_and_recovery() -> TestResu
     let td = tempdir()?;
     let ws = td.path().join("ws-r34-p01");
     let att_root = td.path().join("att-r34-p01");
+    seed_study_blobs(&att_root)?;
     let root_stmt = "Reduction-acceptance route adverse-review precedence theorem.";
     let root_claim = json!({
         "statement": root_stmt,
@@ -26154,10 +26219,11 @@ fn round34_p0_1_reduction_acceptance_route_chronology_and_recovery() -> TestResu
             "native_parent": null,
             "claim": lemma_claim,
             "task": {"kind": "proof"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -26249,7 +26315,7 @@ fn round34_p0_1_reduction_acceptance_route_chronology_and_recovery() -> TestResu
             "classification": "analytical",
             "obligation_id": ob_l,
             "claim": lemma_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_l_sha],
             "standard": "reviewed",
             "dependency_ids": []
@@ -26338,10 +26404,11 @@ fn round34_p0_1_reduction_acceptance_route_chronology_and_recovery() -> TestResu
                 "classification": "analytical"
             },
             "task": {"kind": "reduction"},
+            "retreat_criteria": ["switch methods"],
             "studies": {
-                "problem": "a".repeat(64),
-                "novelty": "b".repeat(64),
-                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
             },
             "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
             "account": {"mode": "new", "historical_usage": "known"}
@@ -26448,7 +26515,7 @@ fn round34_p0_1_reduction_acceptance_route_chronology_and_recovery() -> TestResu
             "obligation_id": "obligation-000001",
             "route_id": route_id,
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [step_r_sha],
             "standard": "reviewed",
             "dependency_ids": []
@@ -27145,6 +27212,7 @@ fn round34_p1_3_parent_many_routes_shares_single_chronology_memo() -> TestResult
     let td = tempdir()?;
     let ws = td.path().join("ws-r34-p13");
     let att_root = td.path().join("att-r34-p13");
+    seed_study_blobs(&att_root)?;
     let root_stmt = "Many established routes shared chronology memo theorem.";
     let root_claim = json!({
         "statement": root_stmt,
@@ -27307,10 +27375,11 @@ fn round34_p1_3_parent_many_routes_shares_single_chronology_memo() -> TestResult
                 "native_parent": null,
                 "claim": lclaim,
                 "task": {"kind": "proof"},
+                "retreat_criteria": ["switch methods"],
                 "studies": {
-                    "problem": "a".repeat(64),
-                    "novelty": "b".repeat(64),
-                    "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                    "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                    "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                    "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
                 },
                 "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
                 "account": {"mode": "new", "historical_usage": "known"}
@@ -27349,10 +27418,11 @@ fn round34_p1_3_parent_many_routes_shares_single_chronology_memo() -> TestResult
                     "classification": "analytical"
                 },
                 "task": {"kind": "reduction"},
+                "retreat_criteria": ["switch methods"],
                 "studies": {
-                    "problem": "a".repeat(64),
-                    "novelty": "b".repeat(64),
-                    "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                    "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                    "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                    "strategies": [{"method": "analytic", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
                 },
                 "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
                 "account": {"mode": "new", "historical_usage": "known"}
@@ -27472,7 +27542,7 @@ fn round34_p1_3_parent_many_routes_shares_single_chronology_memo() -> TestResult
             "classification": "analytical",
             "obligation_id": first_lemma_ob,
             "claim": first_lemma_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [compute_sha256_hex(&res0)],
             "standard": "reviewed",
             "dependency_ids": []
@@ -27767,5 +27837,38 @@ fn round34_p1_3_parent_many_routes_shares_single_chronology_memo() -> TestResult
         err.to_string().contains("native_route_review_superseded"),
         "expected native_route_review_superseded on 20th route, got: {err}"
     );
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
+    }
+    Ok(())
+}
+
+fn project_v2_prefix(doc: &mut Value) -> TestResult {
+    for event in doc["events"].as_array_mut().ok_or("events")? {
+        let p = &mut event["payload"];
+        p["policy_version"] = json!(2);
+        if p["command"] == "begin" {
+            p.as_object_mut().ok_or("payload")?.remove("admission");
+            p["result"]
+                .as_object_mut()
+                .ok_or("begin result")?
+                .remove("reservation");
+        }
+    }
     Ok(())
 }

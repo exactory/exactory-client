@@ -65,10 +65,11 @@ use exactory_core::math_search::native_audit::{
     NativeAuditRequest, audit_native_attacks, format_native_audit_human,
 };
 use exactory_core::math_search::{
-    SearchCommandRequest, StepVerifyKind, TaskAction, add_journal_move, check_attack_unit,
-    check_problem, compute_attack_budget, compute_attack_status, execute_search_command,
-    finish_attack, format_search_command_help, init_attack, manage_attack_task,
-    mark_strategy_failed, plan_attack, rank_attack, stall_attack, verify_attack_step,
+    SearchCommandRequest, StepVerifyKind, TaskAction, add_journal_move_with_problem_before,
+    check_attack_unit, check_problem, compute_attack_budget, compute_attack_status,
+    execute_search_command, finish_attack, format_search_command_help, init_attack,
+    manage_attack_task, mark_strategy_failed, plan_attack, rank_attack, stall_attack,
+    validate_search_arguments, verify_attack_step,
 };
 use exactory_core::openness::{export_openness_packet_with_options, record_problem_openness};
 use exactory_core::package::build_deposit_package;
@@ -2795,14 +2796,18 @@ async fn dispatch_math(
             MathJournalCommand::Add {
                 slug,
                 move_json,
-                // Historical recovery invocations supply a path. Native moves
-                // use the recorded problem digest and have no preimage field.
-                problem_before: _,
+                problem_before,
                 check,
             } => {
                 refuse_math_check(check, "journal add")?;
                 let parsed = parse_strict_json(&move_json, DEFAULT_JSON_MAX_DEPTH)?;
-                print_json(&add_journal_move(&root, &slug, parsed)?)?;
+                let before = problem_before.map(|path| resolve_path_against(&ctx.cwd, &path));
+                print_json(&add_journal_move_with_problem_before(
+                    &root,
+                    &slug,
+                    parsed,
+                    before.as_deref(),
+                )?)?;
                 Ok(EXIT_CODE_OK)
             }
         },
@@ -2865,6 +2870,14 @@ async fn dispatch_math(
             json: compact,
             check,
         } => {
+            validate_search_arguments(
+                &command,
+                target.as_deref(),
+                spec.is_some(),
+                check,
+                expected_revision,
+                request_id.as_deref(),
+            )?;
             if command == "help" {
                 print_json(&format_search_command_help(target.as_deref())?)?;
                 return Ok(EXIT_CODE_OK);

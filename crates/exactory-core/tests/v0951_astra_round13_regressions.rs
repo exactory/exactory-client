@@ -165,10 +165,11 @@ fn build_proposal(method: &str, slug: &str, claim: Value) -> Value {
         "native_parent": null,
         "claim": claim,
         "task": {"kind": "proof"},
+        "retreat_criteria": ["switch methods"],
         "studies": {
-            "problem": "a".repeat(64),
-            "novelty": "b".repeat(64),
-            "strategies": [{"method": method, "digest": "c".repeat(64)}]
+            "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+            "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+            "strategies": [{"method": method, "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
         },
         "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
         "account": {"mode": "new", "historical_usage": "known"}
@@ -420,6 +421,7 @@ async fn round13_p0_1_lean_formal_target_binding_trivial_refusal_and_independent
     let ws = td.path().join("ws");
     let mut ws_rev = init_problem_with_openai_route(&ws, NATURAL_LANGUAGE_STATEMENT)?;
     let attack_root = td.path().join("attack");
+    seed_study_blobs(&attack_root)?;
 
     let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
         execute_search_command_in_verifier_dir(
@@ -486,7 +488,7 @@ async fn round13_p0_1_lean_formal_target_binding_trivial_refusal_and_independent
     rev = run(
         "begin",
         Some(&nid),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg",
     )?["revision"]
@@ -627,7 +629,7 @@ async fn round13_p0_1_lean_formal_target_binding_trivial_refusal_and_independent
             "obligation_id": "obligation-000001",
             "claim": claim_root.clone(),
             "formal_target": nl_ft.clone(),
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [nl_res_sha.clone()]
         }),
         rev,
@@ -752,7 +754,7 @@ async fn round13_p0_1_lean_formal_target_binding_trivial_refusal_and_independent
                 "obligation_id": "obligation-000001",
                 "claim": claim_root.clone(),
                 "formal_target": bad_ft,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [nl_res_sha.clone()]
             }),
             rev,
@@ -824,7 +826,7 @@ async fn round13_p0_1_lean_formal_target_binding_trivial_refusal_and_independent
                 "obligation_id": "obligation-000001",
                 "claim": claim_root.clone(),
                 "formal_target": bad_ft,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [nl_res_sha.clone()]
             }),
             rev,
@@ -849,7 +851,7 @@ async fn round13_p0_1_lean_formal_target_binding_trivial_refusal_and_independent
             "obligation_id": "obligation-000001",
             "claim": claim_root.clone(),
             "formal_target": nl_ft.clone(),
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [nl_res_sha.clone()]
         }),
         rev,
@@ -1030,7 +1032,7 @@ async fn round13_p0_1_lean_formal_target_binding_trivial_refusal_and_independent
             "obligation_id": "obligation-000001",
             "claim": claim_root.clone(),
             "formal_target": nl_ft.clone(),
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [nl_res_sha.clone()]
         }),
         rev,
@@ -1897,6 +1899,7 @@ async fn round13_p1_1_repeated_deliver_closure_rejects_conflicting_store_step_ve
     let ws = td.path().join("ws");
     let mut ws_rev = init_problem_with_openai_route(&ws, NATURAL_LANGUAGE_STATEMENT)?;
     let attack_root = td.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
         execute_search_command_in_verifier_dir(
             &attack_root,
@@ -1962,7 +1965,7 @@ async fn round13_p1_1_repeated_deliver_closure_rejects_conflicting_store_step_ve
     rev = run(
         "begin",
         Some(&nid),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg",
     )?["revision"]
@@ -2001,7 +2004,7 @@ async fn round13_p1_1_repeated_deliver_closure_rejects_conflicting_store_step_ve
             "obligation_id": "obligation-000001",
             "claim": claim_root,
             "formal_target": ft,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [res_sha]
         }),
         rev,
@@ -3770,6 +3773,7 @@ async fn round15_p0_1_p0_2_p1_1_reduction_premise_binding_pending_correspondence
         let ws = td.path().join("ws");
         let mut ws_rev = init_problem_with_openai_route(&ws, PAD_STMT)?;
         let attack_root = td.path().join("attack");
+        seed_study_blobs(&attack_root)?;
         let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
             execute_search_command_in_verifier_dir(
                 &attack_root,
@@ -3876,7 +3880,7 @@ async fn round15_p0_1_p0_2_p1_1_reduction_premise_binding_pending_correspondence
         rev = run(
             "begin",
             Some(&nid_q),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg-q",
         )?["revision"]
@@ -3916,7 +3920,7 @@ async fn round15_p0_1_p0_2_p1_1_reduction_premise_binding_pending_correspondence
                 "obligation_id": ob_q,
                 "claim": claim_q,
                 "formal_target": ft_q,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [sha_q]
             }),
             rev,
@@ -3953,7 +3957,7 @@ async fn round15_p0_1_p0_2_p1_1_reduction_premise_binding_pending_correspondence
         rev = run(
             "retreat",
             Some(&nid_q),
-            json!({"reason": "move to reduction"}),
+            json!({"criterion_id":"switch methods","reason": "move to reduction"}),
             rev,
             "ret-q",
         )?["revision"]
@@ -3965,7 +3969,7 @@ async fn round15_p0_1_p0_2_p1_1_reduction_premise_binding_pending_correspondence
         rev = run(
             "begin",
             Some(&nid_r),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg-r",
         )?["revision"]
@@ -4012,7 +4016,7 @@ async fn round15_p0_1_p0_2_p1_1_reduction_premise_binding_pending_correspondence
                 "route_id": route_id,
                 "claim": claim_p.clone(),
                 "formal_target": ft_bad_ob,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [sha_id]
             }),
             rev,
@@ -4078,7 +4082,7 @@ async fn round15_p0_1_p0_2_p1_1_reduction_premise_binding_pending_correspondence
                 "route_id": route_id,
                 "claim": claim_p.clone(),
                 "formal_target": ft_id_on_q,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [sha_id_q]
             }),
             rev,
@@ -4178,7 +4182,7 @@ async fn round15_p0_1_p0_2_p1_1_reduction_premise_binding_pending_correspondence
                 "route_id": route_id,
                 "claim": claim_p,
                 "formal_target": ft_qp,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [sha_qp]
             }),
             rev,
@@ -4238,6 +4242,7 @@ async fn round15_p0_1_p0_2_p1_1_reduction_premise_binding_pending_correspondence
         let ws = td.path().join("ws");
         let mut ws_rev = init_problem_with_openai_route(&ws, NATURAL_LANGUAGE_STATEMENT)?;
         let attack_root = td.path().join("attack");
+        seed_study_blobs(&attack_root)?;
         let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
             execute_search_command_in_verifier_dir(
                 &attack_root,
@@ -4302,7 +4307,7 @@ async fn round15_p0_1_p0_2_p1_1_reduction_premise_binding_pending_correspondence
         rev = run(
             "begin",
             Some(&nid),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg",
         )?["revision"]
@@ -4342,7 +4347,7 @@ async fn round15_p0_1_p0_2_p1_1_reduction_premise_binding_pending_correspondence
                 "obligation_id": "obligation-000001",
                 "claim": claim_nl.clone(),
                 "formal_target": ft_nl.clone(),
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [sha_nl]
             }),
             rev,
@@ -4474,7 +4479,7 @@ async fn round15_p0_1_p0_2_p1_1_reduction_premise_binding_pending_correspondence
                 "obligation_id": "obligation-000001",
                 "claim": claim_nl.clone(),
                 "formal_target": ft_nl,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [sha_nl]
             }),
             rev,
@@ -4544,7 +4549,7 @@ async fn round15_p0_1_p0_2_p1_1_reduction_premise_binding_pending_correspondence
                 "obligation_id": "obligation-000001",
                 "claim": claim_nl,
                 "formal_target": ft_cex_uncorr,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [sha_cex]
             }),
             rev,
@@ -5761,6 +5766,7 @@ async fn round16_p0_1_lean_cross_project_same_text_different_semantics_refused_a
         let verifier_dir = verifier_td.path().join("verifier");
         let ws = td.path().join("ws-neg");
         let attack_root = td.path().join("attack-neg");
+        seed_study_blobs(&attack_root)?;
         let mut ws_rev = init_problem_with_openai_route(&ws, ROOT_FALSE_PROP)?;
         let run = |cmd: &'static str, target: Option<&str>, spec: Value, r: u64, req: &str| {
             execute_search_command_in_verifier_dir(
@@ -5865,7 +5871,7 @@ async fn round16_p0_1_lean_cross_project_same_text_different_semantics_refused_a
         rev = run(
             "begin",
             Some(&nid_q),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg-q",
         )?["revision"]
@@ -5949,7 +5955,7 @@ async fn round16_p0_1_lean_cross_project_same_text_different_semantics_refused_a
                 "obligation_id": ob_q,
                 "claim": claim_q,
                 "formal_target": prem_ft,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [prem_sha]
             }),
             rev,
@@ -5989,7 +5995,7 @@ async fn round16_p0_1_lean_cross_project_same_text_different_semantics_refused_a
         rev = run(
             "retreat",
             Some(&nid_q),
-            json!({"reason": "premise proved; switch to root node"}),
+            json!({"criterion_id":"switch methods","reason": "premise proved; switch to root node"}),
             rev,
             "ret-q",
         )?["revision"]
@@ -5998,7 +6004,7 @@ async fn round16_p0_1_lean_cross_project_same_text_different_semantics_refused_a
         rev = run(
             "begin",
             Some(&nid_r),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg-r",
         )?["revision"]
@@ -6015,7 +6021,7 @@ async fn round16_p0_1_lean_cross_project_same_text_different_semantics_refused_a
                 "route_id": route_id,
                 "claim": claim_p,
                 "formal_target": red_ft,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [red_sha]
             }),
             rev,
@@ -6197,6 +6203,7 @@ async fn round16_p0_1_lean_cross_project_same_text_different_semantics_refused_a
         let verifier_dir = verifier_td.path().join("verifier");
         let ws = td.path().join("ws-pos");
         let attack_root = td.path().join("attack-pos");
+        seed_study_blobs(&attack_root)?;
         let mut ws_rev = init_problem_with_openai_route(&ws, SHARED_ROOT_PROP)?;
         let run = |cmd: &'static str, target: Option<&str>, spec: Value, r: u64, req: &str| {
             execute_search_command_in_verifier_dir(
@@ -6300,7 +6307,7 @@ async fn round16_p0_1_lean_cross_project_same_text_different_semantics_refused_a
         rev = run(
             "begin",
             Some(&nid_q),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg-q",
         )?["revision"]
@@ -6382,7 +6389,7 @@ async fn round16_p0_1_lean_cross_project_same_text_different_semantics_refused_a
                 "obligation_id": ob_q,
                 "claim": claim_q,
                 "formal_target": prem_ft,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [prem_sha]
             }),
             rev,
@@ -6422,7 +6429,7 @@ async fn round16_p0_1_lean_cross_project_same_text_different_semantics_refused_a
         rev = run(
             "retreat",
             Some(&nid_q),
-            json!({"reason": "premise proved; switch to root node"}),
+            json!({"criterion_id":"switch methods","reason": "premise proved; switch to root node"}),
             rev,
             "ret-qp",
         )?["revision"]
@@ -6431,7 +6438,7 @@ async fn round16_p0_1_lean_cross_project_same_text_different_semantics_refused_a
         rev = run(
             "begin",
             Some(&nid_r),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg-r",
         )?["revision"]
@@ -6448,7 +6455,7 @@ async fn round16_p0_1_lean_cross_project_same_text_different_semantics_refused_a
                 "route_id": route_id,
                 "claim": claim_p,
                 "formal_target": red_ft,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [red_sha]
             }),
             rev,
@@ -6700,6 +6707,7 @@ async fn round16_p1_1_p1_2_p1_3_correspondence_revalidation_mixed_route_witness_
         let verifier_dir = verifier_td.path().join("verifier");
         let ws = td.path().join("ws-p11");
         let attack_root = td.path().join("attack-p11");
+        seed_study_blobs(&attack_root)?;
         let mut ws_rev = init_problem_with_openai_route(&ws, NATURAL_LANGUAGE_STATEMENT)?;
         let run = |cmd: &'static str, target: Option<&str>, spec: Value, r: u64, req: &str| {
             execute_search_command_in_verifier_dir(
@@ -6765,7 +6773,7 @@ async fn round16_p1_1_p1_2_p1_3_correspondence_revalidation_mixed_route_witness_
         rev = run(
             "begin",
             Some(&nid),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg-p11",
         )?["revision"]
@@ -6818,7 +6826,7 @@ async fn round16_p1_1_p1_2_p1_3_correspondence_revalidation_mixed_route_witness_
                 "obligation_id": "obligation-000001",
                 "claim": claim_root,
                 "formal_target": nl_ft,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [res_sha]
             }),
             rev,
@@ -6973,6 +6981,7 @@ async fn round16_p1_1_p1_2_p1_3_correspondence_revalidation_mixed_route_witness_
         let verifier_dir = verifier_td.path().join("verifier");
         let ws = td.path().join("ws-p12");
         let attack_root = td.path().join("attack-p12");
+        seed_study_blobs(&attack_root)?;
         let mut ws_rev = init_problem_with_openai_route(&ws, PROP_P)?;
         let run = |cmd: &'static str, target: Option<&str>, spec: Value, r: u64, req: &str| {
             execute_search_command_in_verifier_dir(
@@ -7076,7 +7085,7 @@ async fn round16_p1_1_p1_2_p1_3_correspondence_revalidation_mixed_route_witness_
         rev = run(
             "begin",
             Some(&nid_q),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg-q",
         )?["revision"]
@@ -7146,7 +7155,7 @@ async fn round16_p1_1_p1_2_p1_3_correspondence_revalidation_mixed_route_witness_
                 "obligation_id": ob_q,
                 "claim": claim_q,
                 "formal_target": ft_q,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [sha_q]
             }),
             rev,
@@ -7186,7 +7195,7 @@ async fn round16_p1_1_p1_2_p1_3_correspondence_revalidation_mixed_route_witness_
         rev = run(
             "retreat",
             Some(&nid_q),
-            json!({"reason": "premise proved; switch to root node"}),
+            json!({"criterion_id":"switch methods","reason": "premise proved; switch to root node"}),
             rev,
             "ret-qm",
         )?["revision"]
@@ -7195,7 +7204,7 @@ async fn round16_p1_1_p1_2_p1_3_correspondence_revalidation_mixed_route_witness_
         rev = run(
             "begin",
             Some(&nid_r),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg-rm",
         )?["revision"]
@@ -7236,7 +7245,7 @@ async fn round16_p1_1_p1_2_p1_3_correspondence_revalidation_mixed_route_witness_
                 "route_id": route_id,
                 "claim": claim_p.clone(),
                 "formal_target": ft_red,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [sha_red]
             }),
             rev,
@@ -7300,7 +7309,7 @@ async fn round16_p1_1_p1_2_p1_3_correspondence_revalidation_mixed_route_witness_
                 "obligation_id": "obligation-000001",
                 "claim": claim_p.clone(),
                 "formal_target": ft_pend_dir,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [sha_pend_dir]
             }),
             rev,
@@ -7373,7 +7382,7 @@ async fn round16_p1_1_p1_2_p1_3_correspondence_revalidation_mixed_route_witness_
                 "route_id": route_id,
                 "claim": claim_p,
                 "formal_target": ft_pend_red,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [sha_pend_red]
             }),
             rev,
@@ -8673,6 +8682,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
         let verifier_dir = verifier_td.path().join("verifier");
         let ws = td.path().join("ws-p11a");
         let attack_root = td.path().join("attack-p11a");
+        seed_study_blobs(&attack_root)?;
         let root_stmt =
             "For every positive integer n >= 1, root property S_p11a(n) holds uniformly.";
         let helper_stmt =
@@ -8809,7 +8819,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
         rev = run(
             "begin",
             Some(&nid_h),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg-h",
         )?["revision"]
@@ -8823,7 +8833,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
                 "standard": "reviewed",
                 "obligation_id": ob_h,
                 "claim": claim_helper.clone(),
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [ev_hp]
             }),
             rev,
@@ -8865,7 +8875,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
         rev = run(
             "retreat",
             Some(&nid_h),
-            json!({"reason": "switch to root"}),
+            json!({"criterion_id":"switch methods","reason": "switch to root"}),
             rev,
             "ret-h1",
         )?["revision"]
@@ -8874,7 +8884,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
         rev = run(
             "begin",
             Some(&nid_r),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg-r",
         )?["revision"]
@@ -8889,7 +8899,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
                 "obligation_id": "obligation-000001",
                 "claim": claim_root.clone(),
                 "dependency_ids": [acc_hp_id.clone()],
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [ev_rp]
             }),
             rev,
@@ -8932,7 +8942,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
                 "standard": "reviewed",
                 "obligation_id": "obligation-000001",
                 "claim": claim_root.clone(),
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [ev_rc]
             }),
             rev,
@@ -9006,7 +9016,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
         rev = run(
             "retreat",
             Some(&nid_r),
-            json!({"reason": "test helper cex"}),
+            json!({"criterion_id":"switch methods","reason": "test helper cex"}),
             rev,
             "ret-r1",
         )?["revision"]
@@ -9015,7 +9025,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
         rev = run(
             "begin",
             Some(&nid_h2),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg-h2",
         )?["revision"]
@@ -9031,7 +9041,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
                 "standard": "reviewed",
                 "obligation_id": ob_h,
                 "claim": claim_helper.clone(),
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [ev_hc]
             }),
             rev,
@@ -9154,6 +9164,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
         let verifier_dir = verifier_td.path().join("verifier");
         let ws = td.path().join("ws-p11b");
         let attack_root = td.path().join("attack-p11b");
+        seed_study_blobs(&attack_root)?;
         let root_stmt =
             "For every positive integer n >= 1, root property S_p11b(n) holds uniformly.";
         let helper_stmt =
@@ -9289,7 +9300,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
         rev = run(
             "begin",
             Some(&nid_h),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg-h",
         )?["revision"]
@@ -9298,7 +9309,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
         let ck_hp = run(
             "checkpoint",
             Some(&nid_h),
-            json!({"kind": "proof", "standard": "reviewed", "obligation_id": ob_h, "claim": claim_helper.clone(), "origin": {"kind": "journal_move", "move": 1}, "evidence_digests": [ev_hp]}),
+            json!({"kind": "proof", "standard": "reviewed", "obligation_id": ob_h, "claim": claim_helper.clone(), "origin": {"kind": "external_result", "source_id": "deterministic-step-1"}, "evidence_digests": [ev_hp]}),
             rev,
             "ck-hp",
         )?;
@@ -9326,7 +9337,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
         rev = run(
             "retreat",
             Some(&nid_h),
-            json!({"reason": "switch"}),
+            json!({"criterion_id":"switch methods","reason": "switch"}),
             rev,
             "ret-h",
         )?["revision"]
@@ -9335,7 +9346,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
         rev = run(
             "begin",
             Some(&nid_r),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg-r",
         )?["revision"]
@@ -9345,7 +9356,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
         let ck_c1 = run(
             "checkpoint",
             Some(&nid_r),
-            json!({"kind": "proof", "outcome": "counterexample", "standard": "reviewed", "obligation_id": "obligation-000001", "claim": claim_root.clone(), "dependency_ids": [acc_hp_id.clone()], "origin": {"kind": "journal_move", "move": 1}, "evidence_digests": [ev_c1]}),
+            json!({"kind": "proof", "outcome": "counterexample", "standard": "reviewed", "obligation_id": "obligation-000001", "claim": claim_root.clone(), "dependency_ids": [acc_hp_id.clone()], "origin": {"kind": "external_result", "source_id": "deterministic-step-1"}, "evidence_digests": [ev_c1]}),
             rev,
             "ck-c1",
         )?;
@@ -9380,7 +9391,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
         let ck_c2 = run(
             "checkpoint",
             Some(&nid_r),
-            json!({"kind": "proof", "outcome": "counterexample", "standard": "reviewed", "obligation_id": "obligation-000001", "claim": claim_root.clone(), "origin": {"kind": "journal_move", "move": 1}, "evidence_digests": [ev_c2]}),
+            json!({"kind": "proof", "outcome": "counterexample", "standard": "reviewed", "obligation_id": "obligation-000001", "claim": claim_root.clone(), "origin": {"kind": "external_result", "source_id": "deterministic-step-1"}, "evidence_digests": [ev_c2]}),
             rev,
             "ck-c2",
         )?;
@@ -9451,7 +9462,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
         rev = run(
             "retreat",
             Some(&nid_r),
-            json!({"reason": "break helper"}),
+            json!({"criterion_id":"switch methods","reason": "break helper"}),
             rev,
             "ret-rb",
         )?["revision"]
@@ -9460,7 +9471,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
         rev = run(
             "begin",
             Some(&nid_h2),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             rev,
             "beg-h2b",
         )?["revision"]
@@ -9470,7 +9481,7 @@ async fn round17_p1_1_p1_2_dependency_valid_conflicts_independent_cex_and_missin
         let ck_hc = run(
             "checkpoint",
             Some(&nid_h2),
-            json!({"kind": "proof", "outcome": "counterexample", "standard": "reviewed", "obligation_id": ob_h, "claim": claim_helper.clone(), "origin": {"kind": "journal_move", "move": 1}, "evidence_digests": [ev_hcb]}),
+            json!({"kind": "proof", "outcome": "counterexample", "standard": "reviewed", "obligation_id": ob_h, "claim": claim_helper.clone(), "origin": {"kind": "external_result", "source_id": "deterministic-step-1"}, "evidence_digests": [ev_hcb]}),
             rev,
             "ck-hcb",
         )?;
@@ -10418,6 +10429,7 @@ async fn round36_p1_1_adverse_route_admission_protects_pending_reductions() -> T
     let verifier_dir = verifier_td.path().join("verifier");
     let ws = td.path().join("ws-r36-p11");
     let attack_root = td.path().join("attack-r36-p11");
+    seed_study_blobs(&attack_root)?;
     let mut ws_rev = init_problem_with_openai_route(
         &ws,
         "For every natural number n, the additive right identity n + 0 = n holds unconditionally across pending reductions.",
@@ -10556,7 +10568,7 @@ async fn round36_p1_1_adverse_route_admission_protects_pending_reductions() -> T
     rev = run(
         "begin",
         Some(&nid_r),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         Some(rev),
         Some("beg-r"),
     )?["revision"]
@@ -10699,7 +10711,7 @@ async fn round36_p1_1_adverse_route_admission_protects_pending_reductions() -> T
             "route_id": route_1,
             "claim": claim_p,
             "formal_target": ft_red_settled,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [sha_red_settled]
         }),
         Some(rev),
@@ -10778,7 +10790,7 @@ async fn round36_p1_1_adverse_route_admission_protects_pending_reductions() -> T
             "route_id": route_1,
             "claim": claim_p,
             "formal_target": ft_red_pend,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [sha_red_pend]
         }),
         Some(rev),
@@ -10889,7 +10901,7 @@ async fn round36_p1_1_adverse_route_admission_protects_pending_reductions() -> T
             "route_id": route_2,
             "claim": claim_p,
             "formal_target": ft_red2_pend,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [sha_red2_pend]
         }),
         Some(rev),
@@ -10954,5 +10966,23 @@ async fn round36_p1_1_adverse_route_admission_protects_pending_reductions() -> T
         Some(rev_before_c3),
         "Control #3: refused adverse review on unestablished route must leave journal revision untouched"
     );
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
+    }
     Ok(())
 }

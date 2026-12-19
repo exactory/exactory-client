@@ -514,7 +514,7 @@ fn record_obstruction(search: &Search) -> TestResult {
     let digest = compute_sha256_hex(&bytes);
     let spec = json!({
         "kind": "obstruction", "obligation_id": "obligation-000001",
-        "origin": {"kind": "journal_move", "node_id": NODE_ID, "move": 24, "journal_prefix_digest": JOURNAL_SHA256},
+        "origin": {"kind": "external_result", "source_id": JOURNAL_SHA256},
         "classification": "analytical", "standard": "reviewed", "intended_outcome": "obstruction",
         "dependency_ids": [], "evidence_digests": [digest],
         "analytical_artifacts": [{"path": "proof/near-miss.md", "size": bytes.len(), "sha256": digest}]
@@ -642,6 +642,32 @@ fn preserve_authored_lineage_through_admission_and_render() -> TestResult {
         fs::read(&path)? == authored,
         "render overwrote pre-admission LINEAGE.md"
     );
+    use exactory_core::math_search::{NativeAuditRequest, audit_native_attacks};
+    let audit = audit_native_attacks(
+        &fs::canonicalize(search.ws.path())?,
+        Path::new("projects/graphs/attacks"),
+        &NativeAuditRequest {
+            slugs: vec!["continuation".into()],
+            markdown_files: vec![
+                "projects/graphs/attacks/SEARCH_TREE.md".into(),
+                "final/math/SUMMARY.md".into(),
+            ],
+            ..Default::default()
+        },
+    )?;
+    assert!(audit.findings.is_empty(), "{:?}", audit.findings);
+    assert!(audit.ok && audit.complete);
+    for path in [
+        "projects/graphs/attacks/SEARCH_TREE.md",
+        "final/math/SUMMARY.md",
+    ] {
+        assert!(
+            audit.links.iter().any(|row| row["path"] == path
+                && row["target"] == "projects/graphs/attacks/continuation/LINEAGE.generated.md"),
+            "{:?}",
+            audit.links
+        );
+    }
     Ok(())
 }
 

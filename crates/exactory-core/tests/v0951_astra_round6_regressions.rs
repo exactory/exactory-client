@@ -89,10 +89,11 @@ fn build_proposal(
         "native_parent": native_parent,
         "claim": claim,
         "task": {"kind": "proof"},
+        "retreat_criteria": ["switch methods"],
         "studies": {
-            "problem": "a".repeat(64),
-            "novelty": "b".repeat(64),
-            "strategies": [{"method": method, "digest": "c".repeat(64)}]
+            "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+            "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+            "strategies": [{"method": method, "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
         },
         "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
         "account": {"mode": "new", "historical_usage": "known"}
@@ -1658,7 +1659,7 @@ fn round6_p0_b_historical_v1_accepted_checkpoint_ineligible_for_new_v2_witness()
                 "kind": "proof",
                 "obligation_id": "obligation-000001",
                 "claim": root_claim,
-                "origin": {"kind": "journal_move", "move": 2},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-2"},
                 "evidence_digests": [ev_sha],
                 "dependency_ids": ["acceptance-000001"]
             }),
@@ -1686,7 +1687,7 @@ fn round6_p0_b_historical_v1_accepted_checkpoint_ineligible_for_new_v2_witness()
                 "kind": "proof",
                 "obligation_id": "obligation-000001",
                 "claim": tree_val["contract"]["original_claim"],
-                "origin": {"kind": "journal_move", "move": 2},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-2"},
                 "evidence_digests": [ev_sha]
             }),
             workspace_root: Some(&ws),
@@ -2164,6 +2165,7 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
         let verifier_dir = verifier_td.path().join("verifier");
         let mut prob_rev = init_problem_with_openai_route(ws.path())?;
         let att = ws.path().join("attack");
+        seed_study_blobs(&att)?;
         let contract = build_contract("n-sub-root", "reviewed");
         let root_claim = contract["original_claim"].clone();
         let prem_claim = build_claim("Sub-premise H holds.", "sub_prem", "reviewed");
@@ -2235,7 +2237,7 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
         rev = run(
             "begin",
             Some(&nid_p),
-            json!({"move": 1, "author_id": "a1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "a1"}),
             rev,
             "bp",
         )?["revision"]
@@ -2253,7 +2255,7 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
         let ck_p = run(
             "checkpoint",
             Some(&nid_p),
-            json!({"kind": "proof", "obligation_id": ob_p, "claim": prem_claim, "origin": {"kind": "journal_move", "move": 1}, "evidence_digests": [ev_p], "standard": "reviewed"}),
+            json!({"kind": "proof", "obligation_id": ob_p, "claim": prem_claim, "origin": {"kind": "external_result", "source_id": "deterministic-step-1"}, "evidence_digests": [ev_p], "standard": "reviewed"}),
             rev,
             "ckp",
         )?;
@@ -2293,7 +2295,7 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
         rev = run(
             "retreat",
             Some(&nid_p),
-            json!({"reason": "next"}),
+            json!({"criterion_id":"switch methods","reason": "next"}),
             rev,
             "ret-p",
         )?["revision"]
@@ -2334,7 +2336,7 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
         rev = run(
             "begin",
             Some(&nid_r),
-            json!({"move": 1, "author_id": "a1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "a1"}),
             rev,
             "br",
         )?["revision"]
@@ -2352,7 +2354,7 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
         let ck_r = run(
             "checkpoint",
             Some(&nid_r),
-            json!({"kind": "proof", "obligation_id": "obligation-000001", "claim": root_claim, "origin": {"kind": "journal_move", "move": 1}, "evidence_digests": [ev_r], "standard": "reviewed", "dependency_ids": [acc_p_id]}),
+            json!({"kind": "proof", "obligation_id": "obligation-000001", "claim": root_claim, "origin": {"kind": "external_result", "source_id": "deterministic-step-1"}, "evidence_digests": [ev_r], "standard": "reviewed", "dependency_ids": [acc_p_id]}),
             rev,
             "ckr",
         )?;
@@ -3129,6 +3131,7 @@ fn round6_p1_a_p1_g_p2_a_p2_d_legacy_reconcile_delivery_receipts_overflow_and_fi
     {
         let ws = tempdir()?;
         let att = ws.path().join("attack");
+        seed_study_blobs(&att)?;
         let contract = build_contract("n-ovf", "reviewed");
         let claim = contract["original_claim"].clone();
         let mut rev = execute_search_command(
@@ -3195,20 +3198,20 @@ fn round6_p1_a_p1_g_p2_a_p2_d_legacy_reconcile_delivery_receipts_overflow_and_fi
         )?;
         rev = adm["revision"].as_u64().ok_or("rev")?;
         let nid = adm["result"]["node_id"].as_str().ok_or("nid")?.to_string();
-        rev = execute_search_command(
-            &att,
-            &SearchCommandRequest {
-                command: "begin",
-                target: Some(&nid),
-                spec: json!({"runs_used": 1}),
-                workspace_root: Some(ws.path()),
-                expected_revision: Some(rev),
-                request_id: Some("beg-1"),
-                is_check: false,
-            },
-        )?["revision"]
-            .as_u64()
-            .ok_or("rev")?;
+        // A pre-v3 move could include a run charge. Start with one such charge
+        // so that adding u64::MAX still exercises arithmetic overflow.
+        let path = att.join(".search/tree.json");
+        let mut history: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let events = history["events"].as_array_mut().ok_or("events")?;
+        for event in events.iter_mut() {
+            event["payload"]["policy_version"] = json!(2);
+        }
+        let spec = json!({"move":1,"runs_used":1});
+        rev += 1;
+        events.push(json!({"sequence":rev,"kind":"service_operation","request_id":"beg-1",
+            "payload":{"command":"begin","policy_version":2,"target":nid,"spec_digest":compute_canonical_digest(&spec)?,"spec":spec,
+            "result":{"node_id":nid,"move_id":format!("move-{nid}-1")}}}));
+        write_atomic_bytes(&path, &serde_json::to_vec(&history)?, false)?;
         let ovf_err = execute_search_command(
             &att,
             &SearchCommandRequest {
@@ -3688,6 +3691,7 @@ fn round6_p1_e_p1_f_isolated_classification_and_immutable_reduction_review_ident
     let verifier_dir = verifier_td.path().join("verifier");
     let mut prob_rev = init_problem_with_openai_route(ws.path())?;
     let att = ws.path().join("attack");
+    seed_study_blobs(&att)?;
     let contract = build_contract("n-root", "certificate");
     let root_claim = contract["original_claim"].clone();
     let prem_claim = build_claim("Premise Q(n) holds.", "prem_q", "certificate");
@@ -3839,7 +3843,7 @@ fn round6_p1_e_p1_f_isolated_classification_and_immutable_reduction_review_ident
     rev = run(
         "begin",
         Some(&n_root),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-root",
     )?["revision"]
@@ -3862,7 +3866,7 @@ fn round6_p1_e_p1_f_isolated_classification_and_immutable_reduction_review_ident
             "obligation_id": "obligation-000001",
             "route_id": route_id,
             "claim": root_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_red],
             "standard": "certificate"
         }),
@@ -3919,7 +3923,7 @@ fn round6_p1_e_p1_f_isolated_classification_and_immutable_reduction_review_ident
     rev = run(
         "retreat",
         Some(&n_root),
-        json!({"reason": "done"}),
+        json!({"criterion_id":"switch methods","reason": "done"}),
         rev,
         "ret-r",
     )?["revision"]
@@ -3952,7 +3956,7 @@ fn round6_p1_e_p1_f_isolated_classification_and_immutable_reduction_review_ident
     rev = run(
         "begin",
         Some(&n_prem),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-prem",
     )?["revision"]
@@ -3974,7 +3978,7 @@ fn round6_p1_e_p1_f_isolated_classification_and_immutable_reduction_review_ident
             "kind": "proof",
             "obligation_id": prem_ob_id,
             "claim": prem_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_prem],
             "standard": "certificate"
         }),
@@ -4248,6 +4252,7 @@ fn round6_p1_h_native_completion_strict_evidence_and_study_symlink() -> TestResu
 fn round6_p1_i_privileged_harness_exec_trusted_identity() -> TestResult {
     let ws = tempdir()?;
     let att = ws.path().join("attack");
+    seed_study_blobs(&att)?;
     let contract = build_contract("n-hook", "reviewed");
     let _ = execute_search_command(
         &att,
@@ -5008,6 +5013,7 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
     let verifier_dir = verifier_td.path().join("verifier");
     let mut prob_rev = init_problem_with_openai_route(ws.path())?;
     let att = ws.path().join("attack");
+    seed_study_blobs(&att)?;
     // Root requires 'lean-kernel'; premise locally requires only 'reviewed'.
     let contract = build_contract("n-root", "lean-kernel");
     let root_claim = contract["original_claim"].clone();
@@ -5087,7 +5093,7 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
     rev = run(
         "begin",
         Some(&n_prem),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-prem",
     )?["revision"]
@@ -5110,7 +5116,7 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
             "kind": "proof",
             "obligation_id": prem_ob_id,
             "claim": prem_claim,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_prem],
             "standard": "reviewed"
         }),
@@ -5158,7 +5164,7 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
     rev = run(
         "retreat",
         Some(&n_prem),
-        json!({"reason": "next"}),
+        json!({"criterion_id":"switch methods","reason": "next"}),
         rev,
         "ret-prem",
     )?["revision"]
@@ -5236,7 +5242,7 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
     rev = run(
         "begin",
         Some(&n_root),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         rev,
         "beg-root",
     )?["revision"]
@@ -5259,7 +5265,7 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
             "obligation_id": "obligation-000001",
             "claim": root_claim,
             "formal_target": ft_root,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [ev_root],
             "standard": "lean-kernel",
             "dependency_ids": [acc_prem_id]
@@ -5645,5 +5651,23 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
         del_att_err.is_err(),
         "deliver-attempt must reject inherited lean-kernel violation: {del_att_err:?}"
     );
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
+    }
     Ok(())
 }

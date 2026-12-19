@@ -380,6 +380,7 @@ async fn problem_result_assignment_delivers_native_review_subject_to_live_provid
 
     // Build a real math-search tree with a checkpoint under this workspace.
     let attack_root = ws.path().join("attack");
+    seed_study_blobs(&attack_root)?;
     let claim = json!({
         "statement": "Every finite balanced graph satisfies B(n) <= n^2.",
         "quantifiers": ["forall n >= 1"],
@@ -442,9 +443,9 @@ async fn problem_result_assignment_delivers_native_review_subject_to_live_provid
                 "claim": claim,
                 "task": {"kind": "proof"},
                 "studies": {
-                    "problem": "a".repeat(64),
-                    "novelty": "b".repeat(64),
-                    "strategies": [{"method": "direct", "digest": "c".repeat(64)}]
+                    "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                    "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                    "strategies": [{"method": "direct", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
                 },
                 "limits": {"max_moves": 8, "max_runs": 4, "timeout_seconds": 60, "workers": 1},
                 "account": {"mode": "new", "historical_usage": "known"}
@@ -542,7 +543,7 @@ async fn problem_result_assignment_delivers_native_review_subject_to_live_provid
         &SearchCommandRequest {
             command: "begin",
             target: Some(&node_id),
-            spec: json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            spec: json!({"move": 1, "author_id": "author-1"}),
             workspace_root: Some(ws.path()),
             expected_revision: Some(rev),
             request_id: Some("m-begin"),
@@ -578,7 +579,7 @@ async fn problem_result_assignment_delivers_native_review_subject_to_live_provid
                 "kind": "proof",
                 "obligation_id": "obligation-000001",
                 "claim": claim,
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [ev_sha]
             }),
             workspace_root: Some(ws.path()),
@@ -968,6 +969,7 @@ async fn checkpoint_assignment_from_contract_a_cannot_authorize_identical_checkp
             "required_deliverables": ["proof.tex"],
             "resource_policy": {"max_total_moves": max_moves, "max_total_runs": 10, "max_workers": 2}
         });
+        seed_study_blobs(attack_root)?;
         let mut rev = execute_search_command(
             attack_root,
             &SearchCommandRequest {
@@ -1012,9 +1014,9 @@ async fn checkpoint_assignment_from_contract_a_cannot_authorize_identical_checkp
                     "claim": claim,
                     "task": {"kind": "proof"},
                     "studies": {
-                        "problem": "a".repeat(64),
-                        "novelty": "b".repeat(64),
-                        "strategies": [{"method": "direct", "digest": "c".repeat(64)}]
+                        "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+                        "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+                        "strategies": [{"method": "direct", "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
                     },
                     "limits": {"max_moves": 8, "max_runs": 4, "timeout_seconds": 60, "workers": 1},
                     "account": {"mode": "new", "historical_usage": "known"}
@@ -1163,7 +1165,7 @@ async fn checkpoint_assignment_from_contract_a_cannot_authorize_identical_checkp
             &SearchCommandRequest {
                 command: "begin",
                 target: Some(&node_id),
-                spec: json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+                spec: json!({"move": 1, "author_id": "author-1"}),
                 workspace_root: Some(ws_path),
                 expected_revision: Some(r),
                 request_id: Some("beg"),
@@ -1196,7 +1198,7 @@ async fn checkpoint_assignment_from_contract_a_cannot_authorize_identical_checkp
                     "kind": "proof",
                     "obligation_id": "obligation-000001",
                     "claim": claim_c,
-                    "origin": {"kind": "journal_move", "move": 1},
+                    "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                     "evidence_digests": [ev_sha]
                 }),
                 workspace_root: Some(ws_path),
@@ -1399,5 +1401,23 @@ async fn checkpoint_assignment_from_contract_a_cannot_authorize_identical_checkp
             .is_some_and(|e| e.to_string().contains("attestation_contract_mismatch")),
         "Contract A checkpoint assignment must be rejected on Contract B tree with attestation_contract_mismatch"
     );
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
+    }
     Ok(())
 }

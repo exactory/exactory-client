@@ -12242,9 +12242,30 @@ fn validate_move_plan(
 }
 
 pub fn add_journal_move(attack_root: &Path, slug: &str, move_obj: Value) -> CoreResult<Value> {
+    add_journal_move_with_problem_before(attack_root, slug, move_obj, None)
+}
+
+pub fn add_journal_move_with_problem_before(
+    attack_root: &Path,
+    slug: &str,
+    move_obj: Value,
+    problem_before: Option<&Path>,
+) -> CoreResult<Value> {
+    let tree = attack_root.join(".search/tree.json");
+    let managed = tree
+        .try_exists()
+        .map_err(|e| CoreError::format_io(&tree, e))?;
+    let _tree_lock = managed
+        .then(|| acquire_lock_file(&attack_root.join(".search/tree.lock")))
+        .transpose()?;
+    validate_slug(slug)?;
+    let dir = attack_root.join(slug);
+    // Hold both locks across validation, the durable intent and publication.
+    let _attack_lock = managed
+        .then(|| budget::lock_attack_directory(&dir))
+        .transpose()?;
     let check = check_problem(attack_root, slug)?;
     let prob_digest = check["problem_digest"].as_str().unwrap_or("").to_string();
-    let dir = attack_root.join(slug);
     let obj = require_obj(&move_obj, "journal move")?;
     let actual_keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
     let expected_keys: BTreeSet<&str> = JOURNAL_MOVE_KEYS.iter().copied().collect();
@@ -12360,9 +12381,19 @@ pub fn add_journal_move(attack_root: &Path, slug: &str, move_obj: Value) -> Core
     let mut rows = existing.clone();
     rows.push(stored_val.clone());
     let (after, _, _) = budget::read_local_budget(&dir, &rows, false, false)?;
-    budget::append_journal_row_preserving_prefix(&dir, &snapshot, &stored_val)?;
-    let mut response = stored_val;
-    response["budget"] = json!(after);
+    let mut response = stored_val.clone();
+    if managed {
+        response["move_receipt"] = controller_v3::managed_append(
+            attack_root,
+            slug,
+            &stored_val,
+            &snapshot,
+            problem_before,
+        )?;
+    } else {
+        budget::append_journal_row_preserving_prefix(&dir, &snapshot, &stored_val)?;
+    }
+    response["budget"] = after.with_slug(slug).to_public_json(slug);
     Ok(response)
 }
 
@@ -17411,6 +17442,13 @@ fn acceptance_satisfies_policy(acc: &Value, required_policy: &str) -> bool {
         .get("standard")
         .and_then(Value::as_str)
         .unwrap_or("reviewed");
+    if acc.get("verified_analytical_evidence").is_some() {
+        return analytical::analytical_policy_allows(
+            required_policy,
+            acc["outcome"].as_str().unwrap_or_default(),
+            standard,
+        );
+    }
     if !policy_allows(required_policy, classification, standard) {
         return false;
     }
@@ -17468,6 +17506,9 @@ fn is_acceptance_eligible_for_witness(
     acc: &Value,
     mode: WitnessEligibilityMode,
 ) -> CoreResult<bool> {
+    if state.max_policy_version >= 3 && controller_v3::standalone_acceptance(state, acc) {
+        return Ok(false);
+    }
     if acc.get("status").and_then(Value::as_str) != Some("accepted") {
         return Ok(false);
     }
@@ -19478,6 +19519,11 @@ fn compute_root_support_with_policy(
     state: &ControllerState,
     policy_version: u64,
 ) -> CoreResult<Option<&'static str>> {
+    if policy_version >= 3 && state.max_policy_version < 3 {
+        let mut projected = state.clone();
+        projected.max_policy_version = 3;
+        return compute_root_support_with_policy(&projected, 3);
+    }
     if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
         return Ok(compute_root_proof_witness_v2(state)?.map(|w| w.outcome));
     }
@@ -19740,6 +19786,7 @@ fn apply_operation(
     }
     let live_policy = policy_version >= SEARCH_EVENT_POLICY_VERSION_V3;
     if live_policy {
+        controller_v3::guard_transition(state, command)?;
         validate_no_reserved_external_spec_keys(spec, command)?;
     }
     if controller_v3::is_control(command) {
@@ -19754,28 +19801,14 @@ fn apply_operation(
         "run" if live_policy => {
             controller_v3::reserve_run(state, target, spec, admission.unwrap_or(&Value::Null))
         }
-        "adopt" if live_policy => {
-            controller_v3::apply_imports(state, spec, admission.unwrap_or(&Value::Null))
-        }
-        "amend-computation" | "amend-foundation" if live_policy => {
-            let id =
-                target.ok_or_else(|| CoreError::Usage(format!("{command} requires node_id")))?;
-            let node = controller_v3::execution_node(state, id)?;
-            if command == "amend-computation" {
-                computation::validate_and_apply_amend_computation(
-                    &node,
-                    spec,
-                    &node["admission"],
-                    &mut state.v3.computations,
-                )
-            } else {
-                computation::validate_and_apply_amend_foundation(
-                    &node,
-                    spec,
-                    &mut state.v3.foundations,
-                    &mut state.v3.selection,
-                )
-            }
+        "adopt" | "reassess" | "amend-computation" | "amend-foundation" if live_policy => {
+            controller_v3::apply_scientific(
+                state,
+                command,
+                target,
+                spec,
+                admission.unwrap_or(&Value::Null),
+            )
         }
         "interpret" if live_policy => {
             let (run_id, interpretation) = controller_v3::interpret(state, target, spec, None)?;
@@ -19784,9 +19817,6 @@ fn apply_operation(
                 .interpretations
                 .insert(run_id, interpretation.clone());
             Ok(interpretation)
-        }
-        "reassess" if live_policy => {
-            controller_v3::apply_reassess(state, spec, admission.unwrap_or(&Value::Null))
         }
         "init" => {
             // Verify document contract matches canonical initialization event spec (P1-E).
@@ -19837,6 +19867,17 @@ fn apply_operation(
             Ok(json!({"execution_status": "needs_replan"}))
         }
         "hook-stop" => {
+            if live_policy {
+                let result =
+                    controller_v3::stop_decision(state, admission.unwrap_or(&Value::Null), true)?;
+                if let Some(key) = controller_v3::stop_key(spec)? {
+                    state
+                        .v3
+                        .stops
+                        .insert(key, result["decision"]["kind"] == "continue");
+                }
+                return Ok(result);
+            }
             let is_stop_hook_active = spec
                 .get("stop_hook_active")
                 .and_then(Value::as_bool)
@@ -19903,6 +19944,9 @@ fn apply_operation(
             Ok(result)
         }
         "replan" => {
+            if live_policy {
+                controller_v3::replan(state, spec)?;
+            }
             let made_progress = spec
                 .get("made_progress")
                 .and_then(Value::as_bool)
@@ -19947,7 +19991,19 @@ fn apply_operation(
                     CoreError::Validation("side-interval max_moves must be in 1..=24".into())
                 })?;
             let info = json!({"target": target, "max_moves": max_moves});
-            state.side_interval = Some(info.clone());
+            let mut side = info.clone();
+            if let Some(node) = target.and_then(|id| state.nodes.get(id))
+                && let Some(account) = node["account_id"]
+                    .as_str()
+                    .and_then(|id| state.accounts.get(id))
+            {
+                let start = account["used_moves"].as_u64().unwrap_or_default();
+                side["account_id"] = node["account_id"].clone();
+                side["start_used_moves"] = json!(start);
+                side["end_used_moves"] = json!(start.saturating_add(max_moves));
+                side["remaining_moves"] = json!(max_moves);
+            }
+            state.side_interval = Some(side);
             Ok(info)
         }
         "set-aside" => {
@@ -19959,7 +20015,19 @@ fn apply_operation(
                 ));
             }
             let disp = json!({"kind": "result_set_aside", "target": target, "instruction": instr});
-            state.dispositions.push(disp.clone());
+            if target.is_some_and(|id| {
+                state
+                    .checkpoints
+                    .get(id)
+                    .is_some_and(|cp| cp["kind"] != "hypothesis")
+            }) && spec
+                .get("objective_id")
+                .is_none_or(|v| v == &state.objective_id)
+            {
+                state.dispositions.push(disp.clone());
+            } else {
+                state.v3.diagnostics.push(json!({"code":"ambiguous_historical_disposition","target":target,"sequence":state.revision+1}));
+            }
             Ok(disp)
         }
         "end-objective" => {
@@ -20031,33 +20099,44 @@ fn apply_operation(
                 ));
             }
 
-            let studies = require_obj(
-                obj.get("studies")
-                    .ok_or_else(|| CoreError::Validation("proposal missing 'studies'".into()))?,
-                "proposal.studies",
-            )?;
-            let _ = require_str(studies, "problem")?;
-            let _ = require_str(studies, "novelty")?;
-            let has_method_study = studies
-                .get("strategies")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .any(|s| s.get("method").and_then(Value::as_str) == Some(method))
-                });
-            if !has_method_study {
-                return Err(CoreError::Validation(format!(
-                    "proposal.studies.strategies must include method '{method}'"
-                )));
+            if live_policy {
+                let studies = require_obj(
+                    obj.get("studies").ok_or_else(|| {
+                        CoreError::Validation("proposal missing 'studies'".into())
+                    })?,
+                    "proposal.studies",
+                )?;
+                let _ = require_str(studies, "problem")?;
+                let _ = require_str(studies, "novelty")?;
+                let has_method_study = studies
+                    .get("strategies")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|s| s.get("method").and_then(Value::as_str) == Some(method))
+                    });
+                if !has_method_study {
+                    return Err(CoreError::Validation(format!(
+                        "proposal.studies.strategies must include method '{method}'"
+                    )));
+                }
             }
-
             // Deduplicate obligation by claim_identity.
-            let obligation_id = if let Some((existing_id, _)) =
-                state.obligations.iter().find(|(_, ob)| {
-                    ob.get("claim")
-                        .and_then(|c| compute_claim_identity(c).ok())
-                        .is_some_and(|d| d == cid)
-                }) {
+            let standalone = live_policy && category == "standalone";
+            if live_policy {
+                controller_v3::check_slug(state, slug)?;
+                reassessment::require(
+                    !standalone || spec["route"].is_null(),
+                    "standalone route is forbidden",
+                )?;
+            }
+            let obligation_id = if standalone {
+                String::new()
+            } else if let Some((existing_id, _)) = state.obligations.iter().find(|(_, ob)| {
+                ob.get("claim")
+                    .and_then(|c| compute_claim_identity(c).ok())
+                    .is_some_and(|d| d == cid)
+            }) {
                 existing_id.clone()
             } else {
                 let new_id = alloc_id(state, "obligation");
@@ -20179,7 +20258,21 @@ fn apply_operation(
             let mut rec = obj.clone();
             rec.insert("id".into(), Value::String(prop_id.clone()));
             rec.insert("category".into(), Value::String(category.into()));
-            rec.insert("obligation_id".into(), Value::String(obligation_id.clone()));
+            let obligation_id = if standalone {
+                rec.insert("standalone_claim_digest".into(), json!(cid));
+                Value::Null
+            } else {
+                json!(obligation_id)
+            };
+            rec.insert("obligation_id".into(), obligation_id.clone());
+            if live_policy {
+                let pins = controller_v3::study_pins(spec)?;
+                reassessment::require(
+                    admission.is_some_and(|a| a["studies"] == pins),
+                    "missing verified studies",
+                )?;
+                state.v3.studies.insert(prop_id.clone(), pins);
+            }
             rec.insert("status".into(), Value::String("proposed".into()));
             state.v3.proposals.insert(prop_id.clone(), spec.clone());
             state.proposals.insert(prop_id.clone(), Value::Object(rec));
@@ -20582,12 +20675,24 @@ fn apply_operation(
             if hist == "unknown" {
                 state.historical_usage = "unknown".into();
             }
-            let account_id = alloc_id(state, "account");
-            state.accounts.insert(
+            let account_id = if live_policy {
+                controller_v3::check_slug(state, prop_slug)?;
+                let pins = controller_v3::study_pins(&prop)?;
+                reassessment::require(
+                    admission.is_some_and(|a| a["studies"] == pins),
+                    "missing admitted study identities",
+                )?;
+                state.v3.studies.insert(prop_id.into(), pins);
+                controller_v3::admit_account(state, &prop, mode, &approval_review_ids)?
+            } else {
+                let account_id = alloc_id(state, "account");
+                state.accounts.insert(
                 account_id.clone(),
                 json!({"id": account_id, "mode": mode, "limits": prop["limits"], "used_moves": 0, "used_runs": 0}),
             );
 
+                account_id
+            };
             let workers = prop["limits"]["workers"].as_u64().unwrap_or(1);
             let timeout = prop["limits"]["timeout_seconds"].as_u64().unwrap_or(0);
             state.max_admitted_workers = state.max_admitted_workers.max(workers);
@@ -20623,6 +20728,10 @@ fn apply_operation(
                         node_obj.insert("opened_after_move".into(), json!(offset));
                     }
                 }
+            }
+            if live_policy && category == "standalone" {
+                node["obligation_id"] = Value::Null;
+                node["standalone_claim_digest"] = json!(compute_claim_identity(&prop["claim"])?);
             }
             state.nodes.insert(node_id.clone(), node);
             if let Some(pm) = state
@@ -20709,7 +20818,8 @@ fn apply_operation(
             }
             let mut result =
                 json!({"move_id": format!("move-{node_id}-{move_num}"), "node_id": node_id});
-            if live_policy && controller_v3::is_planned_begin(spec) {
+            if live_policy {
+                reassessment::require(runs_used == 0, "begin cannot charge runs")?;
                 let reservation = admission
                     .ok_or_else(|| CoreError::Validation("missing move reservation".into()))?;
                 controller_v3::reserve_move(state, node_id, move_num, spec, reservation)?;
@@ -20734,7 +20844,9 @@ fn apply_operation(
                     arr.push(Value::String(a));
                 }
             }
-            state.used_moves = next_used_moves;
+            if !live_policy {
+                state.used_moves = next_used_moves;
+            }
             state.used_runs = next_used_runs;
             state.execution_status = "running".into();
             Ok(result)
@@ -20743,16 +20855,26 @@ fn apply_operation(
             let node_id = target.ok_or_else(|| {
                 CoreError::Usage("retreat requires positional node_id target".into())
             })?;
+            if live_policy {
+                controller_v3::retreat(state, node_id, spec)?;
+            }
             let node = state
                 .nodes
                 .get_mut(node_id)
                 .and_then(Value::as_object_mut)
                 .ok_or_else(|| CoreError::Validation(format!("unknown node '{node_id}'")))?;
             node.insert("status".into(), Value::String("retreated".into()));
-            let entry = json!({
+            let mut entry = json!({
                 "node_id": node_id,
                 "reason": spec.get("reason").and_then(Value::as_str).unwrap_or("retreated"),
             });
+            if live_policy {
+                for key in ["criterion_id", "criterion"] {
+                    if let Some(value) = spec.get(key) {
+                        entry[key] = value.clone();
+                    }
+                }
+            }
             state.retreats.push(entry.clone());
             if !matches!(state.execution_status.as_str(), "paused" | "ended") {
                 state.execution_status = "needs_replan".into();
@@ -20768,6 +20890,12 @@ fn apply_operation(
                 "origin",
             )?;
             let origin_kind = require_enum(origin, "kind", &["journal_move", "external_result"])?;
+            if live_policy {
+                reassessment::require(origin["kind"] == origin_kind, "noncanonical origin.kind")?;
+                if origin_kind == "journal_move" {
+                    controller_v3::verify_origin(state, target, &spec["origin"])?;
+                }
+            }
             let (ev_artifacts, analytical_refs, ev_digests) =
                 if policy_version >= SEARCH_EVENT_POLICY_VERSION_V3 {
                     use analytical::CheckpointEvidence;
@@ -20792,11 +20920,26 @@ fn apply_operation(
                     "non-hypothesis checkpoint requires non-empty evidence_digests".into(),
                 ));
             }
-            let ob_id = require_str(obj, "obligation_id")?;
-            let obligation = state
-                .obligations
-                .get(ob_id)
-                .ok_or_else(|| CoreError::Validation(format!("unknown obligation '{ob_id}'")))?;
+            let standalone = target
+                .and_then(|id| state.nodes.get(id))
+                .filter(|n| live_policy && n["category"] == "standalone");
+            let (ob_id, obligation) = if let Some(owner) = standalone {
+                reassessment::require(
+                    spec["obligation_id"].is_null()
+                        && kind != "reduction"
+                        && spec["route_id"].is_null(),
+                    "standalone checkpoints cannot target obligations or routes",
+                )?;
+                ("", owner)
+            } else {
+                let id = require_str(obj, "obligation_id")?;
+                (
+                    id,
+                    state.obligations.get(id).ok_or_else(|| {
+                        CoreError::Validation(format!("unknown obligation '{id}'"))
+                    })?,
+                )
+            };
             let ckpt_claim = obj
                 .get("claim")
                 .cloned()
@@ -20990,7 +21133,8 @@ fn apply_operation(
                         None => default_standard,
                     };
                     let mut cand_deps = parse_strict_dependency_ids(obj, "checkpoint")?;
-                    let ckpt_assumptions = resolve_obligation_assumption_ids(state, ob_id)?;
+                    let ckpt_assumptions =
+                        extract_claim_assumption_ids(&obligation["claim"], "checkpoint")?;
                     for did in &cand_deps {
                         let dep = state.acceptances.get(did).ok_or_else(|| {
                             CoreError::Validation(format!(
@@ -21092,7 +21236,7 @@ fn apply_operation(
             let mut rec = json!({
                 "id": ckpt_id,
                 "node_id": target,
-                "obligation_id": ob_id,
+                "obligation_id": if ob_id.is_empty(){Value::Null}else{json!(ob_id)},
                 "kind": kind,
                 "claim": ckpt_claim,
                 "verification_status": "pending",
@@ -21130,12 +21274,18 @@ fn apply_operation(
                     .as_str()
                     .and_then(|id| state.checkpoints.get(id))
                     .ok_or_else(|| CoreError::Validation("unknown superseded checkpoint".into()))?;
-                if ["node_id", "kind", "obligation_id", "origin", "route_id"]
+                let legacy = prior["result_candidate"].is_null();
+                if ["node_id", "kind", "obligation_id"]
                     .iter()
                     .any(|key| prior[*key] != rec[*key])
-                    || prior["result_candidate"]["claim_identity"]
-                        != rec["result_candidate"]["claim_identity"]
-                    || prior["result_candidate"]["outcome"] != rec["result_candidate"]["outcome"]
+                    || prior["claim"] != rec["claim"]
+                    || (!legacy
+                        && (prior["origin"] != rec["origin"]
+                            || prior["route_id"] != rec["route_id"]
+                            || prior["result_candidate"]["claim_identity"]
+                                != rec["result_candidate"]["claim_identity"]
+                            || prior["result_candidate"]["outcome"]
+                                != rec["result_candidate"]["outcome"]))
                 {
                     return Err(CoreError::Validation(
                         "superseded checkpoint subject mismatch".into(),
@@ -21200,15 +21350,21 @@ fn apply_operation(
             }
             let classification = require_enum(obj, "classification", ACCEPTANCE_CLASSIFICATIONS)?;
             let standard = require_enum(obj, "standard", POLICIES)?;
-            let ob_id = ckpt
-                .get("obligation_id")
-                .and_then(Value::as_str)
-                .unwrap_or("obligation-000001");
-            let obligation = state.obligations.get(ob_id).ok_or_else(|| {
-                CoreError::Validation(format!(
-                    "unknown obligation '{ob_id}' referenced by checkpoint '{ckpt_id}'"
-                ))
-            })?;
+            let standalone = controller_v3::standalone_owner(state, &ckpt).filter(|_| live_policy);
+            let ob_id = ckpt["obligation_id"]
+                .as_str()
+                .unwrap_or(if standalone.is_some() {
+                    ""
+                } else {
+                    "obligation-000001"
+                });
+            let obligation = standalone
+                .or_else(|| state.obligations.get(ob_id))
+                .ok_or_else(|| CoreError::Validation("unknown checkpoint obligation".into()))?;
+            reassessment::require(
+                standalone.is_none() || outcome != "reduction",
+                "standalone reduction forbidden",
+            )?;
             let req_policy = obligation["claim"]
                 .get("proof_policy")
                 .and_then(Value::as_str)
@@ -21290,7 +21446,8 @@ fn apply_operation(
                 }
                 if let Some(spec_ft) = obj.get("formal_target").filter(|v| !v.is_null()) {
                     let ob_stmt = obligation["claim"].get("statement").and_then(Value::as_str);
-                    let ob_assumps = resolve_obligation_assumption_ids(state, ob_id)?;
+                    let ob_assumps =
+                        extract_claim_assumption_ids(&obligation["claim"], "acceptance")?;
                     let expected_route_premises_opt = if outcome == "reduction" {
                         let rid = ckpt
                             .get("route_id")
@@ -21345,7 +21502,8 @@ fn apply_operation(
                 None
             };
             let effective_dep_policy = select_stricter_proof_policy(req_policy, standard);
-            let consumer_assumptions = resolve_obligation_assumption_ids(state, ob_id)?;
+            let consumer_assumptions =
+                extract_claim_assumption_ids(&obligation["claim"], "acceptance")?;
             for did in &dep_ids {
                 let dep = state.acceptances.get(did).ok_or_else(|| {
                     CoreError::Validation(format!("unknown dependency acceptance '{did}'"))
@@ -21507,7 +21665,7 @@ fn apply_operation(
                 "schema_version": 2,
                 "id": acc_id,
                 "checkpoint_id": ckpt_id,
-                "obligation_id": ob_id,
+                "obligation_id": if ob_id.is_empty(){Value::Null}else{json!(ob_id)},
                 "outcome": outcome,
                 "classification": classification,
                 "standard": standard,
@@ -21530,6 +21688,8 @@ fn apply_operation(
             }
             if policy_version >= SEARCH_EVENT_POLICY_VERSION_V3 {
                 validate_analytical_binding(state, &ckpt, &rec, Some(spec))?;
+            }
+            {
                 for disposition in &mut state.dispositions {
                     if disposition["kind"] == "result_set_aside"
                         && disposition["target"] == ckpt_id
@@ -21614,10 +21774,7 @@ fn apply_operation(
             let facts = admission
                 .ok_or_else(|| CoreError::Validation("missing refresh observations".into()))?;
             let observations = require_obj(&facts["observations"], "refresh observations")?;
-            if !ids
-                .iter()
-                .copied()
-                .eq(observations.keys().map(String::as_str))
+            if !observations.keys().all(|key| ids.contains(key.as_str()))
                 || facts["finished_nodes"].as_array().is_none_or(|rows| {
                     rows.iter()
                         .any(|row| row["node_id"].as_str().is_none_or(|id| !ids.contains(id)))
@@ -21628,6 +21785,7 @@ fn apply_operation(
                 ));
             }
             for (id, local) in observations {
+                state.v3.refresh.insert(id.clone(), local.clone());
                 if let Some(node) = state.nodes.get_mut(id) {
                     node["cashout_action"] = local["cashout_action"].clone();
                     node["journal_sha256"] = local["journal_sha256"].clone();
@@ -21668,6 +21826,9 @@ fn apply_operation(
             }))
         }
         "complete" => {
+            if live_policy {
+                controller_v3::require_completion(state)?;
+            }
             if state.focus != "focused" {
                 return Err(CoreError::Validation(
                     "focus_required: objective session must be focused before completion".into(),
@@ -22067,6 +22228,9 @@ fn apply_operation(
             } else {
                 let mut result =
                     json!({"command":"reconcile","ok":true,"reconciled_nodes":reconciled_nodes});
+                if live_policy && let Some(a) = admission {
+                    controller_v3::apply_move_recovery(state, a, &mut result)?;
+                }
                 if !receipts.is_empty() {
                     result["run_receipts"] = json!(receipts);
                 }
@@ -22306,13 +22470,7 @@ fn replay_tree_document(
             doc.schema_version
         )));
     }
-    if doc.contract["original_claim"]["quantifiers"].is_string()
-        && computation::decode_historical_python_tree(&json!(doc))?.is_some()
-    {
-        return Err(CoreError::Validation(
-            "recovery_required: historical Python journals are read-only".into(),
-        ));
-    }
+    let historical = doc.contract["original_claim"]["quantifiers"].is_string();
     // Existing persisted journals MUST begin with a unique `init` event (P1-4).
     if !allow_empty_uninitialized {
         if doc.events.is_empty() {
@@ -22327,10 +22485,37 @@ fn replay_tree_document(
             ));
         }
     }
-    let mut state = new_initial_state(&doc.objective_id, &doc.contract)?;
     let mut seen_requests = BTreeSet::new();
+    let mut state = if historical {
+        let mut prefix = doc.clone();
+        let len = doc
+            .events
+            .iter()
+            .take_while(|ev| ev.payload.get("policy_version").is_none())
+            .count();
+        prefix.events.truncate(len);
+        for ev in &doc.events[..len] {
+            seen_requests.insert(&ev.request_id);
+        }
+        let history = computation::decode_historical_python_tree(&json!(prefix))?
+            .ok_or_else(|| CoreError::Validation("invalid historical prefix".into()))?;
+        let mut contract = doc.contract.clone();
+        contract["original_claim"]["quantifiers"] =
+            json!([doc.contract["original_claim"]["quantifiers"]]);
+        let mut initial = new_initial_state(&doc.objective_id, &contract)?;
+        initial.contract = doc.contract.clone();
+        initial.contract_digest = history.contract_digest.clone();
+        initial.revision = history.revision;
+        initial.used_moves = history.used_moves;
+        initial.used_runs = history.used_runs;
+        initial.v3.history = Some(json!(history));
+        initial
+    } else {
+        new_initial_state(&doc.objective_id, &doc.contract)?
+    };
+    let skip = state.revision as usize;
     let mut max_seen_policy: u64 = 0;
-    for (idx, ev) in doc.events.iter().enumerate() {
+    for (idx, ev) in doc.events.iter().enumerate().skip(skip) {
         let expected_seq = (idx + 1) as u64;
         if ev.sequence != expected_seq {
             return Err(CoreError::Validation(format!(
@@ -22461,6 +22646,18 @@ fn replay_tree_document(
             None
         };
 
+        if let Some(rows) = ev.payload.get("failure_observations") {
+            let failures = BTreeMap::<String, reassessment::FailureObservation>::deserialize(rows)
+                .map_err(|e| CoreError::Json(e.to_string()))?;
+            for (id, obs) in failures {
+                reassessment::require(
+                    obs.failure_seq == ev.sequence
+                        && obs.failure.revision == ev.sequence
+                        && state.v3.failures.insert(id, obs).is_none(),
+                    "failure observation sequence mismatch",
+                )?;
+            }
+        }
         let recomputed_result =
             apply_operation(&mut state, cmd, target, spec, admission, policy_version)?;
         if let (Some(pkt_sha), Some(rev_id)) = (
@@ -22498,6 +22695,29 @@ fn replay_tree_document(
             }
         }
         validate_replayed_event_result(ev, cmd, policy_version, &state, &recomputed_result)?;
+        for (key, kind) in [
+            ("checkpoint_id", "checkpoint"),
+            ("acceptance_id", "acceptance"),
+        ] {
+            if let Some(id) = recomputed_result[key].as_str() {
+                state
+                    .v3
+                    .ordinals
+                    .entry(format!("{kind}:{id}"))
+                    .or_insert(ev.sequence);
+            }
+        }
+        if cmd == "retreat" {
+            state
+                .v3
+                .ordinals
+                .insert(format!("retreat:{}", state.retreats.len()), ev.sequence);
+        }
+        if cmd == "interpret"
+            && let Some(id) = target
+        {
+            state.v3.ordinals.insert(format!("run:{id}"), ev.sequence);
+        }
         state.revision = ev.sequence;
     }
     Ok(state)
@@ -23870,9 +24090,19 @@ fn render_search_views(
     for plan in &views.plans {
         lineage::publish_node_lineage_plan(plan)?;
     }
+    let render = |dir: &Path| {
+        let mut markdown = views.markdown.clone();
+        for plan in &views.plans {
+            let path = plan.generated_rel_path();
+            let link = lineage::compute_relative_markdown_link(dir, &attack_root.join(path));
+            markdown =
+                markdown.replace(&format!("[Lineage]({path})"), &format!("[Lineage]({link})"));
+        }
+        markdown
+    };
     write_atomic_bytes(
         &attack_root.join("SEARCH_TREE.md"),
-        views.markdown.as_bytes(),
+        render(attack_root).as_bytes(),
         false,
     )?;
     if attack_root.file_name().and_then(|n| n.to_str()) != Some("deliveries") {
@@ -23880,7 +24110,7 @@ fn render_search_views(
         fs::create_dir_all(&out_dir).map_err(|e| CoreError::format_io(&out_dir, e))?;
         write_atomic_bytes(
             &out_dir.join("SUMMARY.md"),
-            views.markdown.as_bytes(),
+            render(&out_dir).as_bytes(),
             false,
         )?;
     }
@@ -24354,9 +24584,23 @@ fn resolve_analytical_owner<'a>(
     let obligation = checkpoint["obligation_id"]
         .as_str()
         .and_then(|id| state.obligations.get(id))
+        .or_else(|| controller_v3::standalone_owner(state, checkpoint))
         .ok_or_else(|| CoreError::Validation("unknown analytical obligation".into()))?;
     let identity = compute_claim_identity(&checkpoint["claim"])?;
     let candidate = &checkpoint["result_candidate"];
+    if checkpoint["kind"] != "hypothesis"
+        && !analytical::analytical_policy_allows(
+            obligation["claim"]["proof_policy"]
+                .as_str()
+                .unwrap_or("reviewed"),
+            candidate["outcome"].as_str().unwrap_or_default(),
+            candidate["standard"].as_str().unwrap_or_default(),
+        )
+    {
+        return Err(CoreError::Validation(
+            "analytical result does not meet proof policy".into(),
+        ));
+    }
     if checkpoint["obligation_id"] != owner["obligation_id"]
         || identity != compute_claim_identity(&owner["claim"])?
         || identity != compute_claim_identity(&obligation["claim"])?
@@ -24509,13 +24753,24 @@ fn verify_acceptance_live_step_evidence(
     let ckpt_ref = ckpt_opt.unwrap_or(&fallback_ckpt);
     if let Some(receipt) = acc.get("verified_analytical_evidence") {
         validate_analytical_binding(state, ckpt_ref, acc, None)?;
-        let policy = resolve_obligation_policy(
-            state,
-            ckpt_ref["obligation_id"].as_str().unwrap_or_default(),
-        );
-        if policy != "reviewed" || required_policy_override.is_some_and(|p| p != "reviewed") {
+        let policy = controller_v3::standalone_owner(state, ckpt_ref)
+            .and_then(|node| node["claim"]["proof_policy"].as_str())
+            .unwrap_or_else(|| {
+                resolve_obligation_policy(
+                    state,
+                    ckpt_ref["obligation_id"].as_str().unwrap_or_default(),
+                )
+            });
+        let allowed = |p: &str| {
+            analytical::analytical_policy_allows(
+                p,
+                acc["outcome"].as_str().unwrap_or_default(),
+                acc["standard"].as_str().unwrap_or_default(),
+            )
+        };
+        if !allowed(policy) || required_policy_override.is_some_and(|p| !allowed(p)) {
             return Err(CoreError::Validation(
-                "analytical evidence requires reviewed policy".into(),
+                "analytical evidence does not satisfy the applicable policy".into(),
             ));
         }
         let mut located = ckpt_ref.clone();
@@ -28188,9 +28443,8 @@ fn prepare_accept_admission(
         .get("obligation_id")
         .and_then(Value::as_str)
         .unwrap_or("obligation-000001");
-    let req_policy = state
-        .obligations
-        .get(ob_id)
+    let req_policy = controller_v3::standalone_owner(state, ckpt)
+        .or_else(|| state.obligations.get(ob_id))
         .and_then(|ob| ob.pointer("/claim/proof_policy"))
         .and_then(Value::as_str)
         .unwrap_or("reviewed");
@@ -28865,10 +29119,22 @@ fn prepare_admit_admission(
 fn prepare_reconcile_admission(
     attack_root: &Path,
     state: &ControllerState,
+    check: bool,
 ) -> CoreResult<Option<Value>> {
     let mut admission = prepare_selected_reconciliation(attack_root, state, None)?;
+    if let Some(intent) = &state.v3.intent
+        && let Some(a) = &mut admission
+    {
+        controller_v3::recover_move(attack_root, state, intent, check)?;
+        a["move_receipt"] = intent.clone();
+    }
     let mut receipts = Vec::new();
     for pending in state.v3.runs.values().filter(|r| r["status"] != "terminal") {
+        if controller_v3::live_run(attack_root, reassessment::read_text(&pending["run_id"])?)? {
+            return Err(CoreError::Validation(
+                "pending_run: launch still owned".into(),
+            ));
+        }
         let receipt = controller_v3::recover_run(attack_root, pending)?;
         if receipt["status"] == "terminal" {
             controller_v3::audit_run(attack_root, state, &receipt)?;
@@ -29022,6 +29288,7 @@ pub fn execute_search_command_in_verifier_dir(
     request: &SearchCommandRequest<'_>,
     verifier_dir: Option<&Path>,
 ) -> CoreResult<Value> {
+    validate_search_request(request)?;
     let is_isolated_same_family_review = request.command == "review"
         && request
             .spec
@@ -29035,7 +29302,17 @@ pub fn execute_search_command_in_verifier_dir(
         && matches!(request.command, "review" | "accept" | "complete" | "audit");
     let needs_store_snapshot = matches!(
         request.command,
-        "review" | "accept" | "complete" | "audit" | "status" | "render"
+        "review"
+            | "accept"
+            | "complete"
+            | "audit"
+            | "status"
+            | "render"
+            | "reassess"
+            | "adopt"
+            | "amend-foundation"
+            | "amend-computation"
+            | "run"
     );
     let parent_store = if needs_store_snapshot {
         resolve_authoritative_research_store_root(attack_root, request, needs_parent_resolver)?
@@ -29048,7 +29325,7 @@ pub fn execute_search_command_in_verifier_dir(
         .as_ref()
         .map(ResearchStore::load_snapshot)
         .transpose()?;
-    let resolver = if needs_parent_resolver {
+    let resolver = if needs_parent_resolver || requires_revision(request.command) {
         match (parent_store.as_ref(), pinned_parent_snap.as_ref()) {
             (Some(store), Some(snap)) => Some(WorkspaceAttestationResolver::with_pinned_snapshot(
                 store, snap,
@@ -29086,7 +29363,7 @@ fn build_search_command_descriptors() -> Vec<Value> {
             "command": name,
             "mutating": mutating,
             "requires_request_id": mutating,
-            "expected_revision": if mutating { "optional (checked when provided)" } else { "ignored" },
+            "expected_revision": if requires_revision(name) {"required"} else if mutating { "optional (checked when provided)" } else { "ignored" },
             "supports_check": supports_check,
             "positional_target": target,
             "required_spec_fields": required_spec,
@@ -29153,7 +29430,7 @@ fn build_search_command_descriptors() -> Vec<Value> {
             true,
             false,
             None,
-            &["mappings", "inputs"],
+            &["mappings and inputs, or historical_migration"],
             &[],
             "Import reviewed historical observations without execution credit.",
         ),
@@ -29163,8 +29440,8 @@ fn build_search_command_descriptors() -> Vec<Value> {
             false,
             None,
             &[],
-            &["stop_hook_active"],
-            "Record the stop decision for the current objective.",
+            &["stop_hook_active", "delivery_id", "session_id", "turn_id"],
+            "Record a Stop delivery. A repeated delivery ID or session and turn pair returns the current decision without spending another continuation.",
         ),
         entry(
             "init",
@@ -29197,7 +29474,7 @@ fn build_search_command_descriptors() -> Vec<Value> {
                 "slug",
                 "claim",
                 "limits ({max_moves: 1..=24, max_runs >= 1, timeout_seconds >= 1, workers})",
-                "studies ({problem, novelty, strategies})",
+                "studies ({problem, novelty, strategies: [{method, digest}]}, SHA-256 of nonempty study files)",
             ],
             &[
                 "task",
@@ -29208,9 +29485,14 @@ fn build_search_command_descriptors() -> Vec<Value> {
                 "route ({conclusion, premises})",
                 "native_parent",
                 "logical_parent",
-                "account ({mode, historical_usage})",
+                "account ({mode, account_id, basis_checkpoint_id, basis_checkpoint_digest, historical_usage, historical_moves, historical_runs})",
+                "equivalent_node_ids",
+                "logical_predecessors",
+                "foundation",
+                "inputs",
+                "retreat_criteria",
             ],
-            "Pass a flat Proposal JSON object (not wrapped in {proposal, inputs}). Use 'slug' (not 'attack_slug') and 'logical_parent'. --check returns check_unsupported.",
+            "Pass a flat Proposal with slug and optional logical_parent. Include inputs for study files outside the attack study directory. Finite tasks require computation and contribution. This command rejects --check.",
         ),
         entry(
             "review",
@@ -29248,7 +29530,7 @@ fn build_search_command_descriptors() -> Vec<Value> {
             Some("node_id"),
             &[],
             &[
-                "runs_used",
+                "purpose",
                 "author_id",
                 "move",
                 "strategy",
@@ -29362,6 +29644,11 @@ fn build_search_command_descriptors() -> Vec<Value> {
             &[],
             &[
                 "made_progress",
+                "reason",
+                "route_orders",
+                "obligation_orders",
+                "accepted_progress_ids",
+                "deferred_node_ids",
                 "literature_pivot_check ({status: skipped|executed, reason?|trigger?, external_queries?, local_extracts?, citations?, summary?, note_path?})",
             ],
             "Records a replanning step. Optionally attaches a bounded phase-pivot literature check (skipped for same-regime continuation, or executed with at most 4 external_queries, 2 local_extracts, 16 citations, and a summary <= 400 words / 2400 bytes).",
@@ -29411,8 +29698,8 @@ fn build_search_command_descriptors() -> Vec<Value> {
             true,
             Some("node_id"),
             &[],
-            &["reason"],
-            "Retreats from an active node.",
+            &["criterion_id", "criterion", "reason"],
+            "Retreat an admitted, active, waiting or result-ready node after a declared criterion fires or exhaustion or obstruction is verified.",
         ),
         entry(
             "invalidate",
@@ -29430,7 +29717,7 @@ fn build_search_command_descriptors() -> Vec<Value> {
             None,
             &["node_ids"],
             &[],
-            "Reconcile selected managed nodes with local files.",
+            "Record changed local observations for the selected admitted nodes after pending recovery is complete.",
         ),
         entry(
             "handoff",
@@ -29487,8 +29774,11 @@ fn build_search_command_descriptors() -> Vec<Value> {
             true,
             false,
             None,
-            &["workspace"],
-            &["authoring_provenance"],
+            &[],
+            &[
+                "workspace (required without --workspace-root)",
+                "authoring_provenance",
+            ],
             "Delivers attempt and acceptance links to the research store workspace.",
         ),
         entry(
@@ -29496,11 +29786,19 @@ fn build_search_command_descriptors() -> Vec<Value> {
             true,
             false,
             None,
-            &["workspace"],
             &[],
+            &["workspace (required without --workspace-root)"],
             "Delivers closure summary to the research store workspace.",
         ),
-        entry("status", false, false, None, &[], &[], "Read-only summary."),
+        entry(
+            "status",
+            false,
+            false,
+            None,
+            &[],
+            &["workspace"],
+            "Read-only summary.",
+        ),
         entry(
             "guard-status",
             false,
@@ -29550,7 +29848,7 @@ fn build_search_command_descriptors() -> Vec<Value> {
             false,
             None,
             &[],
-            &[],
+            &["workspace"],
             "Read-only tree audit (ignores --request-id and --expected-revision).",
         ),
     ]
@@ -29560,6 +29858,79 @@ fn search_descriptor(name: &str) -> CoreResult<&'static Value> {
     search_command_descriptors().iter().find(|item|item["command"]==name).ok_or_else(|| {
         CoreError::Usage(format!("unknown search controller command '{name}' (run search help for the supported command list)"))
     })
+}
+
+fn requires_revision(command: &str) -> bool {
+    matches!(
+        command,
+        "reassess"
+            | "run"
+            | "amend-computation"
+            | "amend-foundation"
+            | "adopt"
+            | "interpret"
+            | "refresh"
+    )
+}
+
+pub fn validate_search_arguments(
+    command: &str,
+    target: Option<&str>,
+    has_spec: bool,
+    check: bool,
+    revision: Option<u64>,
+    request_id: Option<&str>,
+) -> CoreResult<()> {
+    let descriptor = if command == "help" {
+        &Value::Null
+    } else {
+        search_descriptor(command)?
+    };
+    if check && descriptor["supports_check"] != true {
+        return Err(CoreError::Validation(format!(
+            "check_unsupported: --check is not supported on search {command}"
+        )));
+    }
+    let positional = descriptor["positional_target"].as_str();
+    if command != "help"
+        && (target.is_some() && positional.is_none()
+            || target.is_none() && positional.is_some_and(|p| !p.contains("optional"))
+            || target.is_some_and(|s| s.trim().is_empty()))
+    {
+        return Err(CoreError::Usage(format!(
+            "invalid target for search {command}, expected {}",
+            positional.unwrap_or("no target")
+        )));
+    }
+    let fields = |name: &str| descriptor[name].as_array().is_some_and(|a| !a.is_empty());
+    if has_spec
+        && (!fields("required_spec_fields") && !fields("optional_spec_fields")
+            || command == "review-packet" && target.is_some())
+        || !has_spec && fields("required_spec_fields")
+    {
+        return Err(CoreError::Usage(format!(
+            "invalid --spec presence for search {command}"
+        )));
+    }
+    if requires_revision(command)
+        && (revision.is_none() || request_id.is_none_or(|id| id.trim().is_empty()))
+    {
+        return Err(CoreError::Usage(format!(
+            "search {command} requires --expected-revision and --request-id"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_search_request(r: &SearchCommandRequest<'_>) -> CoreResult<()> {
+    validate_search_arguments(
+        r.command,
+        r.target,
+        r.spec != json!({}) && !r.spec.is_null(),
+        r.is_check,
+        r.expected_revision,
+        r.request_id,
+    )
 }
 
 pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value> {
@@ -29691,11 +30062,22 @@ fn execute_search_command_internal(
 ) -> CoreResult<Value> {
     let search_dir = attack_root.join(".search");
     let tree_path = search_dir.join("tree.json");
+    validate_search_request(request)?;
     let effective_ws_root = resolve_effective_workspace_root(attack_root, request.workspace_root);
     let loaded_fallback_snap = if preloaded_store_snap.is_none()
         && matches!(
             request.command,
-            "review" | "accept" | "complete" | "audit" | "status" | "render"
+            "review"
+                | "accept"
+                | "complete"
+                | "audit"
+                | "status"
+                | "render"
+                | "reassess"
+                | "adopt"
+                | "amend-foundation"
+                | "amend-computation"
+                | "run"
         ) {
         resolve_authoritative_research_store_root(attack_root, request, false)?
             .map(|root| ResearchStore::open(&root, false)?.load_snapshot())
@@ -29718,7 +30100,16 @@ fn execute_search_command_internal(
     let read_only = descriptor["mutating"] == false;
     if read_only {
         let raw = read_strict_json_file(&tree_path)?;
-        if let Some(history) = computation::decode_historical_python_tree(&raw)? {
+        if request.command != "review-packet"
+            && raw["events"].as_array().is_some_and(|rows| {
+                rows.iter().all(|ev| {
+                    ev.get("payload")
+                        .and_then(|p| p.get("policy_version"))
+                        .is_none()
+                })
+            })
+            && let Some(history) = computation::decode_historical_python_tree(&raw)?
+        {
             return controller_v3::read_python_projection(history, request.command);
         }
         let doc: TreeDocument = serde_json::from_value(raw)
@@ -29735,7 +30126,7 @@ fn execute_search_command_internal(
                 Ok(json!({
                     "pending_checkpoint_ids":controller_v3::pending_results(&state),"next":next,"local":observations["local"],
                     "accounts":state.accounts,"side_interval":state.side_interval,"dispositions":state.dispositions,
-                    "move_reservations":state.v3.moves,
+                    "move_reservations":state.v3.moves,"reserved_moves":state.v3.pending.len(),"move_receipts":state.v3.receipts,"historical_usage":state.historical_usage,"diagnostics":state.v3.diagnostics,"native_eligibility":observations["eligibility"],
                     "strategies_reassessed":state.v3.assessments,"runs":state.v3.runs,"run_interpretations":state.v3.interpretations,
                     "imports":state.v3.imports,"foundation_selections":state.v3.selection,"computation_amendments":state.v3.computations,"foundation_amendments":state.v3.foundations,
                     "objective_id": state.objective_id,
@@ -29779,8 +30170,9 @@ fn execute_search_command_internal(
                         "prospective review-packet requires a spec alone".into(),
                     ));
                 }
-                reassessment::build_prospective_review_packet(
-                    &request.spec,
+                reassessment::build_prospective_review_packet_at(
+                    attack_root,
+                    &controller_v3::unsigned_spec(&request.spec),
                     &controller_v3::strategy_context(attack_root, &state)?,
                 )
             }
@@ -29877,9 +30269,15 @@ fn execute_search_command_internal(
         }
         let admission = match request.command {
             "handoff" => prepare_handoff_admission(&effective_ws_root, &request.spec)?,
-            "reconcile" => prepare_reconcile_admission(attack_root, &state)?,
+            "reconcile" => prepare_reconcile_admission(attack_root, &state, request.is_check)?,
             _ => None,
         };
+        if request.command == "retreat" {
+            state
+                .v3
+                .failures
+                .extend(controller_v3::new_failures(attack_root, &state)?);
+        }
         if request.command == "interpret" {
             controller_v3::interpret(&state, request.target, &request.spec, Some(attack_root))?;
         }
@@ -29995,6 +30393,14 @@ fn execute_search_command_internal(
                 == Some(spec_digest.as_str())
             && delivery_ws_matches;
         if same {
+            if request.command == "hook-stop" {
+                return controller_v3::retry_stop(
+                    attack_root,
+                    &state,
+                    req_id,
+                    existing_ev.payload["result"]["decision"]["kind"] == "continue",
+                );
+            }
             if request.command == "run" {
                 let run_id = &existing_ev.payload["result"]["run_id"];
                 for event in doc.events.iter().skip(existing_ev.sequence as usize).rev() {
@@ -30110,6 +30516,18 @@ fn execute_search_command_internal(
         )));
     }
 
+    if request.command == "init" && !is_fresh_init {
+        return Err(CoreError::Validation(
+            "tree_journal_duplicate_init: objective already initialized".into(),
+        ));
+    }
+    controller_v3::guard_transition(&state, request.command)?;
+    if request.command == "hook-stop"
+        && let Some(key) = controller_v3::stop_key(&request.spec)?
+        && let Some(continued) = state.v3.stops.get(&key)
+    {
+        return controller_v3::retry_stop(attack_root, &state, req_id, *continued);
+    }
     let current_rev = doc.events.len() as u64;
     if let Some(expected) = request.expected_revision
         && current_rev != expected
@@ -30154,6 +30572,17 @@ fn execute_search_command_internal(
                 break;
             }
         }
+    }
+    if request.command == "begin"
+        && let Some(raw) = request.spec.get("runs_used")
+    {
+        let count = raw.as_u64().ok_or_else(|| {
+            CoreError::Validation("begin_invalid: runs_used must be a non-negative integer".into())
+        })?;
+        state.used_runs.checked_add(count).ok_or_else(|| {
+            CoreError::Validation("resource_overflow: used_runs exceeded u64::MAX".into())
+        })?;
+        reassessment::require(count == 0, "begin_invalid: only run can charge run usage")?;
     }
     let mut begin_admission = None;
     if request.command == "begin"
@@ -30252,13 +30681,18 @@ fn execute_search_command_internal(
         associated_store_snap,
         verifier_dir,
     };
+    let authority = controller_v3::Authority {
+        ctx: &live_ctx,
+        state: &state,
+        spec: &request.spec,
+    };
     let prepared_run = if request.command == "run" {
         Some(controller_v3::prepare_run(
             attack_root,
             &state,
             request.target,
             &request.spec,
-            verifier_dir,
+            &authority,
         )?)
     } else {
         None
@@ -30271,37 +30705,46 @@ fn execute_search_command_internal(
             &state,
             &request.spec,
         )?),
-        "adopt" => Some(computation::validate_and_apply_adopt(
-            &request.spec,
-            attack_root,
-            &mut state.v3.imports.clone(),
-        )?),
-        "hook-stop" => Some(controller_v3::observe_scheduler(attack_root, &state)?),
-        "reassess" => Some(json!({"planning":controller_v3::observe_plans(attack_root,&state)?})),
-        "admit" => prepare_admit_admission(attack_root, &state, request.target)?,
+        "adopt" | "reassess" | "amend-computation" | "amend-foundation" => Some(
+            controller_v3::prepare_scientific(&authority, request.command, request.target)?,
+        ),
+        "hook-stop" => Some(controller_v3::stop_observations(attack_root, &state)?),
+
+        "propose" => {
+            Some(json!({"studies":controller_v3::verify_studies(attack_root,&request.spec,true)?}))
+        }
+        "admit" => {
+            let mut admission = prepare_admit_admission(attack_root, &state, request.target)?;
+            if let Some(prop) = request.target.and_then(|id| state.proposals.get(id))
+                && let Some(a) = &mut admission
+            {
+                a["studies"] = controller_v3::verify_studies(attack_root, prop, true)?;
+            }
+            admission
+        }
         "review" => prepare_review_admission(&live_ctx, &state, &request.spec)?,
         "accept" => prepare_accept_admission(&live_ctx, &state, request.target, &request.spec)?,
         "complete" => {
+            controller_v3::require_completion(&state)?;
             revalidate_active_analytical_evidence(attack_root, &state)?;
             prepare_complete_admission(&live_ctx, &state)?
         }
         "handoff" => prepare_handoff_admission(&effective_ws_root, &request.spec)?,
-        "reconcile" => prepare_reconcile_admission(attack_root, &state)?,
+        "reconcile" => prepare_reconcile_admission(attack_root, &state, request.is_check)?,
         _ => None,
     };
 
-    // Ordinary proposal admission retains the v2 wire contract
-    // until the first operation that requires v3 semantics.
-    let event_policy = if state.max_policy_version < SEARCH_EVENT_POLICY_VERSION_V3
-        && (matches!(request.command, "init" | "focus" | "review" | "admit")
-            || (request.command == "propose"
-                && !computation::is_finite_task(&request.spec["task"])
-                && request.spec.get("computation").is_none()))
-    {
-        SEARCH_EVENT_POLICY_VERSION_V2
+    let failures = if matches!(
+        request.command,
+        "pause" | "end-objective" | "hook-stop" | "resume" | "reconcile"
+    ) {
+        BTreeMap::new()
     } else {
-        SEARCH_EVENT_POLICY_VERSION_V3
+        controller_v3::new_failures(attack_root, &state)?
     };
+    state.v3.failures.extend(failures.clone());
+    let event_policy = SEARCH_EVENT_POLICY_VERSION_V3;
+    state.max_policy_version = event_policy;
     let mut result = apply_operation(
         &mut state,
         request.command,
@@ -30318,9 +30761,14 @@ fn execute_search_command_internal(
     {
         verify_analytical_checkpoint(attack_root, &state, ckpt, false)?;
     }
+    if request.command == "admit"
+        && let Some(id) = result["node_id"].as_str()
+    {
+        controller_v3::validate_admitted_support(attack_root, &state, id, verifier_dir)?;
+    }
     let next_seq = current_rev + 1;
     state.revision = next_seq;
-    let ws_root = effective_ws_root;
+    let ws_root = effective_ws_root.clone();
     let mut views = None;
 
     // External side effects whose return payload belongs in the committed event run first;
@@ -30369,6 +30817,9 @@ fn execute_search_command_internal(
         "spec": request.spec,
         "result": result,
     });
+    if !failures.is_empty() {
+        payload["failure_observations"] = json!(failures);
+    }
     if let (Some(adm), Some(payload_obj)) = (admission, payload.as_object_mut()) {
         payload_obj.insert("admission".into(), adm);
     }
@@ -30386,30 +30837,13 @@ fn execute_search_command_internal(
     // Commit the reservation before any process can start. A separate
     // reconciliation event settles only the units actually charged.
     let mut response_revision = next_seq;
-    if let Some(prepared) = prepared_run {
-        let receipt = match computation::execute_prepared_run(prepared) {
-            Ok(receipt) => json!(receipt),
-            Err(_) => controller_v3::recover_run(attack_root, &result)?,
-        };
-        let settlement = json!({"run_receipts":[receipt]});
-        let settled = apply_operation(
-            &mut state,
-            "reconcile",
-            None,
-            &json!({}),
-            Some(&settlement),
-            event_policy,
-        )?;
-        response_revision += 1;
-        let internal_id = format!(
-            "__exactory_run_receipt_{}",
-            result["run_id"].as_str().unwrap_or_default()
-        );
-        result = settled["run_receipts"][0].clone();
-        doc.events.push(TreeEvent{sequence:response_revision,request_id:internal_id,kind:"service_operation".into(),
-            payload:json!({"policy_version":event_policy,"command":"reconcile","target":null,"spec":{},
-                "spec_digest":compute_canonical_digest(&json!({}))?,"admission":settlement,"result":settled})});
-        write_canonical_file(&tree_path, &json!(doc), false)?;
+    if let Some(mut prepared) = prepared_run {
+        prepared.promote()?;
+        let id = reassessment::read_text(&result["run_id"])?;
+        let _owner = acquire_lock_file(&search_dir.join("runs").join(id).join("controller.lock"))?;
+        drop(_lock);
+        (response_revision, result) =
+            controller_v3::launch_run(&live_ctx, &request.spec, prepared)?;
     }
     if let Some(views) = views {
         render_search_views(attack_root, &ws_root, &views)?;

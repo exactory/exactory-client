@@ -1917,8 +1917,7 @@ pub enum MathJournalCommand {
         /// JSON object with the 14 required move fields and optional literature_pivot_check
         #[arg(long = "json")]
         move_json: String,
-        /// Prior problem.json path accepted for historical recovery compatibility.
-        /// Native moves use the recorded problem digest and do not read this file.
+        /// Original problem.json for a managed move that changes the problem.
         #[arg(long, value_name = "PATH")]
         problem_before: Option<PathBuf>,
         #[arg(long)]

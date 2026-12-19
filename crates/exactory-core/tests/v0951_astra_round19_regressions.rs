@@ -165,10 +165,11 @@ fn build_proposal(
         "native_parent": native_parent,
         "claim": claim,
         "task": {"kind": "proof"},
+        "retreat_criteria": ["switch methods"],
         "studies": {
-            "problem": "a".repeat(64),
-            "novelty": "b".repeat(64),
-            "strategies": [{"method": method, "digest": "c".repeat(64)}]
+            "problem": exactory_core::fs_atomic::compute_sha256_hex(b"Problem statement and assumptions"),
+            "novelty": exactory_core::fs_atomic::compute_sha256_hex(b"Novelty compared with prior results"),
+            "strategies": [{"method": method, "digest": exactory_core::fs_atomic::compute_sha256_hex(b"Strategy and proof obligations")}]
         },
         "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
         "account": {"mode": "new", "historical_usage": "known"}
@@ -515,6 +516,7 @@ fn round19_p0_1_coordinated_checkpoint_and_route_subject_tampering_refused() -> 
     let verifier_dir = td.path().join("verifier");
     let ws = td.path().join("ws");
     let att_root = td.path().join("attack");
+    seed_study_blobs(&att_root)?;
     let stmt_root = "For every integer n >= 1, root conjecture R19(n) holds.";
     let stmt_p1 = "For every integer n >= 1, premise lemma P1_19(n) holds.";
     let stmt_p2 = "For every integer n >= 1, alternative lemma P2_19(n) holds.";
@@ -702,7 +704,7 @@ fn round19_p0_1_coordinated_checkpoint_and_route_subject_tampering_refused() -> 
         tree_rev = run(
             "begin",
             Some(nid),
-            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({"move": 1, "author_id": "author-1"}),
             Some(tree_rev),
             &format!("beg-{tag}"),
         )?["revision"]
@@ -719,7 +721,7 @@ fn round19_p0_1_coordinated_checkpoint_and_route_subject_tampering_refused() -> 
                 "obligation_id": oid,
                 "claim": claim,
                 "dependency_ids": [],
-                "origin": {"kind": "journal_move", "move": 1},
+                "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                 "evidence_digests": [ev_sha]
             }),
             Some(tree_rev),
@@ -760,7 +762,7 @@ fn round19_p0_1_coordinated_checkpoint_and_route_subject_tampering_refused() -> 
         tree_rev = run(
             "retreat",
             Some(nid),
-            json!({"reason": "done"}),
+            json!({"criterion_id":"switch methods","reason": "done"}),
             Some(tree_rev),
             &format!("ret-{tag}"),
         )?["revision"]
@@ -1105,6 +1107,7 @@ fn round19_p1_1_definite_counterexample_survives_undefined_dependent_proof() -> 
         let verifier_dir = td.path().join("verifier");
         let ws = td.path().join("ws");
         let att_root = td.path().join("attack");
+        seed_study_blobs(&att_root)?;
         let stmt_r = "For every integer n >= 1, root claim R_p11(n) holds.";
         let stmt_a = "For every integer n >= 1, cycle claim A_p11(n) holds.";
         let stmt_b = "For every integer n >= 1, cycle claim B_p11(n) holds.";
@@ -1261,7 +1264,7 @@ fn round19_p1_1_definite_counterexample_survives_undefined_dependent_proof() -> 
             tree_rev = run(
                 "begin",
                 Some(nid),
-                json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+                json!({"move": 1, "author_id": "author-1"}),
                 Some(tree_rev),
                 &format!("beg-{tag}"),
             )?["revision"]
@@ -1278,7 +1281,7 @@ fn round19_p1_1_definite_counterexample_survives_undefined_dependent_proof() -> 
                     "obligation_id": oid,
                     "claim": claim,
                     "dependency_ids": deps,
-                    "origin": {"kind": "journal_move", "move": 1},
+                    "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
                     "evidence_digests": [ev_sha]
                 }),
                 Some(tree_rev),
@@ -1319,7 +1322,7 @@ fn round19_p1_1_definite_counterexample_survives_undefined_dependent_proof() -> 
             tree_rev = run(
                 "retreat",
                 Some(nid),
-                json!({"reason": "switch"}),
+                json!({"criterion_id":"switch methods","reason": "switch"}),
                 Some(tree_rev),
                 &format!("ret-{tag}"),
             )?["revision"]
@@ -1476,6 +1479,7 @@ fn round19_p1_2_unresolved_attempt_foothold_requires_valid_checkpoint_and_live_r
     let verifier_dir = td.path().join("verifier");
     let ws = td.path().join("ws");
     let att_root = td.path().join("attack");
+    seed_study_blobs(&att_root)?;
     let stmt_root = "For every integer n >= 1, unresolved parent conjecture U(n) holds.";
     let stmt_sub = "For every integer n >= 1, non-root foothold lemma F(n) holds.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt_root)?;
@@ -1595,7 +1599,7 @@ fn round19_p1_2_unresolved_attempt_foothold_requires_valid_checkpoint_and_live_r
     tree_rev = run(
         "begin",
         Some(&nid_sub),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         Some(tree_rev),
         "beg-sub",
     )?["revision"]
@@ -1610,7 +1614,7 @@ fn round19_p1_2_unresolved_attempt_foothold_requires_valid_checkpoint_and_live_r
             "outcome": "proof",
             "obligation_id": ob_sub_id,
             "claim": claim_sub,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [res_sha],
             "standard": "reviewed",
             "dependency_ids": []
@@ -2729,6 +2733,7 @@ async fn round19_p1_8_lean_dependency_only_source_mutation_triggers_live_drift()
     let verifier_dir = td.path().join("verifier");
     let ws = td.path().join("ws");
     let att_root = td.path().join("attack");
+    seed_study_blobs(&att_root)?;
     let prop = "∀ n : Nat, n ≥ 1 → (n + 0 = n ∧ 0 + n = n ∧ n + 0 + 0 = n)";
     let mut ws_rev = init_problem_with_openai_route(&ws, prop)?;
 
@@ -2801,7 +2806,7 @@ async fn round19_p1_8_lean_dependency_only_source_mutation_triggers_live_drift()
     tree_rev = run(
         "begin",
         Some(&root_node),
-        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        json!({"move": 1, "author_id": "author-1"}),
         Some(tree_rev),
         "beg-lean",
     )?["revision"]
@@ -2887,7 +2892,7 @@ async fn round19_p1_8_lean_dependency_only_source_mutation_triggers_live_drift()
             "obligation_id": "obligation-000001",
             "claim": claim_root,
             "formal_target": ft,
-            "origin": {"kind": "journal_move", "move": 1},
+            "origin": {"kind": "external_result", "source_id": "deterministic-step-1"},
             "evidence_digests": [res_sha],
             "standard": "lean-kernel",
             "dependency_ids": []
@@ -2939,5 +2944,23 @@ async fn round19_p1_8_lean_dependency_only_source_mutation_triggers_live_drift()
         drift_err.to_string().contains("evidence_lean_source_drift"),
         "expected evidence_lean_source_drift, got: {drift_err}"
     );
+    Ok(())
+}
+
+fn seed_study_blobs(root: &std::path::Path) -> std::io::Result<()> {
+    let blobs = root.join(".search/blobs");
+    std::fs::create_dir_all(&blobs)?;
+    for text in [
+        "Problem statement and assumptions",
+        "Novelty compared with prior results",
+        "Strategy and proof obligations",
+    ] {
+        std::fs::write(
+            blobs.join(exactory_core::fs_atomic::compute_sha256_hex(
+                text.as_bytes(),
+            )),
+            text,
+        )?;
+    }
     Ok(())
 }
