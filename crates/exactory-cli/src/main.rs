@@ -37,7 +37,7 @@ use crate::cli::{
     AgentConfigCommand, AgentRouteCommand, Cli, Command, ConfigCommand, KeysCommand, MathCommand,
     PluginCommand, SkillsCommand, ZenodoCommand,
 };
-use crate::dispatch::{RuntimeContext, dispatch_command};
+use crate::dispatch::{RuntimeContext, dispatch_command, dispatch_math_audit};
 
 const MAX_HOOK_STDIN_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -405,7 +405,7 @@ fn main() -> ExitCode {
         Err(err) => err.exit(),
     };
 
-    // Execute plugin hooks, manifest generation, and skill-dir synchronously.
+    // Keep these commands independent of configuration, updates and the async runtime.
     match parsed.command {
         Some(Command::Plugin { action }) => {
             return format_exit(run_sync_plugin_command(action).map_err(Into::into));
@@ -414,6 +414,16 @@ fn main() -> ExitCode {
             action: MathCommand::SkillDir,
             ..
         }) => return format_exit(run_math_skill_dir().map_err(Into::into)),
+        Some(Command::Math {
+            attack_root,
+            workspace_root,
+            action: MathCommand::Audit { args },
+        }) => {
+            return format_exit(
+                dispatch_math_audit(&attack_root, workspace_root.as_deref(), args)
+                    .map_err(Into::into),
+            );
+        }
         _ => {}
     }
 

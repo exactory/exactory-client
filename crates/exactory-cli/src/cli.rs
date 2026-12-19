@@ -389,9 +389,10 @@ pub enum Command {
     },
     /// Native math-solver attack workspace harness and event-sourced objective controller
     Math {
+        /// Attack directory, absolute or relative to the workspace
         #[arg(long, global = true, default_value = "attack")]
         attack_root: PathBuf,
-        /// Workspace root used to resolve relative --attack-root paths and parent research records
+        /// Workspace for relative attack roots and audit inputs (defaults to the current directory)
         #[arg(long, global = true, visible_alias = "workspace")]
         workspace_root: Option<PathBuf>,
         #[command(subcommand)]
@@ -1652,21 +1653,34 @@ pub enum MathCommand {
     },
     /// Validate problem.json structure and digest
     CheckProblem { slug: String },
-    /// Compute ordered openings.json from preconditions.json
+    /// Build openings.json from the strategy verdicts in preconditions.json
+    ///
+    /// Use a strategy map or an array of named strategies. Re-run plan after
+    /// updating preconditions, then check the new order with rank.
     Plan {
         slug: String,
         #[arg(long)]
         check: bool,
     },
-    /// Validate ranking.json bijection and citations against openings.json
+    /// Check that ranking.json ranks each opening exactly once and cites its support
+    ///
+    /// Run plan first. Give each strategy a reason and cite problem fields
+    /// or declared costs. The top-ranked strategy opens the first journal move.
     Rank {
         slug: String,
         #[arg(long)]
         check: bool,
     },
-    /// Report move budget usage and cash-out triggers
+    /// Show moves used and remaining, the current pass, and cash-out triggers
+    ///
+    /// The local limit is 24 moves across three passes of eight. Use next_move
+    /// and current_pass for journal add. A null next_move means no move is
+    /// available. When cashout_due is true, check cashout_triggers and run stall.
     Budget { slug: String },
-    /// Create units/INVENTORY.md to enter stage 8 write-up
+    /// Prepare units/INVENTORY.md for stage 8 write-up when cash-out is due
+    ///
+    /// Review the journal and remaining obligations in the inventory before
+    /// writing numbered units. Keep existing hand-written inventory notes.
     Stall {
         slug: String,
         #[arg(long)]
@@ -1678,19 +1692,47 @@ pub enum MathCommand {
         #[arg(long)]
         check: bool,
     },
-    /// Show derived stage, move budget, and direct children for an attack
+    /// Inspect the native stage, budget, parent, ancestors, and direct children
+    ///
+    /// Use this read-only view to resume a native attack. For a managed
+    /// objective, also run exactory math search status and search next.
     Status { slug: String },
-    /// Mark a strategy as failed at the current move count
+    /// Audit native attacks, unit evidence, and local Markdown links without writing files
+    ///
+    /// Inspect every attack by default. The attack root must be inside the workspace.
+    /// Markdown, evidence and original paths are workspace-relative.
+    /// The default output is pretty JSON.
+    ///
+    /// Exit 0 for a complete audit without errors, 1 for errors or incomplete
+    /// inspection, and 2 for invalid arguments.
+    Audit {
+        #[command(flatten)]
+        args: MathAuditArgs,
+    },
+    /// Record a failed strategy in preconditions.json at the current move count
+    ///
+    /// The failure resets the consecutive failure count without refunding moves.
+    /// Check the remaining openings and update ranking.json before continuing.
     Fail {
         slug: String,
         strategy: String,
         #[arg(long)]
         check: bool,
     },
-    /// Validate units/<n>/unit.json and stamp units/<n>/check-unit.json
+    /// Validate units/<n>/unit.json and write units/<n>/check-unit.json
+    ///
+    /// The evidence field must be a JSON array of non-empty strings. Resolve
+    /// paths relative to <attack-root>/<slug>, for example
+    /// ["units/1/proof.md", "deterministic/step-1"].
+    ///
+    /// unit_sha256 hashes the exact unit.json metadata bytes. Each evidence_manifest
+    /// entry records a file's path, byte size and SHA-256 of its evidence bytes.
+    /// evidence_sha256 hashes the canonical manifest. Re-run check-unit after
+    /// editing metadata or evidence. Use math audit for read-only inspection.
     CheckUnit {
         slug: String,
         unit: u64,
+        /// Unsupported for check-unit
         #[arg(long)]
         check: bool,
     },
@@ -1709,25 +1751,61 @@ pub enum MathCommand {
         #[command(subcommand)]
         action: MathVerifyCommand,
     },
-    /// Event-sourced managed objective search controller (.search/tree.json)
+    /// Manage an objective in .search/tree.json
+    ///
+    /// Run exactory math search help [COMMAND] for target IDs, flags and flat
+    /// JSON fields. Pass the specification with --spec or its alias --file.
     Search {
-        /// Controller command (init, status, guard-status, next, strategy-context, review-packet, propose, review, admit, begin, reconcile, checkpoint, accept, invalidate, refresh, retreat, replan, focus, pause, resume, side-interval, set-aside, handoff, end-objective, audit, render, interpret, complete, deliver-attempt, deliver-closure). Run `exactory math search help [COMMAND]` for flags and flat --spec fields
+        /// Inspect with status, guard-status, next, strategy-context, review-packet or audit.
+        /// Plan with init, propose, review, admit, reassess, replan, focus or retreat.
+        /// Execute with begin, run, amend-computation, amend-foundation, adopt, interpret or reconcile.
+        /// Manage evidence with checkpoint, accept, invalidate or refresh.
+        /// Control the session with pause, resume, side-interval, set-aside, handoff, hook-stop or end-objective.
+        /// Publish with render, complete, deliver-attempt or deliver-closure.
+        #[arg(verbatim_doc_comment)]
         command: String,
-        /// Optional target identifier (proposal_id, node_id, checkpoint_id, or acceptance_id)
+        /// Target proposal, node, run, checkpoint or acceptance ID
         target: Option<String>,
-        #[arg(long, alias = "file")]
+        /// Flat JSON specification, resolved from the current directory
+        #[arg(long, visible_alias = "file", value_name = "FILE")]
         spec: Option<PathBuf>,
+        /// Require the controller to be at this revision
         #[arg(long)]
         expected_revision: Option<u64>,
+        /// Identify a mutation so retries can replay its result
         #[arg(long)]
         request_id: Option<String>,
+        /// Print compact canonical JSON
         #[arg(long)]
         json: bool,
+        /// Validate without committing for commands that support checks
         #[arg(long)]
         check: bool,
     },
     /// Print the installed math-solver skill directory path
     SkillDir,
+}
+
+#[derive(Debug, Args)]
+pub struct MathAuditArgs {
+    /// Select an attack and its descendants (repeatable, slug must match [a-z0-9][a-z0-9_-]*)
+    #[arg(long = "slug", value_name = "SLUG")]
+    pub slugs: Vec<String>,
+    /// Include links from an additional Markdown file (repeatable)
+    #[arg(long = "markdown", visible_alias = "index", value_name = "FILE")]
+    pub markdown_files: Vec<String>,
+    /// Compare listed evidence byte for byte with an original (repeatable)
+    #[arg(long, num_args = 2, value_names = ["EVIDENCE_FILE", "ORIGINAL_FILE"])]
+    pub source: Vec<String>,
+    /// Compare listed evidence with a SHA-256 digest in 64 lowercase hex digits (repeatable)
+    #[arg(long, num_args = 2, value_names = ["EVIDENCE_FILE", "SHA256"])]
+    pub expect: Vec<String>,
+    /// Print compact canonical JSON
+    #[arg(long, conflicts_with = "human")]
+    pub json: bool,
+    /// Print a table, full SHA-256 digests and findings
+    #[arg(long, conflicts_with = "json")]
+    pub human: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1830,11 +1908,19 @@ pub enum PluginCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum MathJournalCommand {
-    /// Append a 14-key JSON move entry (plus optional literature_pivot_check) to journal.jsonl
+    /// Append the next validated move to journal.jsonl
+    ///
+    /// Use next_move and current_pass from budget. Stop when cashout_due
+    /// is true. For a managed attack, match the reservation from search begin.
     Add {
         slug: String,
+        /// JSON object with the 14 required move fields and optional literature_pivot_check
         #[arg(long = "json")]
         move_json: String,
+        /// Prior problem.json path accepted for historical recovery compatibility.
+        /// Native moves use the recorded problem digest and do not read this file.
+        #[arg(long, value_name = "PATH")]
+        problem_before: Option<PathBuf>,
         #[arg(long)]
         check: bool,
     },
