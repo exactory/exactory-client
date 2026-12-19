@@ -8,7 +8,7 @@ description: Use when a study needs candidate questions, a direction decision ag
 Read the [research constitution](../../RESEARCH_CONSTITUTION.md) and follow the
 [managed research workflow](../../docs/research-workflow.md) and
 [scientific contribution decisions](../../docs/research-decisions.md). Start with current
-`exactory-research status --summary` and `next --summary`. Ideation is a
+`exactory research status --summary` and `next --summary`. Ideation is a
 [tool](../../docs/research-tools.md) usable at every stage. State its question,
 candidate count, alternatives, evidence depth and resource allowance. Record
 effective amounts, actual comparisons, gaps, stopping reason and cost. Search,
@@ -16,22 +16,15 @@ read, cohort and probe tools may inform it in any order. Tentative candidates
 grant no direction approval. Managed preparation is advisory; the orchestration
 holds the direction and investigation gates.
 
-In a problem record of math-conjecturer the tool has three commands of its own,
-`exactory-research forming`, `exactory-research form-outcome` and
-`exactory-research forming-import`. A forming call
-states its own question, names the move that produced its forms,
-and records every tentative statement that it produced, with the amounts as the
-performer reports them. An outcome records how a form, an expected relation or a
-planned check ended. A forming import gives a record the forming history of
-another problem record whose candidate it takes up, with the origin, the date
-and the standing of each imported record. These records grant no openness,
-significance, proof credit or test credit. `intent` stays refused in a problem
-record, and the sections
-below, which rest on a recorded intent, apply to a study. The
-[math-conjecturer skill](../math-conjecturer/SKILL.md#exploration) says when to
-use the three commands, and the
-[tool catalog](../../docs/research-tools.md#forming-calls-and-outcomes) says
-what they record.
+In a math-conjecturer problem record, use `exactory problem forming` to
+state the question, move, tentative statements and amounts. Use
+`exactory problem form-outcome` to record how a form, expected relation or
+planned check ended. The Rust CLI cannot import forming history. Preserve
+the source, date and standing of prior work and leave any required import
+pending. Neither command grants openness, significance, proof or test credit.
+The study steps below require a recorded intent. See
+[Exploration](../math-conjecturer/SKILL.md#exploration) and
+[Forming calls and outcomes](../../docs/research-tools.md#forming-calls-and-outcomes).
 
 ## Direction minimum and Q1 assessment
 
@@ -192,10 +185,11 @@ recording. An accepted check is no recorded plan or admission: `admit` still nee
 the recorded `cycle`, and the launch the recorded admission.
 
 The draft layer may be initialized once the title and category are known with
-`exactory-draft init`; this creates a pending layout and does not authorize writing.
+`exactory draft init --title TITLE --category CATEGORY`. The new layout
+does not authorize writing.
 Retain the explicit initialization request and original arguments for retries.
 After recording the ideation decision, enter
-`exactory-lab state set --stage experiment --status pending` only with a current
+`exactory lab state set --stage experiment --status pending` only with a current
 admitted cycle. The experiment skill launches that admission and assesses its
 actual evidence before any research readiness review or writing transition.
 A move that the gate refuses is passed as

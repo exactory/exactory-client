@@ -55,7 +55,7 @@ minimum's missing evidence before a cycle decision exists.
    decision names the question, resource tranche, expected evidence and end/failure
    conditions. Several dependent cycles may share that tranche.
 5. Plan a prospective `cycle`, pin actual inputs, admit and bind the exact execution
-   contract, then launch that admission through `exactory-lab run`. Retain every
+   contract, then launch that admission through `exactory lab run`. Retain every
    outcome and cost. Inspect original observations before assessing result,
    validity, scope, assumptions, contribution and remaining obligations.
 6. Checkpoint the evidence and next question. When the question resolves, a failure
@@ -144,11 +144,10 @@ context routes for these assignments. The two accepting current publication revi
 remain a separate requirement of the managed publication gate. Keep the pinned
 working files as pinned until the three reviews and predictions are recorded:
 `manuscript-review` and `manuscript-prediction` refuse a differing file with
-`publication_artifact_changed`. `status` names such a file under `bundle_drift`
-while the measurement is incomplete. `exactory-research restore --bundle DIGEST`
-writes the pinned bytes back after it moves each current file aside and stores
-its bytes as a backup artifact. Its output names both (write skill,
-WORKSPACE.md).
+`publication_artifact_changed`. The Rust CLI has no bundle restore command. If the working files differ,
+preserve the edits separately and recover the exact pinned bytes from a
+verified copy. Check their digests before resuming. Without a verified
+copy, leave measurement pending.
 
 For each substantive iteration:
 

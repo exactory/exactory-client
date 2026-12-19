@@ -7,30 +7,40 @@ The shared workflows stay under `skills/`.
 The common policy is in the [research constitution](../RESEARCH_CONSTITUTION.md).
 The managed workflow documents are in [research-workflow.md](../docs/research-workflow.md), [research-decisions.md](../docs/research-decisions.md), and [research-cli.md](../docs/research-cli.md).
 
-POSIX shell wrappers under `bin/` resolve the `exactory` binary in this order:
+## Install and check the launcher
 
-1. `EXACTORY_BIN`
-2. `bin/exactory-native`
-3. `target/release/exactory`
-4. `~/.local/bin/exactory`
-5. `PATH`
-
-The improvement loop requires Git.
-Paper workflows that compile a PDF require a LaTeX compiler.
-
-## Install the binary
-
-From the plugin root, install the native binary into `bin/exactory-native`:
+Use the unified Rust CLI for all new commands. A standalone install with
+`./scripts/install.sh` installs one native `exactory` in `$HOME/.local/bin`,
+or the directory selected by `EXACTORY_INSTALL_DIR` or `--dest DIR`.
+For a clean 0.95.3 plugin installation, start with the complete plugin
+release and run these commands from its root.
 
 ```sh
 ./scripts/install.sh --plugin-bin
+./bin/exactory --version
+./bin/exactory plugin generate --root . --check
 ```
 
-If you prefer to build from source, compile the release binary with Cargo:
+The plugin uses `bin/exactory`, `bin/_resolve_exactory.sh`, the separate
+`bin/exactory-hook` launcher and nine executable regular files for legacy
+compatibility aliases. These wrappers dispatch to the same Rust binary.
+The installer puts it at `bin/exactory-native`. To build from source, run
+`cargo build --release --locked --bin exactory`.
 
-```sh
-cargo build --release --bin exactory
-```
+The resolver tries `EXACTORY_BIN`, the plugin's `bin/exactory-native` and
+`target/release/exactory`, then `$HOME/.local/bin/exactory` and absolute
+PATH entries, in that order. An invalid explicit override stops resolution.
+Correct or unset it before retrying. Never point it at a wrapper.
+
+For a partial install, rerun `./scripts/install.sh --plugin-bin` to restore
+missing aliases, even if all nine are absent. An older relative link to
+`exactory` can still work during an upgrade. For a missing launcher or
+helper, an unexpected file or link, or a failed generated-file check,
+restore a clean copy of the same plugin release. Do not overwrite an
+unknown target. Repeat the checks and start a fresh session. Keep files
+used by older sessions until they finish.
+
+The improvement loop requires Git. PDF compilation requires LaTeX.
 
 ## Automatic updates
 
@@ -50,12 +60,14 @@ An exported `PATH` does not persist across `run_command` calls.
 At the start of each `run_command` call that uses an Exactory CLI, prepend `<plugin-root>/bin` to `PATH`:
 
 ```sh
-export PATH="<plugin-root>/bin:$PATH"
-exactory whoami
+export PATH="/absolute/path/to/plugin/bin":"$PATH"; exactory --version
+export PATH="/absolute/path/to/plugin/bin":"$PATH"; exactory research status --summary
 ```
 
-Replace `<plugin-root>` with the absolute path that the `SessionStart` hook prints.
-Quote paths that contain spaces.
+Replace `/absolute/path/to/plugin` with the absolute path that the `SessionStart` hook prints.
+Keep the directory quoted, including when it contains spaces. Run the
+second example in a research workspace. The launcher preserves the
+working directory. No shell profile change is needed.
 
 ## Tool mapping
 
@@ -74,12 +86,49 @@ Antigravity reads `hooks.json` from the plugin root.
 That configuration calls `bin/exactory-hook`.
 The wrapper runs `exactory plugin hook --host antigravity ...` synchronously without an async runtime or a Python interpreter.
 
-- If the `exactory` binary is missing or the input payload is malformed, `PreToolUse` fails closed and denies the tool call.
+- Read the `PreToolUse` JSON decision. Antigravity receives `allow` or
+  `deny` on stdout. A policy refusal, missing binary or malformed JSON
+  can return a denial with exit 0.
 - The `GuardAttackFiles` `PreToolUse` hook enforces direct file-tool writes and structured shell/interpreter screening for `.exactory/` and managed attack records, while allowing read-only version probes, plain listing globs, and null/fd redirections (`2>/dev/null`, `>&1`). It is a policy screen rather than an OS sandbox; untrusted child processes remain confined by the staging/execution environment and workspace integrity checks.
 - The `agy plugin disable exactory` command turns off the plugin and keeps its files on disk.
 - The `PostToolUse` hook queues `.bib` advisories under `<artifactDirectoryPath>/scratch/exactory-advisories/`, and `PreInvocation` flushes them.
 - If `fullyIdle` is `false` or `terminationReason` is terminal or canceled, the `Stop` hook bypasses continuation.
-- Five shared skills exceed the 24,000-byte inline body cap in Antigravity: `ai-science`, `evaluate`, `math-conjecturer`, `math-solver`, and `verify`. When you use one of those five skills, read the full `skills/<name>/SKILL.md` file with `read_file` line ranges.
+- When a skill exceeds the 24,000-byte inline cap, use `read_file` line
+  ranges to read its complete `skills/<name>/SKILL.md`.
+
+### Hook diagnostics in 0.95.3
+
+Hooks run synchronously and offline. Stdout is reserved for the host
+protocol. A refusal or failure produces a bounded, structured diagnostic
+on stderr. Check `host`, `event`, `target`, `classification`, `code`, `rule`
+and `exit_code`. The working directory is represented by a redacted
+`cwd_id`. Diagnostics omit raw commands, patches, stdin, instructions,
+environment values, credentials, session IDs and absolute working paths.
+
+Distinguish `policy_denial` and `invalid_input` from `controller_decision`,
+`controller_error`, `resolution_error`, `process_error` and `output_error`.
+A recognized operation with a missing or empty command or path is blocked.
+Invalid UTF-8 and input over 16 MiB also fail closed. If the process
+cannot report a failure, check the host's exit status, timeout or signal.
+A denial that cannot reach the host must fail the call.
+
+### Read-only archive inspection
+
+The managed guard permits only these forms with a trusted system `tar`.
+
+```text
+tar -tf ARCHIVE [MEMBER]
+tar -xOf ARCHIVE MEMBER
+```
+
+The first lists entries. The second sends one member to stdout. Use one
+simple command and a local regular archive outside managed roots, protected
+state, verifier state and generated views. A member is a literal relative
+name inside the archive. Ordinary quoting is allowed. Traversal, option-like
+names, globbing, substitutions, environment overrides, pipes, chaining,
+redirection, extra flags and extraction to disk are excluded. The exception
+requires verified root and registry state and unambiguous executable and
+archive paths. It never applies through a read-only fallback.
 
 ## Blind-review credentials and isolation status
 
@@ -95,21 +144,38 @@ In `ai-science` studies, `exactory research manuscript-review` accepts `performe
 For problem workspaces, archive raw isolated outputs with `exactory research artifact`, label them `isolated_same_family_subagent`, and record auxiliary-claim audits with `performer_independence: "isolated_same_family"` and `verification_standing: "single_family_degraded"`. Readiness and override manifests then report `auxiliary_claim_standing: "single_family_degraded"` instead of `unrefereed_session_only`; this never counts as `cross_family_attested`.
 Subagent transport notes: keep inline JSON review replies below about 40 KB (larger replies were truncated near 48 KB), or have the reviewer read a packet file and write its JSON review to a file. When `TypeName: "research"` subagents stall in `thinking` with no output, file-mode `TypeName: "self"` subagents with an explicit model have completed reliably.
 
-## Native CLI mapping and store layout notes
+## Legacy compatibility aliases
 
-The `exactory-research` wrapper forwards legacy hyphenated commands into the nested `exactory` subcommands:
+This table translates historical scripts. Use the right column for new
+commands. Only supported problem and review subcommands relocate. Check
+`exactory problem --help` or `exactory review --help` for the available names.
 
-| Legacy `exactory-research` form | Native `exactory` command |
+| Legacy compatibility alias | Unified Rust CLI |
 | --- | --- |
-| `exactory-research example <OP>` / `--list` | `exactory research example <OP>` / `--list` |
-| `exactory-research problem-<subcmd>` | `exactory problem <subcmd>` |
-| `exactory-research forming` / `form-outcome` | `exactory problem forming` / `form-outcome` |
-| `exactory-research review-<subcmd>` | `exactory review <subcmd>` |
+| `exactory-check` | `exactory check` |
+| `exactory-cohort` | `exactory cohort` |
+| `exactory-derive` | `exactory derive` |
+| `exactory-draft` | `exactory draft` |
+| `exactory-lab` | `exactory lab` |
+| `exactory-math` | `exactory math` |
+| `exactory-problem` | `exactory problem` |
+| `exactory-review` | `exactory review` |
+| `exactory-research` | `exactory research` except for the relocations below |
+| `exactory-research problem-<command>` | `exactory problem <command>` |
+| `exactory-research forming` | `exactory problem forming` |
+| `exactory-research form-outcome` | `exactory problem form-outcome` |
+| `exactory-research review-<command>` | `exactory review <command>` |
 | `exactory-research value-review` | `exactory review value-review` |
-| `exactory-research export --kind problem\|problem-override` | `exactory problem export --kind problem\|problem-override` |
+| `exactory-research review-budget` | `exactory review budget` |
+| `exactory-research budget` | `exactory research budget` |
+| `exactory-research strategy-packet` | `exactory review strategy-packet` |
+| `exactory-research export --kind problem` | `exactory problem export --kind problem` |
+| `exactory-research export --kind problem-override` | `exactory problem export --kind problem-override` |
 | `exactory-research export --kind problem-openness` | `exactory problem openness-export` |
 | `exactory-research export --kind outputs` | `exactory research export` |
-| `exactory-research collect` | `exactory cohort collect` |
+| `exactory-research --workspace W collect` | `exactory cohort collect --workspace W` |
+
+## Store and review notes
 
 Additional `0.95.2` runtime notes:
 
@@ -141,3 +207,7 @@ exactory plugin generate --root .
 exactory plugin generate --root . --check
 agy plugin validate .
 ```
+
+The read-only generator check validates 17 Codex skill wrappers, three hook
+manifests and nine executable compatibility wrappers. It checks the launcher
+and helper too. A missing, stale or incorrectly packaged file fails the check.

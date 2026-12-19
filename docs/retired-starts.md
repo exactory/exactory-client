@@ -39,8 +39,9 @@ gives the refusals.
 
 ## Continue a record of a retired start
 
-1. Before you use a new harness version on the record, run `exactory-research record-check`, as
-   the skill states for every existing record.
+1. Before you use a new harness version on the record, run
+   `exactory research record-check --workspace W` on the v2 workspace `W` and
+   check `ready` as the skill directs. Keep legacy stores on their compatible runtime.
 2. Read the section of the record's start below: "An exploration from a thought experiment" or
    "An exploration from a phenomenon that appears in several places". Its first step is done.
    Go on from the step that the record has reached.
@@ -97,8 +98,9 @@ two kinds carried is reached through the forming records that the candidate cite
 
 1. Open the new record as "Exploration" states, without a `start` entry. Describe in `field`
    the question that the candidate asks, and name the record that it continues in your notes.
-2. Bring the objections with the carry and the forming history with `forming-import`, and
-   record the transfer in the source ("Carry a reviewed candidate to another record", "The
+2. Use `exactory problem objections-carry` for objections and preserve the verified
+   forming history. Rust cannot create or refresh a legacy `forming-import`.
+   Leave any required import pending. Record an actual transfer in the source ("Carry a reviewed candidate to another record", "The
    forming history of a candidate taken up in another record").
 3. Record the candidate with the source kind that names its material: `literature` for works
    read, `computation` for a probe pattern, `own_record` for your solver attacks, `user` for
@@ -358,8 +360,8 @@ which a statement of the record would have a consequence, an earlier statement o
 alternative, or in which the phenomenon has a place ("Further areas").
 
 The forming records stay in the record that made them. When a restart or a carry under the
-rule of "Exploration" takes a formed candidate to another record, bring its forming history
-there with `forming-import`, and record the transfer in this record ("The forming history of a
+rule of "Exploration" takes a formed candidate to another record, check the forming history
+requirement above and record any transfer in this record ("The forming history of a
 candidate taken up in another record"). Open the other record as "A new record that takes up a
 candidate of such a record" states. The imported records keep their origin, their dates and
 their standing, so the destination states no form of this record again. A record that stated

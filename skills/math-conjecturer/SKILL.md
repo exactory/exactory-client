@@ -46,7 +46,8 @@ the record, not an order of tools: every tool is available at every milestone, a
 `exactory research gate post` requires every condition at once.
 When a step stops and only the user can pass it, report it and go on only as
 [Stops and overrides](../../docs/research-workflow.md#stops-and-overrides) describes; the post
-then uses `export --kind problem-override` and `problem-post-external`. Before such a post, run
+then uses `exactory problem export --kind problem-override` and
+`exactory problem post-external`. Before such a post, run
 `exactory review stop` with `scope: "store"` and `mode: "now"` (`exactory research example
 review-stop` prints the payload), send it again with a new request ID, or take the steps of its
 result, until every call that is not `historical` is `settled`, confirm by your own check that
@@ -54,42 +55,38 @@ the old processes of each `historical` call have ended, and leave the stop stand
 post, so that no reviewer call of the record runs when the post closes its review chains
 ([Review chains and `review-series`](../../docs/research-cli.md#review-chains-and-review-series)). In `0.95.x`, `exactory` does not register `antigravity_cli_v1` because `agy --print` lacks isolation flags to attest `EXCLUDED_SOURCES`. The `problem slate` command stays fail-closed on `problem_bar_pending`. Owner-authorized override posting uses `problem statement`, `problem export --kind problem-override`, and `problem post-external`. For auxiliary-claim audits run by fresh-context same-family subagents, record `performer_independence: "isolated_same_family"` with `verification_standing: "single_family_degraded"` (readiness and manifests then report `auxiliary_claim_standing: "single_family_degraded"`, never `cross_family_attested`). Registered review routes are `openai_responses`, `openai_responses_v1`, `anthropic_messages`, `gemini_openai_compat`, `claude_cli_v1`, `codex_cli_v1`, `codex_cli_framed_v1`, and `codex_cli_visual_v1`. When you prepare a blind slate packet, quote the exclusion polarity of `exactory-problem-first-question-v1` verbatim (a candidate whose question the field already asks, `field_has_question: true` or `in_both_blind_bars: true`, is refused). Recorded live `review_route_probe` invocations, including failed exits, count toward `review_budget.charged_calls`.
 
-Every `exactory` store mutation below takes `--file FILE --expected-revision REVISION
---request-id ID`. Read `exactory research status` before each mutation and use its revision.
-Retry an interrupted mutation with its original request id, revision and payload: the harness
-returns the original receipt. The same retry finishes a `review-run`, `review-probe` or
-`review-output-correction` whose process stopped after its `review_call_observation` committed:
-the harness records the captured answer without a second call, and until then refuses a new run
-of that assignment with `review_invocation_pending`. A process that stopped before the capture
-committed, even after the reviewer answered, leaves the invocation pending without a capture;
-reconcile it as the `review-run` row of the
-[CLI reference](../../docs/research-cli.md#scientific-contribution-decisions) describes.
-For a review assignment, `exactory review series --assignment ID` finishes a captured
-call itself with its original request id (state `resume`) and reconciles an uncaptured current
-call through a `wait` with a new request id; a call of 0.69.x, which has no pool membership, is
-the handoff `review_worker_reconciliation_required` (command `review-attempt`). Run it instead of
-repeating `review-run` by hand ("Reviews and the decision", step 3).
-`exactory research example OPERATION` prints a complete example payload. Use `--workspace <DIR>` (not `--root`). Key 0.95 Rust CLI notes: `exactory research acquire` takes `--provider <PROVIDER> --identifier <ID> --request-id <ID>` and returns the work's `title`, `authors`, `primary_category`, and `encoding_warnings`; check the title before you rely on an identifier. `exactory research query` runs live captured searches for `arxiv`, `crossref`, `openalex`, and `hexagon` (`--list-providers`, `--check`, `--query` as an alias of `--q`); zero-hit captures record `verdict: "unscreened"`, so screen before you claim novelty. Hexagon matches literal contiguous substrings without punctuation folding and can lag recent preprints: use short single tokens (at most 32 characters) and cross-check key authors on arXiv directly. `exactory research import-fulltext` takes `--identifier --file --saved-by --obtained-from --obtained-at --statement --request-id` (flags, not a JSON payload). `exactory research artifact` takes `--id <ID> --file <FILE> --media-type <TYPE> --request-id <ID>` (not `--path`/`--description`/`--summary`). `exactory problem openness-export` takes `--spec <FILE>` (not `--file`); with `--preview` the spec is optional. Openness formulations match the core statement before `\n\n---\n\n`; a short keyword search binds through a whitespace-normalized match or a non-empty `coverage_note` on the binding. `exactory problem readiness` exits 1 while `ready` is false. `exactory post-problem --paper` accepts only arXiv identifiers and Zenodo DOIs or records (journal DOIs go in `--citations-file`); `--preflight-only` checks rendering without posting. `exactory problem citation-metadata` records UTF-8 title, authors, and year for a work whose registry metadata contains `U+FFFD`. `exactory research example problem-attempt-literature` prints a `kind: "literature"` attempt template whose `literature.readings[]` entries are `{"reading_id", "version_id"}` objects that reference `depth: "fulltext"` readings. `exactory research example problem-value-v7-enums` lists the allowed values of every v7 enum field, and `problem-value-v7-replacement-form` shows the `form_id` replacement entry. `exactory problem form-outcome` requires `target: {"kind": "form", "id": "<form_id>"}`. Add `candidate_id` when `disposition` is `taken_up_as_candidate` (dispositions: `open`, `superseded`, `taken_up_as_candidate`, `set_aside`). For `standing` in `proved`, `implied_by_known_results`, or `found_in_literature`, supply at least one admissible `reading`, `computation`, `result`, or matching `record` ref (`standing: "proved"` also accepts a validated `local_artifact` record ref). For `standing: "refuted"`, supply non-empty `evidence` and, unless an entry is an admissible `reading`, `computation`, or `result`, a non-null `counterexample` (a `local_artifact` ref alone does not count). `exactory review budget` accepts `--file` or `--max-calls`/`--unlimited` with `--reason`. `exactory review probe --execute` and `exactory review run --execute` accept route or assignment IDs from `--file` or CLI flags. JSON mutation commands under `problem`, `review` (including `review stop`), and `research` support `--check` without `--request-id` (`review probe`, `review run`, `review series`, and `review strategy-packet` do not). Setting `checks[].passed: true` in `exactory problem value` activates tier-two requirements (`checks`, non-null `gain`, non-empty `search_coverage`). `accounts.replacement[].evidence` accepts `reading`, `computation` (id/digest or 4-field `artifact`), `result` (id/digest or 4-field `artifact`), or matching `record` refs (or `evidence_ids`). `exactory problem post-external` supports `--check` and requires canonical `statement_digest` (`problem_statement.statement_digest` / export `manifest.statement_digest`, not `manifest.files["statement.json"]`). `exactory check lookup --refs-json` expects a JSON array of `{"bibliography": {...}}` objects (emitted as `citation-refs.json` by `exactory problem export`). `exactory research next`
+For JSON mutations, use `--file FILE --expected-revision REVISION --request-id ID`
+where supported. Read `exactory research status` before each new mutation.
+Retry an interrupted mutation with its original request ID, revision and payload.
+Inspect an assignment with `exactory review state --assignment-id ID`.
+`exactory review series --assignment-id ID` emits one JSON result for that
+assignment. It reports `done` (exit 0), `stop` or `handoff` (exit 3), or
+`wait` (exit 4). It does not execute the historical chain driver described
+in older review records. A pending invocation must be resolved before a
+retry. Use `exactory review run --execute` for an authorized live call with
+its actual assignment, attempt and request IDs. File-only imports do not
+verify independent delivery.
+
+`exactory research example OPERATION` prints a complete example payload. Use `--workspace <DIR>` (not `--root`). Key 0.95 Rust CLI notes: `exactory research acquire` takes `--provider <PROVIDER> --identifier <ID> --request-id <ID>` and returns the work's `title`, `authors`, `primary_category`, and `encoding_warnings`; check the title before you rely on an identifier. `exactory research query` runs live captured searches for `arxiv`, `crossref`, `openalex`, and `hexagon` (`--list-providers`, `--check`, `--query` as an alias of `--q`); zero-hit captures record `verdict: "unscreened"`, so screen before you claim novelty. Hexagon matches literal contiguous substrings without punctuation folding and can lag recent preprints: use short single tokens (at most 32 characters) and cross-check key authors on arXiv directly. `exactory research import-fulltext` takes `--identifier --file --saved-by --obtained-from --obtained-at --statement --request-id` (flags, not a JSON payload). `exactory research artifact` takes `--id <ID> --file <FILE> --media-type <TYPE> --request-id <ID>` (not `--path`/`--description`/`--summary`). `exactory problem openness-export` takes `--spec <FILE>` (not `--file`); with `--preview` the spec is optional. Openness formulations match the core statement before `\n\n---\n\n`; a short keyword search binds through a whitespace-normalized match or a non-empty `coverage_note` on the binding. `exactory problem readiness` exits 1 while `ready` is false. `exactory post-problem --paper` accepts only arXiv identifiers and Zenodo DOIs or records (journal DOIs go in `--citations-file`); `--preflight-only` checks rendering without posting. `exactory problem citation-metadata` records UTF-8 title, authors, and year for a work whose registry metadata contains `U+FFFD`. `exactory research example problem-attempt-literature` prints a `kind: "literature"` attempt template whose `literature.readings[]` entries are `{"reading_id", "version_id"}` objects that reference `depth: "fulltext"` readings. `exactory research example problem-value-v7-enums` lists the allowed values of every v7 enum field, and `problem-value-v7-replacement-form` shows the `form_id` replacement entry. `exactory problem form-outcome` requires `target: {"kind": "form", "id": "<form_id>"}`. Add `candidate_id` when `disposition` is `taken_up_as_candidate` (dispositions: `open`, `superseded`, `taken_up_as_candidate`, `set_aside`). For `standing` in `proved`, `implied_by_known_results`, or `found_in_literature`, supply at least one admissible `reading`, `computation`, `result`, or matching `record` ref (`standing: "proved"` also accepts a validated `local_artifact` record ref). For `standing: "refuted"`, supply non-empty `evidence` and, unless an entry is an admissible `reading`, `computation`, or `result`, a non-null `counterexample` (a `local_artifact` ref alone does not count). `exactory review budget` accepts `--file` or `--max-calls`/`--unlimited` with `--reason`. `exactory review probe --execute` and `exactory review run --execute` accept route or assignment IDs from `--file` or CLI flags. JSON mutation commands under `problem`, `review` (including `review stop`), and `research` support `--check` without `--request-id` (`review probe` and `review run` accept checks in file mode only, while `review series` and `review strategy-packet` refuse them). Setting `checks[].passed: true` in `exactory problem value` activates tier-two requirements (`checks`, non-null `gain`, non-empty `search_coverage`). `accounts.replacement[].evidence` accepts `reading`, `computation` (id/digest or 4-field `artifact`), `result` (id/digest or 4-field `artifact`), or matching `record` refs (or `evidence_ids`). `exactory problem post-external` supports `--check` and requires canonical `statement_digest` (`problem_statement.statement_digest` / export `manifest.statement_digest`, not `manifest.files["statement.json"]`). `exactory check lookup --refs-json` expects a JSON array of `{"bibliography": {...}}` objects (emitted as `citation-refs.json` by `exactory problem export`). `exactory research next`
 names the first missing condition with the action that clears it. Add `--check` to validate a payload without writing: the harness reports the first refusal
 or `{check: "accepted", revision, recorded: false, ...}` from one snapshot of the store and
 records nothing, so an accepted check is no evidence for any gate, and the write validates
-again. `review-probe` and `review-run` refuse the flag for a new request (`check_unsupported`); a
-command whose validation evaluates a route or an assignment state while the record holds a
-Claude or Codex route is checked, since 0.73.0 a check reads the reviewer CLI version; see
+again. For live probes and runs, `--execute` conflicts with `--check`. See
 [Inputs and receipts](../../docs/research-cli.md#inputs-and-receipts).
 
-Before you use a new harness version on an existing problem record, run `exactory research
-record-check --workspace W` with that version, where `W` is the record's workspace. This holds
-for every existing record: one whose wrapper pins a version, and one that runs the harness from
-PATH. The command checks a copy of the record and opens no SQLite connection on the record
-itself. When the report says `ready` true (exit status 0), update the version that the record's
-wrapper pins, or the command resolution that the record uses. Verify the executable path and the
-version that the record's command actually runs (the report's `runtime`, when the check ran
-through that command). Start a new session so that the new hooks load. When `ready` is false
-(exit status 1), keep the record on the version it runs. Report the failed step and its `error`
-in your summary. Continue the work on that version. A running session keeps the version it
-loaded; update the plugin cache only when no session that loaded it runs. The
-[CLI reference](../../docs/research-cli.md#record-check) states the check and the activation.
+Before switching versions in an existing problem workspace, run
+`exactory research record-check --workspace W` with the candidate binary.
+Replace `W` with the workspace path. The command reads the v2 store snapshot
+and verifies each distinct artifact reference. The JSON report gives `ready`,
+`revision`, `checked_records`, `checked_artifacts` and `issues`. Each issue
+identifies the record `kind` and `key`, the artifact `path` and the `error`.
+
+Proceed only on `ready: true` (exit 0). On `ready: false` (exit 1) or a
+failure to read the store, keep the current version and report the issues or
+error. This check does not migrate a legacy store. After a successful check,
+update the pin or PATH, verify the resolved launcher with `command -v exactory`
+and `exactory --version`, and start a fresh session to load the hooks. Retain
+the previous plugin files while any session still uses them.
 
 The `exactory` command is on PATH while this plugin is enabled. It prints JSON on success.
 It prints an error message on stderr and exits non-zero on failure.
@@ -755,10 +752,10 @@ tool call:
   passages: what the work states as open (a question, a conjecture, a case, a bound), what it
   assumes or says would suffice (a hypothesis, a missing step), and where it says that its
   argument stops. These are the places of later candidates.
-- The population tool (`exactory-cohort`) gives bounded evidence of activity in a line (ground
+- The population tool (`exactory cohort`) gives bounded evidence of activity in a line (ground
   B1). Use it only where standing evidence is needed and does not exist yet, and never as
   evidence of significance by itself.
-- `exactory-lab probe` explores patterns, small cases and conjectured values. A pattern may
+- `exactory lab probe` explores patterns, small cases and conjectured values. A pattern may
   generate a tentative candidate. Look for a structural explanation during the research, but do
   not wait for one before a tentative formulation, and never post on the support of a pattern
   alone. For a form that says that every object of a class has a property, where a count
@@ -775,10 +772,7 @@ tool call:
   that the outcome of a form or an entry of the accounts cites ("The attempt", "Objectives
   beside the attempt").
 
-The Ideate tool has three commands in a problem record. `exactory problem forming` and
-`exactory problem form-outcome` record the forming work of this record. `exactory problem
-forming-import (v0.94 legacy; not exposed in the 0.95 Rust CLI)` brings the forming history of another record whose candidate this record takes
-up ("The forming history of a candidate taken up in another record", below). Use the first two
+Use `exactory problem forming` and `exactory problem form-outcome`
 whenever the record forms a statement itself instead
 of finding it in a source: it carries a theorem to another setting, states an expectation as an
 exact proposition, makes a question exact, isolates a hypothesis from failed proofs, forms a
@@ -856,9 +850,9 @@ and how its report records the end.
 
 One record holds the exploration. A bar or slate objection binds the candidates of its own record,
 and it reaches another record only through `exactory problem objections-carry` ("Carry a
-reviewed candidate to another record", below). The forming records of a candidate reach another
-record only through `exactory problem forming-import (v0.94 legacy; not exposed in the 0.95 Rust CLI)` ("The forming history of a candidate
-taken up in another record", below):
+reviewed candidate to another record", below). For forming history, see "The forming history of a
+candidate taken up in another record" below. A required import blocks the
+transfer until a compatible workflow can verify it.
 
 - The primary subject class of the statement decides its record. A statement whose relations,
   earlier statements or alternatives lie in another area stays in the record of its primary
@@ -874,7 +868,7 @@ taken up in another record", below):
   counterexample, a settling source, a failed argument, an unresolved source gap. Name the
   successor's workspace in your notes of the original record. In the successor, record again
   every search and source reading that its evidence needs, the adverse ones included. When the
-  original record holds forming records, bring them to the successor with `forming-import`.
+  original record holds forming records, preserve their provenance and check the import requirement below.
   When the original record holds a carry, use the carry below instead, also before it requests
   its own reviews.
 - Once a bar or slate review has been requested or assigned, keep every candidate of the
@@ -884,11 +878,11 @@ taken up in another record", below):
   meets the selection requirement of step 9 of "Candidates and the slate", select it. Do not
   formulate it in this record: a statement is bound to the record's class
   (`problem_area_mismatch`). Take it up in a record of its class with the carry below, and
-  bring its forming history with `forming-import`. Use `deferred` only for a genuine evidence
+  apply the forming history rules below. Use `deferred` only for a genuine evidence
   gap.
 - A further area is added in the same record only while no slate review and no result review
   has been assigned in it. After that, take the statement up in a new record of the same class
-  that names every area from its opening, with the carry and with `forming-import` ("Further
+  that names every area from its opening, subject to both carry and forming history rules ("Further
   areas", step 4).
 - A sibling record on the same field question needs the carry below in both directions.
   Carry from each continuing record of the exploration into the sibling, and from the sibling
@@ -967,9 +961,8 @@ payload, the records and the refusals.
    other. Record the candidate again in the destination. Record again every search and source
    reading that its evidence needs, the adverse ones included. A `source.reference`,
    `observation` or `notes` text that names the source is a description: it carries nothing.
-   When the source holds forming records of the candidate, bring them with `forming-import`
-   before you record the candidate, so that it cites them, and record the transfer in the
-   source ("The forming history of a candidate taken up in another record", below).
+   When the source holds forming records, check the import requirement below
+   before recording the candidate. Record any actual transfer in the source.
 3. In the destination, before the slate review that assesses this imported set, run
    `exactory problem objections-carry --file carry.json` with the destination's current
    `--expected-revision` and a distinct `--request-id`. The payload is
@@ -1018,20 +1011,14 @@ payload, the records and the refusals.
 
 The forming calls, the outcomes, the probes and the runs that formed a candidate stay in the
 record that made them, the source. When another record, the destination, takes the candidate
-up, two commands keep the history with it. `exactory problem forming-import (v0.94 legacy; not exposed in the 0.95 Rust CLI)` runs in the
-destination and gives it the forming history of the source. `exactory problem
-candidate-transfer` runs in the source and records where the candidate went. Use them
-in every case in which a candidate with forming records moves: a restart, a carry to a record
-of another class or to a sibling record, and a new record that names further areas. The carry
-brings the objections, and the import brings the forming history; a move that needs both runs
-both. [Imported forming history](../../docs/research-cli.md#imported-forming-history) in the
-CLI reference gives the payloads, the records and the refusals.
+up, keep the source workspace, revision, candidate IDs, dates, standing and
+digests with the evidence. The v0.94 `forming-import` operation has no Rust
+equivalent. An objection carry and a source transfer do not import forming
+records. When a verified import is required, leave the destination step
+pending and report the missing provenance. Never recreate those forms by hand.
 
-1. In the source, finish the forming records first. Record the candidate that moves, give each
-   of its forms an outcome, and deliver every solver objective that an outcome cites. The
-   import binds the forming history of the source as it stands at one revision. Every later
-   forming call, outcome, probe, plan, run or assessment of the source, and every later
-   delivered snapshot of an objective that its outcomes cite, makes the import stale (step 7).
+1. In the source, finish the forming records. Give each form an outcome
+   and deliver every solver objective that an outcome cites.
 2. In the source, record the transfer when its latest slate lists the candidate. Run
    `exactory problem candidate-transfer` with `{id, candidate_id,
    destination_workspace, reason}`. `candidate_id` is a candidate that the latest slate
@@ -1046,20 +1033,13 @@ CLI reference gives the payloads, the records and the refusals.
    recorded before it ends nothing. When the candidate is still taken up after a later slate,
    record the transfer again under a new id. A source that restarts before its bars holds no
    slate and records no transfer: name the successor in its notes.
-3. In the destination, run `exactory problem forming-import (v0.94 legacy; not exposed in the 0.95 Rust CLI) --file import.json` with the
-   destination's current `--expected-revision` and a distinct `--request-id`, first with
-   `--check`. The payload is `{id, source_workspace, source_revision, source_candidate_ids}`: a
-   new import id, the absolute path of the source workspace, the source's current revision
-   (`exactory research status` in the source), and the ids of the candidates of the source
-   that the destination takes up, at least one. The command reads the source and does not write
-   it. It keeps in the destination a verified snapshot of the source at that revision, as the
-   carry keeps the proof of its source, and it records one manifest of that snapshot,
-   `problem_forming_import/<id>`. No record of the source becomes a record of the destination.
-   Read the `size_report` of the `--check` response before you record the import: it gives the
-   character counts and the artifact counts of the imported material and its measure against the
-   input limits of each registered route, and it has a `warning` when the material is estimated at
-   more than one turn of 120,000 characters or exceeds an input limit of a registered route.
-4. The receipt of the command lists under `members` every record of the source that the
+
+**Legacy compatibility for existing imports.** The following describes
+historical `problem_forming_import` manifests. Keep the source snapshot
+and the original references. Do not assume a source is current merely
+because an older receipt exists.
+
+1. The legacy receipt lists under `members` every record of the source that the
    destination can cite: the forming calls and the outcomes of the source, its probes, its
    plans, runs and assessments, the searches that its test declarations name, and the readings
    and the delivered solver snapshots that its outcomes cite. Each member keeps its `origin`,
@@ -1069,11 +1049,11 @@ CLI reference gives the payloads, the records and the refusals.
    Cite a member by copying `{kind: "record", origin, record_kind, id, digest}` from it. A
    reference that no import lists is refused with `problem_forming_reference_missing`, and a
    reference with another digest with `strategy_evidence_stale`.
-5. Record the candidate in the destination, and cite in its `source.evidence` the imported
+2. Record the candidate in the destination, and cite in its `source.evidence` the imported
    forming calls and outcomes that it derives from. Such a candidate is a candidate formed in
    the record: a slate that selects the candidate cites a slate review ("Candidates and the
    slate", step 7). The packet of that review delivers the imported records.
-6. An outcome of a form of the destination and an entry of its accounts can cite a member as
+3. An outcome of a form of the destination and an entry of its accounts can cite a member as
    evidence. The item has the standing that the member has in the source: an outcome that
    names another standing is refused with `problem_form_evidence_standing`, and a member that
    is no evidence of the standing that the item needs with
@@ -1083,24 +1063,17 @@ CLI reference gives the payloads, the records and the refusals.
    probe, and an imported outcome that rests on probes, are exploratory. Record again in the
    destination the searches and the source readings that its openness finding, its attempt and
    its field facts need: the import brings none of them as a record of the destination.
-7. The destination stays linked to the source. `gate post`, `status`, `export --kind problem`
-   and `problem-decision` with `post` open every linked source and compare its current forming
-   history with the imported one. A change is `problem_forming_refresh_required`: run
-   `forming-import` again under a new id, with the source's current revision. The earlier
-   import stays in the record, and a reference that you copied stays valid while its record is
-   unchanged. A new import changes the problem evidence, so result reviews that were recorded
-   before it are refreshed for the same reviewers; import before the result reviews where you
-   can. A source workspace that cannot be opened is `problem_forming_source_unavailable`:
-   restore it, and when it moved, record a new import that names its new path. A source that
-   holds an import of its own brings its sources with it, each under its own origin, and a
-   record is linked to at most 32 sources (`problem_forming_sources_exceeded`).
-8. The harness shows what came from the source apart from what the destination did. For a
+4. Verify the linked source and its revision before relying on imported
+   evidence. A changed or unavailable source needs a fresh verified import.
+   Keep the earlier snapshot and refresh affected reviews. Stop the dependent
+   work if the source or a compatible import workflow is unavailable.
+5. The harness shows what came from the source apart from what the destination did. For a
    value record with accounts it derives `inherited`: the forms, the runs and the counts of
    each source. The earlier computations that it lists beside a test include the probes and
    the runs of the source, and the result reviewers receive every imported record with its
    origin, its original date and its standing. The report of the destination lists each
    import with its source.
-9. The replacement part of the accounts ("The accounts") names forms and refuted conjectures
+6. The replacement part of the accounts ("The accounts") names forms and refuted conjectures
    of the destination, and its refuting evidence is a full reading, an admitted computation
    or an accepted result of the destination. The harness derives the requirement from the
    forms of the destination only. When the statement that the destination takes up was posed
@@ -1255,18 +1228,12 @@ step after the current slate or a reason in `passed_over`. Then do these steps i
    `{field, reason}`. Include the leads of earlier explorations that are still open. `next` in
    this record then has the code `problem_search_continued` and gives the new workspace.
 4. In this record, record the report ("The end of an exploration").
-5. In the new record, run `exactory problem search-origin (not yet implemented in the 0.95 Rust CLI; omit and record origin in workspace notes)` with `{id, source_workspace,
-   source_revision}`: a new id, the absolute path of the workspace of this record, and its
-   current revision. The command reads this record and does not write it. Before step 3 is
-   recorded, it refuses with `problem_search_origin_unlinked`. It keeps in the new record what
-   this exploration learned: the field question, the latest slate with its dispositions and
-   reasons, and the objections of its slate reviews. It also keeps the forms whose standing
-   rests on evidence, the search steps, the open leads and the report. It keeps one short row
-   for each earlier exploration of the run. `exactory research status` in the new record shows
-   all of this under `search`, and the output folders show it in
-   `final/problem/search-origins/`.
-6. In the new record, read `search` before you form the first candidate. Pose no statement that
-   the run already refused, unless new evidence meets the recorded objection.
+5. Record the source workspace and current revision, field question, latest
+   slate, objections, supported forms, search steps, open leads and report in
+   the new workspace notes. The Rust CLI has no search-origin operation.
+   Notes preserve context only. They grant no cross-record evidence credit.
+6. Read those notes before forming the first candidate. Pose no statement
+   already refused unless new evidence meets the recorded objection.
 
 The run ends when a problem of the run is posted. Until then, each slate that selects nothing is
 followed by a search step, in this record or in the next one. A stop that only the user can
@@ -1670,8 +1637,8 @@ exception.
    does not cover it. Declare it as a neighbour when the text next changes.
 6. By this step the slate's bars have been requested, so a candidate of another class does not
    restart the exploration. Take it up in a new record of its class with "Carry a reviewed
-   candidate to another record" in "Exploration", and bring its forming history with
-   `forming-import`. Run the carry there before its first slate
+   candidate to another record" in "Exploration", and check the forming history
+   requirement there. Run the carry there before its first slate
    review. Formulate the candidate there after the bars, the focused slate review and the slate.
 7. A statement that concerns a further area keeps the record's `area`. The record names the
    further area with `problem-area` ("Further areas" in "Exploration"), and the accounts enter
@@ -1708,10 +1675,11 @@ and it is honest about its outcome.
 7. When the objective closes or cashes out, deliver the attempt. An objective that ended on the
    user's instruction (`search next` returns `ended`) is delivered the same way; its summary
    carries `dispositions` with the user's words, and the reviewers see them in the attempt
-   evidence. `empty.json` holds `{}`, and N is the native controller revision:
+   evidence. In `delivery.json`, set `workspace` to the destination problem
+   workspace. Replace N with the native controller revision.
 
    ```sh
-   exactory-math --attack-root attack search deliver-attempt --file empty.json \
+   exactory math --attack-root attack search deliver-attempt --spec delivery.json \
      --expected-revision N --request-id deliver-attempt --json
    ```
 
@@ -1792,7 +1760,7 @@ for example a boundary. Its path is a bounded solver objective with the standard
 `certificate`, as above; no lighter path exists, and a probe alone supports no such entry.
 The steps, with the refusal that each wrong turn meets:
 
-1. Produce the certificate once, with `exactory-lab probe` in the problem workspace, before
+1. Produce the certificate once, with `exactory lab probe` in the problem workspace, before
    the objective is proposed. The command records the `probe-intent` and the `probe` itself.
    The output is exploratory evidence. Do not record a second outcome and do not run the
    producer again.
@@ -1808,7 +1776,7 @@ The steps, with the refusal that each wrong turn meets:
 3. After `search begin`, copy the bytes that the probe kept into the run directory, with the
    executable checker beside them, obtain the independent input review, and save the observed
    review as `verification-review.json` in the run directory before you run
-   `exactory-math verify certificate`. The checker file is executable before that review,
+   `exactory math verify certificate SLUG STEP_DIR`. The checker file is executable before that review,
    because a later change of its mode changes the reviewed subject. Then acknowledge the
    move with `journal add`: a local checkpoint needs the journal receipt of its move.
 4. Interpret the run with `search interpret` before the checkpoint, and obtain the policy
@@ -1831,9 +1799,8 @@ result of the checkpoint. The delivery and the value record add none. Recording 
 needs no `problem-attempt`, no problem openness review and no value review.
 [Computation admission and mandatory interpretation](../math-solver/SEARCH.md#computation-admission-and-mandatory-interpretation)
 states the native commands and their payloads, and `exactory research example probe-intent`
-and `example probe` print the two probe payloads. The plugin test
-`skills/math-solver/harness/tests/test_certificate_path_example.py` runs the whole path and
-each of these refusals.
+and `exactory research example probe` print the two probe payloads. Check
+the controller's supported operations with `exactory math search help`.
 
 ## Openness
 
@@ -1885,26 +1852,22 @@ retain their recorded finding version.
    states the ten conditions and the refusal `search_completion_invalid`, whose details name
    the condition and the query, row or work to repair.
 2. Read every decisive prior or settling work in full. Keep an unavailable source as a gap.
-   Since 0.90.0, when `fulltext` cannot fetch a complete source that a person can open, for
-   example because the publisher refuses automated requests, use `import-fulltext`. It
-   records a PDF or a UTF-8 text file inside the workspace, also a Markdown document of a
-   repository or a question page with its answers. Register the work first: `acquire` for a
-   DOI or an OpenAlex id, and for a source that has only a URL, `import-response` with a
-   captured `web` or `mcp` metadata response and `mappings` that create the `url:` work.
-   Give that exact identifier to `import-fulltext`. State in `origin` who saved the file
-   (`saved_by`), the public HTTP or HTTPS address that it came from (`obtained_from`), the
-   time with its zone (`obtained_at`) and how it was saved (`statement`). The harness keeps
-   the bytes of the file and labels the origin as reported and not verified. A complete
-   article bundle and a full reading over that text count where a full reading is required.
-   When the result is `pending` (a PDF whose extraction failed, or a file without text), the
-   capture gives no reading credit: correct the file or the extraction options and import it
-   again with a new request id. The reported origin travels with the text to the reviewers, into the export and into
-   the record of the post. When the harness later fetches the original, the fetched text is
-   the main one, and the earlier reading keeps its credit when the two originals have the
-   same bytes.
+   For a saved file, identify the exact work first with
+   `exactory research acquire --provider PROVIDER --identifier ID --request-id acquire-001`.
+   If a URL-only work has no supported registration, preserve the source
+   and report the gap. A generic provider-response import is unavailable.
+   Use the registered identifier and the real file provenance.
 
-   When fulltext cannot acquire a complete source, use import-fulltext for a file you have saved.
-   For a PDF without a usable text layer, supply extraction_options: {"ocr": true}.
+   ```sh
+   exactory research import-fulltext --identifier WORK_ID --file original.pdf \
+     --saved-by WHO --obtained-from URL --obtained-at RFC3339 --statement "HOW_THE_FILE_WAS_OBTAINED" \
+     --expected-revision REVISION --request-id import-001
+   ```
+
+   A reported origin cannot establish independent verification. Retain
+   the original bytes and all inspection locations. A pending extraction
+   grants no reading credit. For a PDF without a usable text layer,
+   request OCR with `--ocr` and preserve the need for visual inspection.
    OCR can lose exponents, signs and formulas. Compare every passage used in your notes with
    the original page image and record a pdf inspection beside its text span.
    A text-only reviewer has not inspected an image merely because the author inspected it.
@@ -2027,7 +1990,7 @@ retain their recorded finding version.
    protocol accepts the packet on the route, under `exactory-openness-reading-v6` when v7
    refuses it and v6 accepts it, and with the decision stop of step 6b when neither accepts
    it. Where the order holds v6 alone, a review that fits one turn stays one request, and a
-   larger one is a chain under v6 when v6 accepts it. `review-assignment --check` shows which
+   larger one is a chain under v6 when v6 accepts it. `exactory review assignment --file assignment.json --check` shows which
    case holds without writing a record: its receipt carries `protocol_selection` when the
    review is a chain.
    On another adapter the review stays one request. Step 6b states what a v7 chain does.
@@ -2055,9 +2018,11 @@ retain their recorded finding version.
    fresh input with at most 120,000 characters of new units: whole full texts or consecutive
    parts of a longer text, and after the full texts the records as exact JSON text. The reviewer
    keeps notes and verbatim excerpts, and the harness checks every excerpt against the exact
-   bytes of its unit. Run the chain to its end with `exactory review series
-   --assignment ID`, where ID is any assignment of the chain; its exits and the driver rule are
-   stated in "Reviews and the decision", step 3.
+   bytes of its unit. Check `exactory review series --assignment-id ID` for
+   the state of the actual assignment. Keep unresolved requests pending.
+   The following legacy compatibility notes describe the earlier chain
+   driver and how to interpret its receipts. They do not authorize retries.
+
    - `review-series` assigns the next turn with the same reviewer, route, author and packet and
      `context: {native_packet, prior_assignment_id}`, where `prior_assignment_id` names the turn
      that just ran, and runs it. It repeats this while the new assignment is a reading turn
@@ -2275,7 +2240,7 @@ retain their recorded finding version.
      assignment goes on. The same holds for
      evidence of its native packet that the new packet does not hold. The new chain carries
      nothing of such a chain in any case. A missing native packet of such a chain refuses the
-     first assignment instead (below). Run `review-assignment --check`
+     first assignment instead (below). Run `exactory review assignment --file assignment.json --check`
      first to see the protocol and this report without writing a record, and read `outputs`
      before the first reviewer call. `outputs` holds one row for each of those chains:
      `reading_turns` counts the reading turns that the chain ran itself and that still
@@ -2400,7 +2365,8 @@ retain their recorded finding version.
    where a command repairs one, and `grounds`, the grounds that the reviewer stated, each
    with `next`, the step that its kind asks of you:
    - `reviewer_gap`: the evidence lacks something beyond the gaps of the forecast. Repair it
-     with `search`, `fulltext` or `import-fulltext`, and `read`, then export. A finding under
+     with `exactory research search`, `exactory research import-fulltext` and
+     `exactory research read` as needed, then export. A finding under
      the finding rules version 2 names the gap: the ground holds `formulation`, `need`,
      `unsettled`, `basis` and one of `work` and `search`. For `work`, acquire the full text
      of the work that `work.title` and `work.identifiers` name, read it in full, and bind the
@@ -2436,7 +2402,7 @@ retain their recorded finding version.
    the cause `openness_reading_incomplete`, check first the route record of each chain that it
    carried. The chains are the `origin.chain` of the carried turns in `reading_turns` of the
    finding. The route record of each is the `route_id` of its first assignment. Run
-   `review-route-assess --route-id ID` for each. When its `context_status` is not
+   `exactory review route-assess --route-id ID` for each. When its `context_status` is not
    `verified_for_route`, probe that route record again with `review-probe`. A completed probe
    makes the finding current again. When `review-probe` refuses that route record with
    `review_route_runtime_stale`, no probe can end the state. The step is then the retirement
@@ -2493,11 +2459,11 @@ public text.
 2. Give the entries of the accounts evidence of these kinds:
    - `reading`: a full reading of this store.
    - `computation`: an admitted, reconciled and assessed computation. Run it through `cycle`,
-     `admit`, `bind-run`, `exactory-lab run`, `reconcile-run` and `assess`, with the current
+     `admit`, `bind-run`, `exactory lab run`, `reconcile-run` and `assess`, with the current
      statement as the objective. Give the plan's `literature` comparison the `literature_digest`
      that `exactory research status` reports in this record; `cycle` refuses another value with
      `literature_comparison_stale`. Cite the computation with the `execution_id` that
-     `exactory-lab run` or `reconcile-run` printed and, as `output_id`, the `id` of the entry of
+     `exactory lab run` or `reconcile-run` printed and, as `output_id`, the `id` of the entry of
      its `outputs` list. The assessment's result reference takes its `artifact` from the same
      entry.
    - `result`: an accepted `proof`, `reduction` or `obstruction` of the current solver attempt,
@@ -3258,9 +3224,16 @@ existing result-pair or focused-adjudication procedure for material objections t
    check turns when needed, possibly more than one of each, followed by final turns, each a new
    assignment. Read `review_parts_plan` in the assignment result (the kind, the turn, the units
    carded and remaining, and the estimated remaining turns), and the allowances, estimates,
-   progress and next action in `status` under `review.assignments.<id>.review_parts`. Then run
-   `exactory review series --assignment ID`, where ID is any assignment of the chain.
-   It executes the planned actions of the chain in process, through the same operations as the
+   progress and next action in `status` under `review.assignments.<id>.review_parts`. Inspect
+   `exactory review series --assignment-id ID` for the current assignment.
+   Keep pending turns and missing evidence open.
+
+   **Legacy compatibility for multipart review histories.** The following
+   states and driver actions describe historical records. The Rust series
+   command reports state only. Preserve the original chain and do not
+   replay its automated actions manually.
+
+   The historical driver executes the planned actions of the chain in process, through the same operations as the
    CLI, until the chain is done or needs you: it runs each turn, assigns each next turn with the
    complete payload (a new id, the same role, `dossier_id: null`, route, reviewer and author,
    and `prior_assignment_id` inside `context` naming the turn that just ran), resumes a captured
@@ -3437,10 +3410,9 @@ existing result-pair or focused-adjudication procedure for material objections t
    requests stay pending (`review_sources_pending`). Change the source state first, for example
    by acquiring the missing source, and then continue the session, or report the unresolved
    source gap to the user. When a requested text arrives in many parts that are almost all white
-   space, its main capture holds a PDF text that layout mode padded. Acquire the PDF again and
-   choose the new capture with `select-main-capture` (the CLI reference gives its conditions):
-   the next continuation delivers the chosen text, and the parts already delivered stay
-   delivered. An openness export after the choice carries the chosen text without a new
+   space, check the original PDF and extraction quality. Rust has no main
+   capture selector. Retain the original readings and report any extraction
+   gap. Do not substitute another text for an observed
    reading. An openness chain that was exported before the choice, and a recorded openness
    finding, keep the text of their packet and stay current.
 5. Repair a below-threshold rubric grade with evidence, or obtain a focused adjudication. A grade
@@ -3742,7 +3714,7 @@ Otherwise, record the existing post with `problem-post-external`, as follows:
    holds `changes_if_resolved`, compare also the server's `changesIfResolved` with the exported
    `changes-if-resolved.md`. Report a difference in your summary, and go on with this procedure.
 3. Save the response of `exactory problem <id>` in a file inside the record. Store the file with
-   `exactory research artifact` (`media_type` `application/json`). Use the returned reference as
+   `exactory research artifact --id post-response --file response.json --media-type application/json --request-id pin-post-001`. Use the returned reference as
    `evidence`. Pass `createdAt` unchanged as `posted_at`. A post recorded without `posted_at` can
    never get a time later. `problem-post-time` applies only to posts that 0.73.0 to 0.73.2
    recorded.
@@ -3930,8 +3902,8 @@ and `research-query`):
   refuses it, and the refusal is right.
 - Do not take a reviewed candidate up in another record without the carry; a `source.reference`
   that names the source record carries nothing ("Carry a reviewed candidate to another record").
-- Do not state the forms of another record again by hand. Bring them with `forming-import`,
-  which keeps their origin, their dates and their standing.
+- Do not state the forms of another record again by hand. Require verified provenance
+  with the original dates and standing.
 - Do not write a candidate, a statement or an expected result into the `reason` of a further
   area. The bar reviewers read it before any candidate is shown to them.
 - Do not repeat an exhausted task of a staged review or assign another reviewer while a slot is

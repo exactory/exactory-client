@@ -9,13 +9,9 @@ The `exactory` command is on PATH while this plugin is enabled. It prints JSON o
 success. It prints an error message on stderr and exits non-zero on failure.
 
 The command runs from any directory, and the user's request is its authorization.
-A managed study works under the [research constitution](../../RESEARCH_CONSTITUTION.md);
-inside a study whose publication gate is ready, the CLI also records the submission
-receipt that closes the study's `submit` stage. A workspace that refuses the receipt
-prints one line, `Managed record skipped (<code>): <message>`, and sends the request
-anyway. A directory with no workspace, or a workspace with no store, sends it with
-no line. A recorded override of a gate is named in that line
-([Stops and overrides](../../docs/research-workflow.md#stops-and-overrides)).
+In a managed study, check the publication gate and preserve the association
+between the reviewed production record and the returned verification.
+A successful API request alone does not establish managed readiness.
 After an automatic pass in the workspace, the command sends the request only when
 the user's instruction is recorded for the gate `submitted` or for the exact action
 `POST /api/v1/verifications`; otherwise it refuses
@@ -29,7 +25,7 @@ If the command reports that no API key is found, the next step depends on where 
 
 - Inside a study workspace (a directory tree that holds `.exactory/study.json`), a
   missing key ends this stage, never the study. Park the run:
-  `exactory-lab state set --waiting exactory-api-key`. Then tell the user that the
+  `exactory lab state set --waiting exactory-api-key`. Then tell the user that the
   paper is deposited and citable, that nothing went to exactory, and that
   `/exactory:login` continues from here.
 - Anywhere else, offer `/exactory:init`, which sets up a key in the session or through the
@@ -82,13 +78,7 @@ Two failures need a different next step from the user:
   identifier.
 - The command reports that the source is not reachable. Send the same request later.
 
-When `exactory submit` is refused with `store_busy`, read its message and take the step
-that it names. A message that says that the request was sent once names
-`exactory reconcile` with the intent ID in `details.intent_id`. That command reads the
-task and records the submission. `details.response` holds the members of the answer of
-the server that the step needs. `exactory submit` run again with the same `--challenge`
-and `--math-problem` values does the same: it continues the saved intent and reads the
-task first. When the server shows no task of the record, it sends the request again, and
-the server keeps one open request for the paper. When the command is refused with
-`verification_ingest_pending`, the request is recorded and the paper is not ingested.
-Run `exactory reconcile` with the intent ID later.
+If a response is lost, check `exactory task IDENTIFIER` for the paper and
+retain the returned verification ID before deciding whether to retry. The
+Rust CLI cannot reconcile legacy submission intents. Keep unresolved intents
+on their original runtime and report any uncertainty about the remote state.

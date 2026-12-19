@@ -4,7 +4,7 @@ Read the [research constitution](../RESEARCH_CONSTITUTION.md) before using the t
 connects the shared tools and milestone gates to the actual commands in the
 [CLI reference](research-cli.md). JSON shapes come from
 [the complete example catalog](research-cli-examples.json), also available with
-`exactory-research example OPERATION`. Examples need actual acquired evidence,
+`exactory research example OPERATION`. Examples need actual acquired evidence,
 source locations, identities, hashes, and assessments before use.
 
 Managed author studies and drafts also follow the
@@ -18,7 +18,7 @@ Verified reviewer context is required wherever independence or blindness is clai
 Run commands from the study directory with the installed plugin's `bin/` on PATH
 for each shell call. Keep payload files and human notes inside the workspace.
 Every `REVISION` below means the current revision from `status`, read before that
-new mutation. Give each new mutation a distinct request ID. An interrupted retry
+new mutation. For commands that take `--request-id`, use a distinct ID for each new mutation. An interrupted retry
 uses its original ID, original payload, and original expected revision; a replay
 receipt preserves history and does not authorize a later action.
 
@@ -31,17 +31,13 @@ at every stage. State each call's question, depth and authorized budget; record
 effective amounts, actual work, coverage, stopping reason and cost. Tool records
 grant no approval. Independent assessment is a condition attached to a claim.
 
-Every mutation accepts `--check`: the command validates its payload against one
-snapshot of the store, reports the first refusal or an acceptance, and writes
-nothing. A check is a diagnostic. It satisfies no gate, records no plan,
-admission, attempt, review or decision, and is no evidence that a reviewer or a
-tool can cite. The write that follows validates again. Acquisitions, reviewer
-calls, reconciliations and projections refuse the flag. `exactory-lab state set`
-and `exactory-lab decide` run the same check and write no state, entry or
-projection. `exactory-lab run` and `probe` and every `exactory-draft` command
-refuse the flag before they read anything. The
-[CLI reference](research-cli.md#inputs-and-receipts) states the output and the
-refusals.
+Use `--check` only where supported. A successful check writes no record
+and grants no credit. Validate again on the actual write. The commands
+`exactory lab state set` and `exactory lab decide` accept `--check` and
+take neither `--expected-revision` nor `--request-id`. Lab launches and
+draft commands refuse `--check`. Check the command's help and the
+[CLI reference](research-cli.md#inputs-and-receipts) before use.
+The example catalog includes historical records without a Rust command.
 
 A gate requires the claim type's fixed minimum and independent assessment of
 whether its evidence is sufficient. Choose tool order and additional depth to
@@ -77,7 +73,7 @@ Nonmanaged stores and verification retain their fixed contracts.
 
 A stop is a refusal that ends the current step: a gate that reports unmet
 obligations, a review chain that ends with a `stop`, a stage move that
-`exactory-lab state set` refuses with `readiness_required` or
+`exactory lab state set` refuses with `readiness_required` or
 `readiness_transition`, a post that `gate post` does not permit, or, in the
 math-solver controller, a result review that cannot finish while `search next`
 keeps returning the acceptance step, or a pause of the objective. Every stop
@@ -101,13 +97,18 @@ label. The commands that record an approved result, `manuscript`,
 
 ### The class of a stop
 
-The class comes from the code of the stop, through one function of the
-harness (`classify_stop` in `research_harness/stop_classes.py`), and no input
-of the agent changes it:
+Inspect a review with `exactory review series --assignment-id ID`. Rust
+reports the state of one assignment. It does not run the historical review
+driver. References below to that driver's retries, stop records and
+schedules explain historical receipts. Never infer a stop ID or pass
+from a missing receipt.
+
+Use the class reported by the harness. Preserve the original code, even
+when a command omits the class. Never change the classification yourself.
 
 | Class | Codes | What to do |
 | --- | --- | --- |
-| `waiting` | `rate_limited`, `review_capacity_wait`, `review_invocation_pending`, `provider_state_capacity`, `execution_live`, `remote_operation_owned`, `verification_ingest_pending`, `store_busy`, `lock_timeout`, `review_provider_unavailable`, `review_sequence_wait` | A condition outside the harness that clears by itself; waiting grants no approval and no automatic pass. What ends the wait: for `rate_limited`, the next eligible time of the provider group; for `review_capacity_wait`, `provider_state_capacity` and `review_sequence_wait`, the `not_before` of the `wait`; for `review_invocation_pending`, the step that it names; for `execution_live`, the end of the run that holds the execution; for `remote_operation_owned`, the end of the other run's work on the submission, the verdict or the deposit; for `verification_ingest_pending`, the server showing the task of the recorded submission, which `exactory reconcile INTENT_ID` reads without a second POST; for `store_busy`, the end of the other thread's or command's work in the store (a refusal with `details.cause` names in its message the command that goes on, which is not always the refused command); for `lock_timeout`, the release of the controller's render or writer lock by its holder; for `review_provider_unavailable`, the provider schedule, a `wait` of 1, 2, 4, 8, 16 and 30 minutes after the first six failures of the turn position ([the provider schedule](research-cli.md#review-chains-and-review-series)). Then continue; when the stop came from `review-series`, run it again. The seventh provider failure ends in a terminal stop with no further schedule: `review-series` on the unchanged chain stops again with the same code, the stop stays `waiting`, and it needs the user as [Report the stop](#report-the-stop) says. Do not invent a retry schedule. |
+| `waiting` | `rate_limited`, `review_capacity_wait`, `review_invocation_pending`, `provider_state_capacity`, `execution_live`, `remote_operation_owned`, `verification_ingest_pending`, `store_busy`, `lock_timeout`, `review_provider_unavailable`, `review_sequence_wait` | A condition outside the harness that clears by itself; waiting grants no approval and no automatic pass. What ends the wait: for `rate_limited`, the next eligible time of the provider group; for `review_capacity_wait`, `provider_state_capacity` and `review_sequence_wait`, the `not_before` of the `wait`; for `review_invocation_pending`, the step that it names; for `execution_live`, the end of the run that holds the execution; for `remote_operation_owned`, the end of the other run's work on the submission, the verdict or the deposit; for `verification_ingest_pending`, the server showing the task of the recorded submission, which you can inspect with `exactory task IDENTIFIER`; for `store_busy`, the end of the other thread's or command's work in the store (a refusal with `details.cause` names in its message the command that goes on, which is not always the refused command); for `lock_timeout`, the release of the controller's render or writer lock by its holder; for `review_provider_unavailable`, the provider schedule, a `wait` of 1, 2, 4, 8, 16 and 30 minutes after the first six failures of the turn position ([the provider schedule](research-cli.md#review-chains-and-review-series)). Then continue; when the stop came from `review-series`, run it again. The seventh provider failure ends in a terminal stop with no further schedule: `review-series` on the unchanged chain stops again with the same code, the stop stays `waiting`, and it needs the user as [Report the stop](#report-the-stop) says. Do not invent a retry schedule. |
 | `harness_defect` | `review_series_no_progress` | Only the harness can cause it, and its retry schedule has ended. When the last line carries `stop_id`, request [The automatic pass](#the-automatic-pass) with it. |
 | `requested` | `review_chain_stopped` | A review stop stands, which `review-stop` or a signal to `review-series` recorded ([the stop](research-cli.md#review-chains-and-review-series)). It grants no approval and no automatic pass. To continue the chain, settle the calls of the stop, release it with `review-stop` and run `review-series` again. |
 | `decision` | Every other code | The evidence, a judgment or a limit says no, the record owes something, or the cause is unknown. Follow [Report the stop](#report-the-stop); only the user's instruction passes it. |
@@ -136,7 +137,7 @@ on its schedule as above. A `harness_defect` stop with `stop_record_error` has
 no `stop_id`, so `gate-auto-pass` cannot pass it: report the stop with the
 recording error ([Report the stop](#report-the-stop)). Only the user's
 instruction passes it. The error output of
-`exactory-math search` carries `stop_class` as well, derived from its `code` by
+`exactory math search` carries `stop_class` as well, derived from its `code` by
 the same function. The class names the next action; it creates no record and
 passes nothing by itself.
 
@@ -175,7 +176,7 @@ details); what passing it skips (the reviews or checks that the gate still
 lacks); what stays owed (the obligations, which the override records and
 `status` keeps listing); and the sentence that would instruct it, written so
 that the user can say it or decline it. Then park the run. In a study,
-`exactory-lab state set --waiting <name>` parks it and `--waiting none`
+`exactory lab state set --waiting <name>` parks it and `--waiting none`
 releases it; in a problem record, end the turn with the report; in a
 math-solver objective, `search pause` with a reason parks it, and
 `search resume` on the user's instruction releases it
@@ -219,17 +220,17 @@ read the current revision from `status`, then record the override, with
 `--check` first:
 
 ```sh
-exactory-research gate-override --file work/override.json --check --expected-revision REVISION --request-id override-readiness-1
-exactory-research gate-override --file work/override.json --expected-revision REVISION --request-id override-readiness-1
+exactory research gate-override --file work/override.json --check --expected-revision REVISION --request-id override-readiness-1
+exactory research gate-override --file work/override.json --expected-revision REVISION --request-id override-readiness-1
 ```
 
-The payload (`exactory-research example gate-override`) has `id`, `gate`,
+The payload (`exactory research example gate-override`) has `id`, `gate`,
 `instruction` and `reason`, and the optional `stop_code`, `transition` and
 `public_action`:
 
 - `id`: a new identifier. The same request replays its receipt; an id recorded
   with another payload is refused (`gate_override_conflict`).
-- `gate`: the gate that refused, one of the names that `exactory-research gate`
+- `gate`: the gate that refused, one of the names that `exactory research gate`
   accepts. For a stage move it is the gate of the step that the refusal's
   `action` names: `direction` for leaving `literature` and entering `ideate` in
   managed research (`preparation` otherwise), `execution` for leaving `ideate`
@@ -254,7 +255,7 @@ The payload (`exactory-research example gate-override`) has `id`, `gate`,
 - `stop_code`: the code of the refusal, for example `readiness_required`.
 - `transition`: `{"from": <current stage>, "to": <stage>}`, in a study only.
   It names the one move that the override permits: `to` is the stage of the
-  next `exactory-lab state set --stage`, or the current stage for
+  next `exactory lab state set --stage`, or the current stage for
   `--status done` without a stage change. `from` must be the current stage,
   and `to` must not be an earlier stage.
 - `public_action`: the exact `METHOD /path` of one public write of `exactory`
@@ -292,7 +293,7 @@ of the driver, a hook diagnostic, the code of a failed review attempt, a route
 that refuses a packet, a stop of another class, or your own diagnosis of a
 defect. The harness recorded the stop itself; you supply only its identity.
 
-Write a payload with that one field. `exactory-research example gate-auto-pass`
+Write a payload with that one field. `exactory research example gate-auto-pass`
 prints the shape, and any other field is refused with `gate_override_invalid`:
 
 ```json
@@ -303,8 +304,8 @@ Read the current revision from `status`, then run the command, with `--check`
 first:
 
 ```sh
-exactory-research gate-auto-pass --file work/auto-pass.json --check --expected-revision REVISION --request-id auto-pass-readiness-1
-exactory-research gate-auto-pass --file work/auto-pass.json --expected-revision REVISION --request-id auto-pass-readiness-1
+exactory research gate-auto-pass --file work/auto-pass.json --check --expected-revision REVISION --request-id auto-pass-readiness-1
+exactory research gate-auto-pass --file work/auto-pass.json --expected-revision REVISION --request-id auto-pass-readiness-1
 ```
 
 The pass requires all of the following conditions, each with the code of its
@@ -363,11 +364,11 @@ Then the command writes the local report
 `{code, explanation}`, `report_path` and `report_artifact`, and it sets the
 study to `write` with `status: in_progress` and no waiting marker. The move
 also records the draft workspace when no draft record exists and the metadata
-permits it, as `exactory-lab state set` does. After the commit the command
+permits it, as `exactory lab state set` does. After the commit the command
 replaces the report (`recorded: true`) and renders the views. The same request
 replays its receipt and restores the report. A store that holds an automatic
 `gate_override` needs plugin 0.81.0 or later: the released 0.80.0 opens such a
-store and takes a snapshot, but its `exactory-research status` fails with
+store and takes a snapshot, but its `exactory research status` fails with
 `KeyError: 'instruction'`.
 
 `gate_override_report` before the commit means that the local report could not
@@ -387,7 +388,7 @@ committed request is replayed with its original revision.
 
 What the pass does not do: every gate keeps refusing and keeps reporting what
 is unmet; no review, score, acceptance or decision record is created; the
-record of the pass permits no `exactory-lab state set` move, because it made
+record of the pass permits no `exactory lab state set` move, because it made
 its move when it was recorded; and no public write is sent. After the move to
 `write`, draft in `draft/` as [Go on through the direct paths](#go-on-through-the-direct-paths)
 describes, and `manuscript` keeps refusing. A later deposit needs the user's
@@ -410,7 +411,7 @@ The refusal codes and the next action:
 | `gate_override_internal_only` | The stop binds no supported hop: a `manuscript` review at `evaluate` (`scope: null`), an older stop with a `publication` scope, another stage, another role, or no study. | Report the stop. A public write needs the user's instruction. |
 | `gate_override_stop_stale` | The stage, the review target or the chain's next action changed since the stop. | Read `status`, then continue or reconcile the current review. A new stop of the current chain replaces the stale one. |
 | `gate_override_other_obligations` | The gate owes something besides the prevented review, for example a decision; the details list the `obligations`. Or a retained readiness review of the target rejects it or has a failed check; the details name the `review_id`. | Resolve them through the ordinary workflow, or report the stop. A missing decision is not a missing review. |
-| `gate_override_gate_ready` | The gate lists no obligation: it is ready. | Make the ordinary move with `exactory-lab state set`. No pass is needed. |
+| `gate_override_gate_ready` | The gate lists no obligation: it is ready. | Make the ordinary move with `exactory lab state set`. No pass is needed. |
 | `gate_override_reviews_uncovered` | A missing review has no qualifying stop of its own. | Run `review-series` on that review. One stopped reviewer waives no other. |
 | `gate_override_user_required` | An automatic pass of this hop is already recorded, under this gate name or the other one. | Report the stop. The user's instruction passes it through `gate-override`. |
 | `gate_override_budget_exhausted` | A budget is spent. | Report the stop. A recorded budget for further work, or the user's instruction, is needed; the pass adds no calls, units or executions. |
@@ -421,7 +422,7 @@ The refusal codes and the next action:
 
 Once the store holds an override with `authority: "harness"`, or the directory
 `.exactory/automatic-passes/` exists in the workspace, every write that
-`exactory` or `exactory-draft` sends from that workspace needs the user's
+`exactory` or `exactory draft` sends from that workspace needs the user's
 recorded instruction. The transports find the directory themselves, from the
 current directory upward to the nearest workspace root: a workspace that kept
 only `.exactory/automatic-passes/`, without a store or draft files, is checked
@@ -438,9 +439,9 @@ goes out:
   (`exactory post-problem`) has `post`. Every other write, a report, a vote, a
   Grand Challenge, a proof, a link, has no named gate and is covered only by an
   override whose `public_action` is its exact `METHOD /path`.
-- `exactory-draft` checks every request to Zenodo whose method is not GET,
+- `exactory draft` checks every request to Zenodo whose method is not GET,
   HEAD or OPTIONS: the record creation, each file upload, the metadata update,
-  a new version, the publish, and the Zenodo writes of `reconcile`, each by its
+  a new version, and the publish, each by its
   `METHOD` and URL path without the origin, for example
   `POST /api/deposit/depositions`. An override of the gate `publication`
   covers them all; an override with `public_action` covers the one write that
@@ -466,10 +467,10 @@ report, challenge, proof, vote or post. Otherwise the command refuses with
 write, for example the task fetch of `exactory verify`, still happens. The
 details carry `gate` and `public_action`, and either can be null. A write with
 no named gate has `gate` null. The managed path of `deposit` passes no
-`public_action`, because its concrete writes are not chosen yet. The details
-carry `next: "exactory-research gate-override"`, except the refusal of an
-unreadable store (below), whose recovery is the same command. On a managed
-path that saved an intent, a refusal after the intent claimed a step leaves no
+`public_action`, because its concrete writes are not chosen yet. Use
+`exactory research gate-override` only with the user's instruction. For an
+unreadable store, follow the recovery steps below. On a managed path
+that saved an intent, a refusal after the intent claimed a step leaves no
 pending remote step: the intent keeps an observation of kind
 `local_authority_refusal` with the code and no response, and the same command
 resumes the intent once the instruction is recorded. Then follow
@@ -497,7 +498,7 @@ In a study, make the move that the override names, and give the status of the
 new stage; `--stage` without `--status` keeps the previous status:
 
 ```sh
-exactory-lab state set --stage write --status pending --expected-revision REVISION --request-id stage-write-1
+exactory lab state set --stage write --status pending
 ```
 
 The store does not expire a transition recorded on the user's instruction:
@@ -516,27 +517,27 @@ the `manuscript` gate. A decision in the decision log satisfies no gate, and
 the closing still needs one decision for that stage, which the decision-log
 hook checks. When the user's instruction covers the closure, record its
 override, record the decision naming the override's id and its obligations,
-then set the status, reading the revision before each mutation:
+then set the status. These two lab commands use the study state directly.
 
 ```sh
-exactory-lab decide --decision "The write stage closes on the user's instruction (override-manuscript-1)." --why "context/instruction.txt; the manuscript obligations stay open." --expected-revision REVISION --request-id decide-write-1
-exactory-lab state set --status done --expected-revision REVISION --request-id stage-write-done-1
+exactory lab decide --decision "The write stage closes on the user's instruction (override-manuscript-1)." --why "context/instruction.txt; the manuscript obligations stay open."
+exactory lab state set --status done
 ```
 
 Then continue through the commands that make no claim of approval:
 
 | Step | The managed path needs | The direct path after an override |
 | --- | --- | --- |
-| Experiment | An admitted cycle (`gate execution`) | `exactory-lab probe`. Its results keep their exploratory origin and support no retained claim. |
-| Writing | `gate readiness` (or `gate manuscript-readiness`) and the `manuscript` record | The LaTeX draft in `draft/`, with `exactory-check add` and `exactory-check lookup` for its references. `manuscript` keeps refusing, so no bundle is pinned and no measurement runs. |
-| Deposit, submission, verdict | The publication and verification gates | `exactory-draft deposit`, `exactory submit` and `exactory verify`, which run on the user's instruction as before. Their `Managed record skipped` line then names the recorded overrides: `Managed record skipped (<code>): <message> Pending: <codes>. Overrides: <ids>.` After an automatic pass they first need the user's recorded instruction ([Public writes after an automatic pass](#public-writes-after-an-automatic-pass)). |
+| Experiment | An admitted cycle (`gate execution`) | `exactory lab probe`. Its results keep their exploratory origin and support no retained claim. |
+| Writing | `gate readiness` (or `gate manuscript-readiness`) and the `manuscript` record | The LaTeX draft in `draft/`, with `exactory check add` and `exactory check lookup` for its references. `manuscript` keeps refusing, so no bundle is pinned and no measurement runs. |
+| Deposit, submission, verdict | The publication and verification gates | `exactory draft deposit`, `exactory submit` and `exactory verify`, which run on the user's instruction as before. Their `Managed record skipped` line then names the recorded overrides: `Managed record skipped (<code>): <message> Pending: <codes>. Overrides: <ids>.` After an automatic pass they first need the user's recorded instruction ([Public writes after an automatic pass](#public-writes-after-an-automatic-pass)). |
 | Problem post | `gate post` and a recorded decision | The composer below, then `exactory post-problem` and `problem-post-external`. |
 | Math result and acceptance | The independent result review and `search accept` | `search set-aside` for one result, or `search end-objective` for the objective, then `search deliver-attempt` ([The math-solver controller](#the-math-solver-controller)). |
 
 For a problem, after an override with `gate` `post`:
 
 ```sh
-exactory-research export --kind problem-override
+exactory problem export --kind problem-override
 ```
 
 It needs that override, recorded for the current statement text and
@@ -585,7 +586,7 @@ A paused objective, whichever way it was paused, comes back through
 fields and the same provenance forms as the two commands below. The resume
 clears the pause, rearms continuation and replanning, and changes no
 mathematical record, so a pending result makes the acceptance step the next
-action again. The error output of `exactory-math search` carries `stop_class`,
+action again. The error output of `exactory math search` carries `stop_class`,
 derived from its `code` as [The class of a stop](#the-class-of-a-stop) states.
 The controller records no stop of its own and has no automatic pass: a stop of
 `review-series` on a native review binds no study stage, so `gate-auto-pass`
@@ -594,8 +595,8 @@ an objective is reported like a decision stop.
 
 With the user's instruction, two commands record it, each with `--check` first
 and with the current `--expected-revision` and a new `--request-id`.
-`exactory-math search set-aside CHECKPOINT --spec FILE` takes that one result
-out of the acceptance step without accepting it. `exactory-math search
+`exactory math search set-aside CHECKPOINT --spec FILE` takes that one result
+out of the acceptance step without accepting it. `exactory math search
 end-objective --spec FILE` ends the objective without a closure. The spec holds
 the user's words in `instruction`, verbatim, with the `objective_id` of
 `search status --json`, a `message_id` that labels the user's message and that
@@ -645,7 +646,7 @@ way forward:
 - Validation on the server: a product rule, not a harness stop. Supply the
   value.
 
-The decision log is a step, not a stop: `exactory-lab decide` clears it. Of the
+The decision log is a step, not a stop: `exactory lab decide` clears it. Of the
 stops that the harness itself causes, only the one on the harness-defect list
 passes on its own ([The class of a stop](#the-class-of-a-stop)); a hook that
 could not perform its check, an uncaught exception and every other failure of
@@ -670,21 +671,17 @@ passes them.
   codes. The text is cut at 120 characters and `stop_id` at 96, and
   `truncated_fields` names the cut fields. The summaries omit `cited_stops`,
   `report_path` and `recorded`: read them in the full `status` or `next`.
-- `final/overrides/<file>.json` holds each recorded override in full, rendered
-  after each recording command and by `export --kind outputs`. The file is
-  named by the id when the id is a portable file name. An automatic id holds
-  `:`, so its file is `id-<the first 32 hexadecimal digits of the SHA-256 of
-  the id>.json`, and `final/index.json` maps each file to its id
-  ([Final and intermediate outputs](research-cli.md#final-and-intermediate-outputs)).
-- The `Managed record skipped` line of the publication commands names the ids.
-- An archive that `exactory-draft package` builds after the override holds
+- Preserve any historical `final/overrides/<file>.json` and its index.
+  Check current authority against the record. A research export refreshes
+  the summary and literature inventory only.
+- An archive that `exactory draft package` builds after the override holds
   the override records under `managed-record/gate_override/` and their
   instruction artifacts, the stop records under
   `managed-record/review_series_stop/` and the report artifact of each
   automatic pass, and not the local log or the pending reports; `package`
   needs a pinned manuscript bundle (`publication_bundle_missing` otherwise).
   Those bytes become public when the archive is attached with
-  `exactory-draft deposit --sources` and the deposit is published.
+  `exactory draft deposit --sources` and the deposit is published.
 - A deposit made while the store or the local log holds an override on the
   user's instruction adds one paragraph to the record's description on Zenodo,
   after the authorship disclosure. It names the gates of those overrides only,
@@ -742,76 +739,22 @@ passes them.
 
 ## Final and intermediate outputs
 
-Every workspace of math-solver, ai-science and math-conjecturer has two output
-folders in its workspace root, which the harness generates from its records
-after each command that records something. `final/` holds the step results that
-the harness currently selects: the recorded reviews that count now in
-`reviews/<role>/`, the selected problem records in `problem/`, among them the
-further areas in `problem/areas/` and the current report of the exploration in
-`problem/reports/`, the current
-decisions, assessments, checkpoints and receipts of a study in `study/`, the
-selected and deposited manuscript bundles with their files in
-`study/manuscripts/` and the deposits in `study/deposits/`, the verification
-records in `verification/`, the delivered native attempts and closures in
-`math/deliveries/`, and the results that the math-solver controller relies on in
-`math/<controller root>/` (`attack` in the default layout). `final/history/`
-has the same layout and holds the results that a later record superseded or
-that lost their standing. `intermediate/` holds every other output, item by
-item, with its status: each reviewer turn in `reviews/<role>/<root assignment
-id>/`, where `series.json` lists every turn and every run with its status,
-error, usage, refusal, correction, the selected run and the record that adopted
-the turn, and `<NN>-<assignment id>.<run id>.json` holds the output of one
-completed run; the route probes in `reviews/routes/`; the problem candidates in
-`problem/candidates/`; the forming calls and the outcomes of their forms in
-`problem/forming/` and `problem/form-outcomes/`; the probes and the admitted
-runs of the lab in
-`lab/probes/` and `lab/runs/<admission id>/`; the bundles that were neither
-selected nor deposited, the generated score history, and the remote intents and
-observations in `study/`; copies of the citation and derivation check reports
-in `checks/`; and the controller's runs, checkpoints, proposals that were not
-admitted and invalidated results in `math/<controller root>/`. `README.md` and
-`index.json` in each folder describe the layout and list every file with the
-kind, id, revision and status of its record. Read the outputs there, and never
-copy them.
+Run `exactory research export` to render `final/SUMMARY.md` and
+`intermediate/literature/inventory.md` from the current v2 store. Preserve
+historical projections, indexes and receipts. Check the revision against
+the live record before relying on any view. Store working files separately.
+An export cannot repair a draft marker or create a readiness, manuscript,
+round or foundation review packet.
 
-The harness owns both folders. It publishes their files read-only, the guard
-hook refuses `Write`, `Edit` and `NotebookEdit` into them, and each render
-brings the files it owns up to date and lists a file that it did not write
-under `unowned`. The agent keeps its own files,
-payload files, notes and scripts, in `work/`. The work areas that records pin
-(`draft/`, `experiment/code/`, `research/probes/`, `research/runs/`, the study's
-agent folders, the controller root and the node workspaces) and the storage
-(`.exactory/`, `research/sources/`, `.search/`) are unchanged. The one exception
-is `intermediate/legacy/`: a session that owns a record from before 0.68.0 moves
-the copies that its tools wrote (for example `reviews/outputs/`) to
-`intermediate/legacy/<original path>/` once, and the index lists them as
-`legacy`. The exports keep their own folders. `export --kind problem` writes to
-`final/problem/exports/<export digest>/`, where the export digest is the digest
-of all exported files, the value that the post records as `export_digest`, and
-refuses a `--destination` outside that folder. An export whose source records
-changed moves to `final/history/problem/exports/` with its files unchanged.
-The packet exports write to
-`intermediate/reviews/packets/<assignment id>/` (`problem-openness`) or
-`intermediate/reviews/packets/<kind>-r<revision>/` (`readiness`, `manuscript`,
-`round`), with `-2`, `-3`, ... added when the folder exists, and accept any
-`--destination`, so that a reviewer can run outside the workspace. A
-`problem-openness` export whose packet a folder already holds returns that
-folder and writes no second one.
-`export --kind foundation` writes to `intermediate/literature/exports/`.
+Use `exactory problem export --kind problem` for approved problem files
+and `exactory problem openness-export --spec openness-spec.json` for an
+openness packet. Only use `exactory problem export --kind problem-override`
+under the [override rules](#stops-and-overrides).
 
-A render never changes a command's result. When it fails or falls behind,
-`status` and `next` carry `advisories` with one entry of code
-`output_views_stale`: its `reason`, the failing `path` and `error` when known,
-and the `action` `exactory-research export --kind outputs`, which renders both
-folders again. `search status` and `search next` of the math-solver controller
-carry the same advisory with the action `exactory-math search render` and the
-controller's own reasons ([Filesystem service and
-CLI](../skills/math-solver/SEARCH.md#filesystem-service-and-cli)). One of them,
-`reserved_controller_root_name`, is not repaired by the action: the controller
-root is named `deliveries`, the name of the folder of the delivered attempts and
-closures, so the harness renders nothing for that root; create the controller
-root under another name. No gate reads it, and it never replaces the scientific
-next action.
+Managed search has separate generated views. Use
+`exactory math search render --request-id ID` only when rendering is
+intended. For inspection use `exactory math search status` and
+`exactory math search next`. A render cannot authorize the next action.
 
 ## Problem creation milestones
 
@@ -853,8 +796,8 @@ the form as a claim and its disposition in the exploration kept apart. A form is
 a tentative statement and no claim: these records pass no gate and grant no
 openness, significance, proof credit or test credit
 ([Forming calls and outcomes](research-tools.md#forming-calls-and-outcomes)).
-A third command of the tool, `forming-import`, gives a record the forming
-history of another problem record whose candidate it takes up (below).
+The Rust CLI cannot import another record's forming history. Retain
+historical imports and report missing evidence before a transfer.
 
 A problem record has one subject class, and its statements, its bars and its
 post keep that class. When the statements concern another area, the record
@@ -1118,8 +1061,10 @@ Both result reviewers must receive these fields (`problem_evidence_unassessed`).
 An unavailable source stays unread. A requested formal check records the exact
 native claim, proof policy and required deliverables before verification. After
 math-solver completes that contract, deliver its authenticated closure to this
-store with `exactory-math search deliver-closure`, then bind it with
-`problem-formal-check`.
+store with `exactory math search deliver-closure --spec delivery.json --request-id ID`.
+The spec must name the destination `workspace`. Retain the delivery receipt.
+The Rust CLI has no separate formal-check binding command. Keep any
+required binding pending until verified.
 
 Record the rubric with `problem-assessment`: an evidence reference and note
 for every item, a primary ground B1 or B2 and a criterion V1 to V8. All seven
@@ -1213,19 +1158,22 @@ decision only after the current minimum and observed pair pass. `unresolved`
 openness blocks; `already_solved` redirects to the established result or a new
 statement. Changed formulations or material evidence require reassessment.
 
-For a managed problem export, run exactory-check lookup with --refs-json, --workspace and
---problem-export. An entry with status verified and verification_basis record passes the
+For a managed problem export, run
+`exactory check lookup --problem-export "$EXPORT" --workspace "$WS"`.
+Alternatively pass `--refs-json "$EXPORT/citation-refs.json"` in place of
+`--problem-export "$EXPORT"`. An entry with status `verified` and
+`verification_basis` set to `record` passes the
 citation-field check. Keep any incomplete registry-search coverage in the report.
 Separately fetch and inspect each HTTPS locator as required by the publication workflow.
 
-The only gate is `exactory-research gate post`. `status` and `next` compute the
+The only gate is `exactory research gate post`. `status` and `next` compute the
 milestone and first missing condition in the order slate, statement, attempt,
 openness, value, reviews, decision, export. They store no milestone projection.
 `status` also counts the current candidates and the latest slate's selected,
 deferred and rejected candidates, and names the latest slate. Once the record
 holds a forming call, it counts the forming calls, the forms by standing and by
 disposition, the forms without an outcome and the outcomes. Once ready,
-`exactory-research export --kind problem` writes the approved parts, projected
+`exactory problem export --kind problem` writes the approved parts, projected
 citations and digest manifest to `final/problem/exports/<export digest>/` and
 names the directory under `destination`. Check the exported
 citation locators and duplicates, pass those files to `exactory post-problem`,
@@ -1245,19 +1193,12 @@ reports it to the user, who decides what to do in the Mathematics section.
 
 A candidate can be taken up in another problem record: a record of another
 subject class, a sibling record, or a new record that names further areas.
-`problem-objections-carry` brings the bar and slate objections of the source
-into the destination. `forming-import` brings the forming history: it keeps a
-verified snapshot of the source in the destination and lists the forming
-calls, outcomes, probes, plans, runs and assessments of the source, each with
-its origin, its original id, its date and its standing. A candidate, an
-outcome and an entry of the accounts of the destination cite an imported
-record by its origin and its id, the reviewers receive it, and the derived
-parts show the forms, the runs and the counts of the source apart from the
-destination's own. The destination stays linked to the source: `gate post`
-lists `problem_forming_refresh_required` when the forming history of the
-source changed, until a new import is recorded. In the source,
-`problem-candidate-transfer` records the candidate, the destination and the
-reason ([Imported forming history](research-cli.md#imported-forming-history)).
+Use `exactory problem objections-carry` for bar and slate objections.
+In the source, record the candidate, destination and reason with
+`exactory problem candidate-transfer`. A carry or transfer cannot replace
+a verified import of forming history. Keep historical manifests and check
+each source revision, origin, original ID, date, digest and standing.
+If the import is required but absent or stale, report the gap.
 
 An exploration has ended in one of two cases. In the first case, its current
 slate selects nothing, and the record holds a post or the search continues in
@@ -1289,8 +1230,8 @@ the record holds no post, `status` and `next` name the next search step, and
 `attack_stated_question` and `next_exploration`. It holds what the record
 learned, the evidence, the plan and a reason for each earlier way that it passes
 over. A step with the way `next_exploration` names the workspace of the next
-record. In that record, `problem-search-origin` keeps what the earlier
-exploration learned ([Search steps](research-cli.md#search-steps)).
+record. Keep the earlier workspace, revision, slate, evidence, objections and
+open leads in the new workspace notes. Rust has no search-origin command ([Search steps](research-cli.md#search-steps)).
 
 The search-way identifiers and order remain unchanged. `pose_stated_item` uses a
 printed question as an open item and seeks a different first question tied to
@@ -1304,51 +1245,37 @@ they do not become new-contract first-question decisions.
 
 ## Initiate and resume
 
-Create an author study once. Keep the initial target pending while literature
-informs the prospective comparison of the objective and first approach. When
-the direction milestone commits the objective, give it `title` and `category`
-beside the statement: entering `write` records the draft workspace from them,
-and `target` refuses the two fields added to a committed objective
-(`objective_locked`). A study whose objective lacks them records the draft
-later with `exactory-draft init --title TITLE --category CATEGORY`, from the
-command's own values, and the objective does not change.
+Create an author study once. Keep the target pending until the literature
+supports a comparison of the proposed objective and first approach. Preserve
+the intended title and category for draft initialization. Choose one of
+these examples.
 
 ```sh
-exactory-lab init --dir study --slug study --expected-revision 0 --request-id initialize-study
-exactory-lab init --dir screened-study --slug screened-study --preparation-policy screened-v1 --expected-revision 0 --request-id initialize-screened-study
+exactory lab init --dir study --slug study
+exactory lab init --dir screened-study --slug screened-study --preparation-policy screened-v1
 ```
 
-The preparation policy is recorded at initialization as a preset of tool depth. `exactory-lab init`
-records the research default `lineage-v1` when `--preparation-policy` is absent,
-and `exactory-draft init` always records it: it reads the lineage and the
-classics in full, runs the bounded five-purpose loop below, and leaves every
-other cohort member unread. A verification workspace records `sampled-v1`, which
-reads a random sample of the population. The two legacy policies stay available on `exactory-lab init`:
-`exhaustive-v1` reads every cohort member and every Tier 3 reference, and
-`screened-v1` selects the preparation set through recorded screenings, audits,
-and doctrine coverage as the cohort section describes. Change the recorded policy later with `policy` and a reason. Research studies
-can change default amounts with `depth` and a recorded reason, or give consuming
-calls a depth override. Recorded work keeps its effective amounts. Verification
-keeps its fixed contract.
+The default preparation policy is `lineage-v1`. The other supported study
+presets are `exhaustive-v1` and `screened-v1`. Use `exactory research depth`
+for a supported change of amounts with its reason. Preserve historical
+amounts and the fixed requirements of verification.
 
-Change into `study`, read the user's context and constraints, and inspect the
-authoritative state. Read these first when resuming any managed stage:
+From the chosen workspace, read the user's context and inspect current state.
 
 ```sh
-exactory-research status --summary
-exactory-research next --summary
-exactory-research obligations --code abstract_reading_missing --limit 20
+exactory research status --summary
+exactory research next --summary
 ```
 
-The compact views are bounded advisory summaries of the same current evaluation;
-`obligations` pages one obligation code at a time. Run the default `status` or
-`next` only when the full nested report is needed. The common SQLite history is authoritative. JSON views, stage names, notes, and
-old receipts describe work but do not replace a current gate. Retain existing
-checkpoints, unsuccessful branches, original observations, costs, and user files.
-Use `adopt` explicitly for legacy work; use `recover` only when the Store reports
-that native rollback recovery is required. A crash does not initialize a new
-study or reset an account. The original initialization request can repair an
-interrupted layout without overwriting later state or user material.
+Use the full `exactory research status` and `exactory research next` reports
+as needed. The v2 store in `.exactory/store-v2.json` is authoritative.
+Preserve earlier checkpoints, unsuccessful branches, observations, costs
+and user files. Do not initialize over an interrupted or legacy study.
+Rust has no legacy adoption or rollback command. Before switching versions
+run `exactory research record-check --workspace W` on the v2 workspace with
+the candidate binary. Check `ready`, `revision`, `checked_records`,
+`checked_artifacts` and `issues`. Keep the original version on failure.
+Inspect native attacks and managed controllers separately.
 
 Record a versioned `intent` with the original instruction, complete objective,
 task kind, quality standard or `unspecified`, resources, artifact/publication
@@ -1371,18 +1298,18 @@ before publication. It does not enumerate or read members. For an undeposited
 study use the current date, then reconcile the publication date at deposit.
 
 ```sh
-exactory-cohort freeze --corpus arxiv --category cs.LG --published 2026-09-08 > cohort-definition.json
-exactory-research example budget > budget.json
-exactory-research budget --file budget.json --expected-revision REVISION --request-id set-budget-001
-exactory-research example collect > collect.json
-exactory-research collect --file collect.json --expected-revision REVISION --request-id collect-cohort-001
+exactory cohort freeze --corpus arxiv --category cs.LG --published 2026-09-08 > cohort-definition.json
+exactory research example budget > budget.json
+exactory research budget --file budget.json --expected-revision REVISION --request-id set-budget-001
+exactory cohort collect --workspace . --definition cohort-definition.json --expected-revision REVISION --request-id collect-cohort-001
 ```
 
 Set the preparation budget the user approved with `budget` before the costly
 work; reservation and reconciliation are automatic, and exhaustion is a
-checkpoint condition, never completion. Put the actual frozen definition into `collect.json`. Inspect the retained
-collection/page receipts and resume its collection ID until enumeration is
-complete. Under `exhaustive-v1` read every member's complete captured abstract,
+checkpoint condition, never completion. Inspect receipts with `exactory cohort status --workspace .`.
+For an incomplete collection, continue with
+`exactory cohort collect --workspace . --resume COLLECTION_ID --request-id resume-001`.
+Use a new request ID for each new operation. Under `exhaustive-v1` read every member's complete captured abstract,
 including exact-version resolution where required; every other policy reads the
 members the paragraphs below name. For each, author a `read` payload from actual
 inspections and the seven source-grounded note fields. Set `depth: "abstract"`
@@ -1390,70 +1317,28 @@ and omit `bundle_id` for an abstract reading. Its inspection uses `unit_id: null
 and covers the whole saved abstract.
 
 ```sh
-exactory-research batches --depth abstract --size 60 --destination cohort/batches
-exactory-research example read-batch > notes-001.json
-exactory-research read-batch --file notes-001.json --expected-revision REVISION --request-id read-batch-001
-exactory-research example read > abstract-reading.json
-exactory-research read --file abstract-reading.json --expected-revision REVISION --request-id read-abstract-001
+exactory research example read-batch > notes-001.json
+exactory research read-batch --file notes-001.json --expected-revision REVISION --request-id read-batch-001
+exactory research example read > abstract-reading.json
+exactory research read --file abstract-reading.json --expected-revision REVISION --request-id read-abstract-001
 ```
 
-`batches` writes the unread abstracts as files for reader agents; each reader
-returns one notes file and one coordinator records it with `read-batch`, which
-derives the whole-abstract inspection and applies the single-reading rules to
-every item. Repeat reading mutations for the members selected by the call's stated depth
-and recorded policy. Under `lineage-v1` this plain export is refused with
-`policy_inapplicable`: that policy reads no cohort member, and its abstracts come
-out of the loop export below, `batches --loop`.
+Choose either batch or individual readings for each actual inspection.
+Use the example payloads as templates and replace the examples with the
+recorded identities, inspected spans and notes before writing.
 
-Under `lineage-v1` the population is enumerated but never read as a whole. Run
-`collect` and `resume` until the collection is complete, or import an original
-OAI traversal with `import-oai-cohort`; no member owes an abstract reading.
-`gate cohort` passes while acquisition is still pending, because a pending
-collection is reported as a notice instead of an obligation, and the incomplete
-enumeration belongs in the study's recorded limitations. The stored abstracts
-serve the loop as a local source: `population-query` ranks them by terms taken
-from the target statement and the parent's title and abstract, and its matches
-are handed to `batches --loop --candidates`, as the literature section shows.
+Under `lineage-v1`, enumerate the population and query stored works for
+the literature loop. Record incomplete enumeration as a limitation.
+Under `sampled-v1`, verification needs a complete collection and a
+reproducible month-stratified sample of 1 to 100 members. Preserve the
+population digest, seed and placements. Under `screened-v1`, retain
+dispositions and reasons, read all promoted, doctrine and pending members,
+audit exclusions and cover each month with doctrine representatives.
 
-Research can draw a seeded sample with `sample` when the call provides a
-`depth` object or a current depth plan is selected. The payload retains
-`{id, collection_id, size, seed}` and resolves `sample_size`. Enumeration must
-be complete. Record actual sampled readings with `depth: "abstract"` and
-`depth_values` in `read-batch`; the draw alone supplies no reading credit.
-
-Under `sampled-v1` verification keeps its fixed contract. Enumeration must
-complete before the sample: `sample`
-refuses to draw while the collection is pending (`collection_pending`). Draw the
-sample once per verification with `{id, collection_id, size, seed}`. The draw is
-stratified by month with equal allocation, and it takes the whole population
-when the population fits within `size`. The record keeps the seed beside the
-drawn members: the draw repeats from that seed, and two verifiers of the same
-paper choose their own seeds and read different members. A verification scopes
-one frozen population: the sample names one `collection_id`, and any other
-scoped collection reports `sample_missing`. A second draw against the unchanged
-population is refused with `sample_exists`; a population that changed after the
-draw reports `sample_stale`, which a new draw clears. `batches` then exports the
-unread sampled members, and every one of those readings carries a `placement`
-judgment. The verification section below holds the recipe.
-
-Under `screened-v1`, screen every member first: `batches --screen` exports the
-unscreened members, a screener judges each one (promote with reasons, doctrine,
-exclude with no relevance, or pending), and `screen-batch` records the batch.
-Read every promoted, doctrine and pending member; read the audit sample of
-excluded members with an `audit` judgment; cover every month with doctrine
-representatives. After two consecutive batches of pending members with no
-consequential item, `screening-checkpoint` lets the remaining pending members
-stay inventoried and unread. `policy-report` shows the preparation set and,
-against an adjudicated reference file, its recall.
-
-```sh
-exactory-research batches --depth abstract --size 60 --destination cohort/screen --screen
-exactory-research example screen-batch > screen-001.json
-exactory-research screen-batch --file screen-001.json --expected-revision REVISION --request-id screen-batch-001
-exactory-research example screening-checkpoint > saturation.json
-exactory-research screening-checkpoint --file saturation.json --expected-revision REVISION --request-id saturation-001
-exactory-research policy-report --policy screened-v1
-```
+The Rust CLI cannot import an OAI traversal, draw the managed sample,
+export reader batches, record a screening checkpoint or issue a screening
+policy report. Keep any such required step pending and preserve earlier
+records. See the [cohort skill](../skills/cohort/SKILL.md).
 
 Complete abstracts reveal field coverage; consequential claims and
 doctrine from a paper require the full reading appropriate to the dependent claim.
@@ -1465,8 +1350,8 @@ Use literature tools at any stage. State how many distinct works to survey,
 how many to read at abstract depth only, how many to read in full, the required
 units, expansion levels and budget. Record the amounts actually completed,
 coverage, gaps and stopping reason. Acquire one to five exact root paper families
-when establishing a claim's literature scope. Record `roots` with the actual
-selected collection IDs. Follow captured bibliography occurrences through the
+when establishing a claim's literature scope. Keep the actual
+selected collection IDs with the roots in the research notes. Follow captured bibliography occurrences through the
 three-tier network: a root is Tier 1, read in full with its complete bibliography;
 its references are Tier 3, read at abstract depth, until the author selects a
 reference with `require-fulltext` for a major claim, novelty judgment, innovation
@@ -1488,25 +1373,21 @@ claim. The first three name the claim, lineage entry or finding they serve in
 `depends_on`.
 
 ```sh
-exactory-research acquire --file root-query.json --expected-revision REVISION --request-id acquire-root-001
-exactory-research roots --file roots.json --expected-revision REVISION --request-id select-roots-001
-exactory-research expand --file reference-query.json --expected-revision REVISION --request-id expand-reference-001
-exactory-research fulltext --file fulltext-query.json --expected-revision REVISION --request-id capture-original-001
-exactory-research bundle --file source-bundle.json --expected-revision REVISION --request-id inventory-original-001
-exactory-research read --file full-reading.json --expected-revision REVISION --request-id read-original-001
+exactory research acquire --provider arxiv --identifier 2301.00001 --expected-revision REVISION --request-id acquire-root-001
+exactory research import-fulltext --identifier arxiv:2301.00001 --file original.pdf \
+  --saved-by WHO --obtained-from URL --obtained-at RFC3339 --statement "HOW_THE_FILE_WAS_OBTAINED" \
+  --expected-revision REVISION --request-id capture-original-001
+exactory research read --file full-reading.json --expected-revision REVISION --request-id read-original-001
 ```
 
-Inventory each original body, its article boundaries and bibliography, figures,
-tables, equations, proofs, appendices, and required supplements with `bundle`.
-Inspect their actual text and visuals; acquire referenced visual assets with
-`visual` when needed. A `fulltext` reading names that bundle and inspections for
-all required units. A text extraction alone does not inspect a figure, and an
-incomplete bibliography leaves expansion pending. A figure unit of an HTML page
-that has a `style` element or a stylesheet link keeps a
-`visual_document_style_unsupported` item after its image is acquired, linked and
-inspected, so that reading stays `partial`. The figure units of a PDF capture of
-the same version, with `pdf` locators, carry no such item and can complete. Save
-unknowns and conflicts.
+Replace the example identifier and file with the exact acquired work and
+original. Supply the actual person or process that saved it, source URL,
+timestamp and provenance statement. Inspect the original, bibliography,
+equations, proofs, figures, tables, appendices and supplements. Record each
+inspected location and any missing units. A text extraction alone cannot
+verify a figure. Acquire cited works individually. Rust has no root-selection
+or expansion command. `exactory research bundle` records a publication
+bundle and cannot inventory literature.
 
 Conduct and record each search purpose separately against the current scope:
 
@@ -1524,18 +1405,12 @@ requires a scoped `direct` search and the decisive readings described below. Sav
 source dates, found works, exact scope, judgment, and remaining gaps. Judge every
 found work with a disposition (relevant, contradictory, potentially relevant, out
 of scope, duplicate, unresolved) and a reason; a later search for the same purpose
-carries its contradictory and unresolved findings forward or resolves them by name. Tool or web
-responses can be retained through `import-response` with original JSON pointer
-mappings. `import-response` with `publisher_capture` in place of `mappings`
-imports one complete captured response of the Springer Nature Meta API v2, the
-only publisher format, and records the exact DOI's complete abstract (the CLI
-reference, `import-response`). Before a later import, `import-response --preview` reports the DOI
-families of the store that the batch makes ambiguous, without writing; a real
-import continues and records the same report as `identity_conflicts`. When the
-reference of an earlier reading turns `reference_identity_ambiguous` after such
-an import, a new `bundle` of that reading's body resolves the occurrence with an
-evidence-backed `target_family`, and the new bundle's own entries can carry the
-choice too (the CLI reference, `bundle`). A `nothing-new` result still needs the captured search, including an
+carries its contradictory and unresolved findings forward or resolves them by name. Use `exactory research query --list-providers` to check supported live
+queries. Pin external responses with `exactory research artifact` and
+retain their source, request and time separately. The Rust CLI has no
+generic response import or preview. Do not count a pinned response as a
+harness-observed query. Preserve conflicting identities and justify each
+resolution against the source evidence. A `nothing-new` result still needs the captured search, including an
 actual empty results array when that is what the search returned. Under
 `lineage-v1` these five captures are stage 1 of the bounded loop described at
 the end of this section.
@@ -1594,21 +1469,20 @@ If both rounds were already recorded without completes, keep them unchanged. Rec
   Crossref does not hold it, from DataCite; `provider: "datacite"` asks
   DataCite directly. A problem export cites a work by the title and the names
   of the registry record that the store captured for its DOI or arXiv id.
-- A full text that a person saved. When `fulltext` cannot fetch a complete
-  source, `import-fulltext` records a PDF or a UTF-8 text file of the
+- A full text that a person saved. `exactory research import-fulltext` records a PDF or a UTF-8 text file of the
   workspace with the origin that the person reports. The harness labels the
   origin as reported and not verified, and the label travels with the text
   to every reviewer and into a problem export. A complete full reading of
   the text counts as a full reading.
 
 ```sh
-exactory-research example search > direct-search.json
-exactory-research search --file direct-search.json --expected-revision REVISION --request-id search-direct-001
-exactory-research search --file originals-search.json --expected-revision REVISION --request-id search-originals-001
-exactory-research search --file theory-search.json --expected-revision REVISION --request-id search-theory-001
-exactory-research search --file adjacent-search.json --expected-revision REVISION --request-id search-adjacent-001
-exactory-research search --file recent-search.json --expected-revision REVISION --request-id search-recent-001
-exactory-research grand-challenge --file grand-challenge.json --expected-revision REVISION --request-id record-grand-challenge-001
+exactory research example search > direct-search.json
+exactory research search --file direct-search.json --expected-revision REVISION --request-id search-direct-001
+exactory research search --file originals-search.json --expected-revision REVISION --request-id search-originals-001
+exactory research search --file theory-search.json --expected-revision REVISION --request-id search-theory-001
+exactory research search --file adjacent-search.json --expected-revision REVISION --request-id search-adjacent-001
+exactory research search --file recent-search.json --expected-revision REVISION --request-id search-recent-001
+exactory research grand-challenge --file grand-challenge.json --expected-revision REVISION --request-id record-grand-challenge-001
 ```
 
 Record synthesis notes from their own sources and applicability. These tools
@@ -1643,10 +1517,10 @@ research.
   and baseline; distinguish fitted values, external inputs, and derivations.
 
 ```sh
-exactory-research standards --file standards.json --expected-revision REVISION --request-id assess-standards-001
-exactory-research rationale --file rationale.json --expected-revision REVISION --request-id assess-rationale-001
-exactory-research innovation --file innovation.json --expected-revision REVISION --request-id assess-innovation-001
-exactory-research context --file scientific-context.json --expected-revision REVISION --request-id assess-context-001
+exactory research standards --file standards.json --expected-revision REVISION --request-id assess-standards-001
+exactory research rationale --file rationale.json --expected-revision REVISION --request-id assess-rationale-001
+exactory research innovation --file innovation.json --expected-revision REVISION --request-id assess-innovation-001
+exactory research context --file scientific-context.json --expected-revision REVISION --request-id assess-context-001
 ```
 
 ### The five-purpose loop (lineage-v1)
@@ -1666,17 +1540,15 @@ purposes, its disposition and the source it came from (`search`, `population`,
 `citing` or `author`).
 
 ```sh
-exactory-research search --file direct-search.json --expected-revision REVISION --request-id search-direct-001
-exactory-research population-query --terms Haar purity "random state" --limit 30 > candidates.json
-exactory-research batches --destination loop/round-1 --loop --candidates candidates.json
-exactory-research read-batch --file loop/round-1/notes-001.json --expected-revision REVISION --request-id loop-read-001   # items carry "loop"
-exactory-research loop-close --file loop-closure.json --expected-revision REVISION --request-id loop-close-001
-exactory-research require-fulltext --file lineage-parent.json --expected-revision REVISION --request-id lineage-001   # purpose lineage, depends_on
+exactory research search --file direct-search.json --expected-revision REVISION --request-id search-direct-001
+exactory research population-query --terms Haar purity "random state" --limit 30 > candidates.json
+exactory research read-batch --file loop/round-1/notes-001.json --expected-revision REVISION --request-id loop-read-001   # items carry "loop"
+exactory research require-fulltext --file lineage-parent.json --expected-revision REVISION --request-id lineage-001   # purpose lineage, depends_on
 ```
 
 A citing-papers capture is an OpenAlex query whose filter holds
-`cites:<parent id>`. Save its original response with `import-response`
-(provider `openalex`) and record it as a `recent` search response whose query is
+`cites:<parent id>`. Keep the original response, provider, parameters and acquisition time.
+Describe it as a `recent` search response whose query is
 the whole filter value: `cites:W123` for the filter `cites:W123`, and
 `cites:W123,from_publication_date:2025-01-01` when the filter also holds a date
 clause.
@@ -1708,16 +1580,12 @@ purpose was bound to that query. The record of each purpose states which.
 For each uncovered purpose, a new query is captured and up to 20 more abstracts
 are read. The loop stops when every purpose is covered, when a
 round adds no `relevant` or `contradictory` paper to any uncovered purpose, or
-when the study reaches the effective loop limit (default 100 abstract readings). At the limit,
-the uncovered purposes are recorded as gaps with the queries tried. `loop-close`
-records all five purposes at once, each `covered` or `gap`, and it keeps the
-queries every gap rests on.
-
-A registered abstract reading is one loop entry with a disposition. The study
-limit counts registered readings across rounds. If candidates exceed the effective
-limit, read them in order of how many sources returned them and record the
-remainder as unread candidates. `loop-close` records the effective limit used;
-later depth defaults leave that closure's recorded amount unchanged.
+when the study reaches the effective loop limit (default 100 abstract readings). At the limit, record uncovered purposes as gaps. Preserve the five
+outcomes, queries tried, effective limits, counts and remaining unread
+candidates in the synthesis notes. The CLI has no formal loop closure
+command. Keep that requirement pending where it applies. For local
+queries follow `next_cursor` until null, or record partial coverage.
+Prepare the reading file yourself from inspected items in `candidates.json`.
 
 | Amount | Default | Recorded or enforced by |
 | --- | --- | --- |
@@ -1796,11 +1664,10 @@ old dependencies; material or unresolved impact requires affected reassessment.
 The first result assessment checks that declaration.
 
 ```sh
-exactory-research research-decision-assess --boundary target
-exactory-research target --file complete-objective.json --expected-revision REVISION --request-id fix-complete-objective
-exactory-research gate direction
-exactory-lab decide --stage literature --decision "Plan the approved direction" --why "The current decision and its decisive evidence pass the direction gate."
-exactory-lab state set --stage ideate --status pending
+exactory research target --file complete-objective.json --expected-revision REVISION --request-id fix-complete-objective
+exactory research gate direction
+exactory lab decide --stage literature --decision "Plan the approved direction" --why "The current decision and its decisive evidence pass the direction gate."
+exactory lab state set --stage ideate --status pending
 ```
 
 The gate combines current configuration readiness with the selected decision's
@@ -1854,48 +1721,30 @@ the checkpoint's actual assessment and evidence, inherited assumptions and
 deduction, and the strategy's original failures, charges, and limits.
 
 ```sh
-exactory-research cycle --file cycle.json --expected-revision REVISION --request-id plan-cycle-001
-exactory-research research-decision-assess --boundary cycle
-exactory-research artifact --file program-artifact.json --expected-revision REVISION --request-id pin-program-001
-exactory-research admit --file admission.json --expected-revision REVISION --request-id admit-cycle-001
-exactory-research bind-run --file run-binding.json --expected-revision REVISION --request-id bind-cycle-001
-exactory-lab decide --stage ideate --decision "Run the admitted test" --why "The current plan distinguishes the hypothesis within its resource account."
-exactory-lab state set --stage experiment --status pending
-exactory-lab run code/program.py --admission run-001 --backend local --timeout 30 --expected-revision REVISION --request-id launch-cycle-001
+exactory research cycle --file cycle.json --expected-revision REVISION --request-id plan-cycle-001
+exactory research artifact --id program-001 --file code/program.py --media-type text/x-python --expected-revision REVISION --request-id pin-program-001
+exactory research admit --file admission.json --expected-revision REVISION --request-id admit-cycle-001
+exactory research bind-run --file run-binding.json --expected-revision REVISION --request-id bind-cycle-001
+exactory lab decide --stage ideate --decision "Run the admitted test" --why "The current plan distinguishes the hypothesis within its resource account."
+exactory lab state set --stage experiment --status pending
+exactory lab run code/program.py --admission run-001 --backend local --timeout 30 --expected-revision REVISION --request-id launch-cycle-001
 ```
 
 Here `run-001` is the actual admission ID and every launch argument must match its
 binding. A changed program, backend, seed, or contract needs its own current plan
 and admission. The local worker executes a private copy of the pinned inputs and
 seals observed outputs, streams, and the fallback metric's presence or absence.
-Use the supported `colab` binding only for a live runner whose resources fit the
-test; if unavailable, plan and admit a scientifically adequate local test or
-record the unmet resource condition. An existing admission cannot be silently
-rerouted.
+The Rust launcher accepts new local runs only. If local resources are
+insufficient, record the unmet requirement. A change of backend requires
+a new admission.
 
-`bind-run` and `exactory-lab run` check the admitted interpreter against the
-Python that runs them: the admitted `argv[0]` must resolve to the same file, and
-the admitted Python version must equal that Python's version. Both commands start
-with the `python3` found on `PATH`; when that is another interpreter, they fail
-with `unsupported_execution`. For an admission whose `argv[0]` is a venv
-interpreter, start both commands with that interpreter, where `VENV` is the venv
-directory:
-
-```sh
-VENV/bin/python3 "$(command -v exactory-research)" bind-run --file run-binding.json --expected-revision REVISION --request-id bind-cycle-001
-VENV/bin/python3 "$(command -v exactory-lab)" run code/program.py --admission run-001 --backend local --timeout 30 --expected-revision REVISION --request-id launch-cycle-001
-```
-
-When the admitted `argv[0]` is a symbolic link, as the `bin/python3` of a venv
-is, the worker starts that link itself, not the file it resolves to, so the
-program imports the venv's packages. For a regular interpreter file, the binding
-records its resolved path, as earlier releases did. The binding pins the resolved
-interpreter file by its path and SHA-256. Changed interpreter bytes, a changed
-Python version, or a link that now resolves to another file stop the launch with
-`execution_runtime_changed` before the launcher claims the run. If the
-interpreter changes after the claim, the worker refuses to start the program,
-and the launch returns `execution_recovery_required`. Record that run with
-`reconcile-run`, giving `resolution: "interrupted"` and a reason.
+For a Python workload, set the admission's `command.argv[0]` and the
+binding's `interpreter` to the same absolute path, such as
+`/path/to/venv/bin/python3`. The worker launches the bound interpreter.
+Keep the venv path even if it is a symlink so Python sees the correct
+packages. The binding checks that the interpreter matches the admitted
+executable. Keep the admitted script in `command.argv[1]` and preserve
+its arguments. Run the two Rust commands above directly.
 
 A binding of a venv interpreter that exactory-client 0.47.0 or earlier recorded
 names the resolved file as its path, and its launch starts that file. Its program
@@ -1910,9 +1759,9 @@ pending with its reservation retained. One exception is a run that
 exactory-client 0.47.0 or earlier claimed whose metric makes the observation
 exceed the store bounds. For such a run, `reconcile-run` fails with
 `invalid_input`, the run has an outcome but no observation, and its strategy
-admits no further run. A retry of `exactory-lab run` with its original request
+admits no further run. A retry of `exactory lab run` with its original request
 ID fails in the same way. An earlier release can also have observed such a run.
-Then a new `reconcile-run` request, and that retry of `exactory-lab run`, fail
+Then a new `reconcile-run` request, and that retry of `exactory lab run`, fail
 with `invalid_input` and change nothing if the metric nests more than 99 levels.
 [Actual execution](research-cli.md#actual-execution) in the CLI reference gives
 the bounds and a second exception for the seed of a run. A valid negative
@@ -1946,19 +1795,16 @@ have distinct allowed values. `development: null` preserves an unfinished
 assessment and leaves its development obligation unmet.
 
 ```sh
-exactory-research assess --file assessment.json --expected-revision REVISION --request-id assess-cycle-001
-exactory-research checkpoint --file checkpoint.json --expected-revision REVISION --request-id checkpoint-cycle-001
-exactory-research export --kind readiness
+exactory research assess --file assessment.json --expected-revision REVISION --request-id assess-cycle-001
+exactory research checkpoint --file checkpoint.json --expected-revision REVISION --request-id checkpoint-cycle-001
 ```
 
-Without `--destination`, the readiness packet goes to
-`intermediate/reviews/packets/readiness-r<revision>/`, or to
-`readiness-r<revision>-2`, `-3`, ... when that folder exists, and the output
-names the directory under `destination`; `--destination PATH` places it anywhere
-else, for example outside the workspace for an isolated reviewer.
+A readiness review requires delivery of the exact current evidence on a
+verified route. The Rust CLI has no readiness packet export. If the route
+cannot deliver that evidence, keep the independent assessment pending.
 
 Before that delivery, build the manuscript's claim ledger (write skill, stage 1)
-and run `exactory-research check-claims --file FILE` on its `claim_evidence`
+and run `exactory research check-claims --file FILE` on its `claim_evidence`
 array. The manuscript pin accepts a reference only when it is evidence of the
 current candidate, that is, a reference that the selected assessment, or a
 retained branch's plan or assessment, cites. The check needs the candidate but
@@ -1994,11 +1840,10 @@ value in `result.evidence` is at level 31 leaves no room for its `value-review`,
 and one at level 32 leaves no room for its `review`.
 
 ```sh
-exactory-research value-review --file result-review-a.json --expected-revision REVISION --request-id value-review-a
-exactory-research value-review --file result-review-b.json --expected-revision REVISION --request-id value-review-b
-exactory-research research-decision --file result-decision.json --expected-revision REVISION --request-id decide-result-001
-exactory-research research-decision-assess --boundary write
-exactory-research gate readiness
+exactory review value-review --file result-review-a.json --expected-revision REVISION --request-id value-review-a
+exactory review value-review --file result-review-b.json --expected-revision REVISION --request-id value-review-b
+exactory research research-decision --file result-decision.json --expected-revision REVISION --request-id decide-result-001
+exactory research gate readiness
 ```
 
 The payloads reference actual assignment outputs and exact evidence bindings;
@@ -2046,36 +1891,13 @@ limited delivery requires all old cycles to be executed again.
 
 ## ai-science: manuscript and publication milestones
 
-Entering `write` records the draft workspace when the objective carries
-`title` and `category`, no draft record exists, and no entry exists at
-`.exactory/draft.json`. The export then writes `.exactory/draft.json` (the
-marker) and creates `draft/`. Otherwise entering `write` records no draft.
-While no draft record exists, or the marker is not a regular file that holds
-the record's JSON, `status` and `next` select `draft_marker_missing` as `next`
-(the full list appends it after the other obligations), and its message names
-the step for the state:
-
-- A draft record whose marker is missing, differs or is a link: `export`.
-- A draft record whose entry is a directory or another type: move the entry
-  to an unused name in `.exactory/`, then `export`.
-- No record, and a regular file that holds a JSON object with `version`
-  absent, 1 or 2: `adopt` with `.exactory/draft.json` in `files`.
-- No record, and a link (dangling included), a directory or a file that
-  adoption refuses: move the entry to an unused name in `.exactory/`, then
-  run `status` again.
-- Neither record nor entry, and the objective lacks a field, or has both
-  while the study status is `done`:
-  `exactory-draft init --title TITLE --category CATEGORY`.
-- Neither record nor entry, both fields, and a status other than `done`:
-  `exactory-lab state set --stage write`.
-
-Take that step before the first LaTeX source. The authorship hook records
-`written_by_exactory` for a whole `.tex` file written with Write under
-`draft/` only while `.exactory/draft.json` is a file, and no later creation,
-export, adoption or move of the marker records an earlier source.
-`exactory-draft deposit` reads the paper's title from the marker. The
-[CLI reference](research-cli.md#status-projections-and-recovery) gives the
-obligation's fields and every state.
+Enter writing with `exactory lab state set --stage write`. Initialize a
+new draft with `exactory draft init --title TITLE --category CATEGORY`.
+Check the marker `.exactory/draft.json` before the first LaTeX source.
+`exactory draft deposit` reads the title from that file. For an existing
+draft with a missing or inconsistent marker, recover the verified original
+as described in [STUDY.md](../skills/ai-science/STUDY.md). A later marker
+does not establish authorship of earlier work.
 
 Draft from the reviewed evidence and field standards. Keep source support,
 source-level contradiction, unsupported attribution, and unresolved access
@@ -2083,7 +1905,7 @@ separate from scientific proof, replication, or refutation. Every quantitative
 claim keeps its conditions and evidence. Add registry-verified citations as used;
 neither a citation count nor a page count establishes research quality.
 
-Run `exactory-research check-claims --file manuscript.json` on the finished
+Run `exactory research check-claims --file manuscript.json` on the finished
 input first and resolve every listed reference, as the result milestone
 describes. A reference outside the current candidate fails the pin with
 `publication_evidence_mismatch`: the message names the first claim id and
@@ -2120,58 +1942,32 @@ execution observations as artifacts, written once per distinct export, and
 every reader resolves both that shape and the inline shape of earlier bundles.
 
 ```sh
-exactory-research check-claims --file manuscript.json
-exactory-research manuscript --file manuscript.json --expected-revision REVISION --request-id pin-manuscript-001
-exactory-research export --kind manuscript
-exactory-research manuscript-review --file manuscript-review-a.json --expected-revision REVISION --request-id record-manuscript-review-a
-exactory-research manuscript-review --file manuscript-review-b.json --expected-revision REVISION --request-id record-manuscript-review-b
-exactory-research gate publication
+exactory research check-claims --file manuscript.json
+exactory research manuscript --file manuscript.json --expected-revision REVISION --request-id pin-manuscript-001
+exactory research manuscript-review --file manuscript-review-a.json --expected-revision REVISION --request-id record-manuscript-review-a
+exactory research manuscript-review --file manuscript-review-b.json --expected-revision REVISION --request-id record-manuscript-review-b
+exactory research gate publication
 ```
 
-Without `--destination`, the manuscript packet goes to
-`intermediate/reviews/packets/manuscript-r<revision>/`, or to
-`manuscript-r<revision>-2`, `-3`, ... when that folder exists, and the output
-names the directory under `destination`; `--destination PATH` places it anywhere
-else, for example outside the workspace for an isolated reviewer. The recorded
-reviews and predictions are shown in `final/reviews/manuscript/` and
-`final/reviews/prediction/`.
+Deliver only the pinned paper and prescribed evidence to blind reviewers.
+The Rust CLI has no manuscript packet export. Do not record a review until
+the verified route has delivered the right material and returned the
+assessment. Preserve all three measurement reviews and predictions.
 
-The working files of the pinned bundle stay as pinned until its measurement is
-complete, that is, until the three measurement reviews and their predictions
-are recorded (next section). `manuscript-review` and `manuscript-prediction`
-read the PDF, the abstract, the bibliography, the claims file and the sources
-at their paths and refuse with `publication_artifact_changed` when one differs
-from its pinned bytes. Do not recompile the PDF or change those files while a
-review or a prediction of the bundle is still to be recorded. `status` names
-each differing file under `bundle_drift`, with the bundle's `bundle_digest`,
-while the measurement is incomplete. `exactory-research restore --bundle DIGEST`
-writes the pinned bytes back. It first moves each differing file to
-`.restore-backup-<32 hexadecimal digits>` in its directory and stores the moved
-bytes as a backup artifact, then writes the pinned bytes. It reports each file
-under `restored` as `{path, artifact, backup, backup_path}`: `backup` is
-`{sha256, path, size, media_type}`, with the bytes at that `path` under
-`research/sources/objects/`, and `backup_path` is the moved file, which stays
-in the working tree. It records nothing, so keep its output: no record names a
-backup. Once the measurement is complete, read the displaced edit back from
-either copy to continue it in the next revision. A process that opened the file
-before the restore continues to write to the moved file. A later write that
-opens the path again, such as a save in an editor or a new compiler run, goes
-to the working path and replaces the restored bytes, and `status` then names
-the file under `bundle_drift` again while the measurement is incomplete. The
-same command restores the files of any recorded bundle, for example the
-measured bundle before its deposit.
+Keep the pinned PDF, abstract, bibliography, claims file and sources unchanged
+until measurement is complete. There is no Rust bundle restore command.
+Preserve edits separately and recover exact pinned bytes from a verified
+copy before resuming. If the digests cannot be verified, keep the review
+pending.
 
 Managed publication uses the current exact bundle, two applicable accepting
 reviews, current decision requirements and existing citation/remote receipt checks.
 Changes invalidate affected current findings and require reassessment.
-`exactory-draft deposit` and `exactory submit` run on the user's instruction.
+`exactory draft deposit` and `exactory submit` run on the user's instruction.
 Distinguish quality-conditioned publication from an unconditional named endpoint
-and supported limited delivery. The deposit records the study's publication
-receipt when the publication and round gates pass; the submit records the
-submission receipt when that publication receipt names this exact bundle and the
-submit names its record. Otherwise they create the record or request directly,
-with one `Managed record skipped` line when a store refuses the receipt.
-Reconcile an unknown remote intent before any new managed write.
+and supported limited delivery. Keep the actual Zenodo response and verification ID bound to the reviewed
+bundle. Verify uncertain remote outcomes before retrying. A direct API
+response alone cannot supply a missing managed receipt.
 
 ## ai-science: continuation after manuscript measurement
 
@@ -2221,17 +2017,15 @@ or shared objective. Explain relevant prior obstructions and preserve complete
 claim dispositions; do not fabricate a positive claim deduction to permit a pivot.
 
 ```sh
-exactory-research manuscript-prediction --file prediction.json --expected-revision REVISION --request-id predict-001
-exactory-research contribution-analysis --file contribution-analysis.json --expected-revision REVISION --request-id analyze-contribution-001
-exactory-research research-decision --file post-measurement-decision.json --expected-revision REVISION --request-id decide-measurement-001
-exactory-research research-decision-assess --boundary round
-exactory-research gate round
+exactory research manuscript-prediction --file prediction.json --expected-revision REVISION --request-id predict-001
+exactory research contribution-analysis --file contribution-analysis.json --expected-revision REVISION --request-id analyze-contribution-001
+exactory research research-decision --file post-measurement-decision.json --expected-revision REVISION --request-id decide-measurement-001
+exactory research gate round
 ```
 
 These commands consume actual completed review, work-item and dossier records;
-use `example` and the CLI reference for the adapter payloads. Old `round`,
-`round-review` and `round-admit` commands use the same canonical decision and
-assessment, not a second strategic approval loop. Continue projects an approved
+use `example` and the CLI reference for the adapter payloads. The earlier round commands are historical. Rust uses the recorded
+research decision and the round gate. Continue projects an approved
 investigate/pivot action with a next tranche. Stop separately records whether
 research on the branch ends, the result is ready for manuscript preparation, or
 an authorized limited delivery applies. An approved canonical round decision with action `investigate` or `pivot`
@@ -2250,7 +2044,7 @@ Within a round, refresh the downstream/next-step/exemplar/change questions where
 new evidence or scope requires it and retain applicable preparation requirements.
 Use the stored goal and its success/failure conditions to guide cycles. Keep old
 claim identities and explicit revised or withdrawn scope; complete groups may
-share a common reason when every member is enumerated. `round-assess` records
+share a common reason when every member is enumerated. Record in the assessment
 what the promised goal actually achieved, including failure. Reuse that factual
 assessment in the next canonical decision.
 
@@ -2327,20 +2121,9 @@ verification and native verification nodes, are out of scope for this release.
 The problem-creation orchestration of `math-conjecturer` adopts Version 7 when
 `problem-init` creates its configuration.
 
-A study at `write` whose objective predates the fields `title` and `category`
-keeps that objective: `target` refuses the two fields on a committed
-objective, and the study does not need them. `status` lists
-`draft_marker_missing` and names the step for the state. When the workspace
-holds neither a draft record nor an entry at `.exactory/draft.json`,
-`exactory-draft init --title TITLE --category CATEGORY` in the study root
-records the draft from its own values and writes the marker. A regular file
-there that holds a JSON object with `version` absent, 1 or 2, with no draft
-record, is adopted with `adopt` (`.exactory/draft.json` in `files`), and
-`init` refuses the directory while that file exists. A link, a directory or a
-file that adoption refuses is first moved to an unused name in `.exactory/`,
-and `status` then names the next step. A draft record whose marker is missing
-or differs is written again with `export`. No step records authorship for a
-source written before the marker.
+For a study whose objective predates the title and category fields, keep
+the objective unchanged. Initialize a new draft with the agreed values or
+recover the verified marker for an existing draft.
 
 ## Verification and native mathematics
 
@@ -2354,28 +2137,20 @@ Keep historical prior art tied to the version that existed at the target's date.
 Current work can explain a result without becoming earlier prior art. Author
 innovation goals and contribution targets are not verification prerequisites.
 
-After binding the task-only server response, use a probed actual reviewer route
-and a `review-assignment` with role `verification`, `dossier_id: null`, and
-`context.verification_task_id` equal to the bound task digest. `review-run`
-returns `{verdict, checks}` for that exact paper and its prepared evidence.
-Keep soundness, novelty and impact separate. `bind-verdict` requires
-`assessment.assignment_id`, the same actual assessor and the unchanged returned
-body and checks. Fresh context labels and manually imported reviewer text do not
-establish verified independence. The [decision reference](research-decisions.md)
-specifies route controls; it adds no author strategic gates to verification.
+Fetch the task-only response with `exactory task IDENTIFIER`. Managed
+review requires the exact task binding, a probed route, the assigned
+reviewer's identity and the unedited observed verdict and checks. Keep
+soundness, novelty and impact separate. Rust cannot bind a task or verdict.
+An artifact copy, a fresh context label or an imported answer cannot grant
+that authority. Keep any missing binding pending.
 
-Under `sampled-v1` the verifier's population work is the sample. Draw it, read
-every sampled abstract completely with a placement judgment, and read at most
-ten core papers in full. The five search purposes are optional here: record one
-for a finding that needs prior-art or contradiction evidence. A recorded search
-still needs the current literature scope.
+Under `sampled-v1` use the verified sample, read every selected abstract
+and record each placement. If the managed draw is unavailable, report the
+gap. Once you have inspected the evidence, use the actual IDs and notes.
 
 ```sh
-exactory-research sample --file sample.json --expected-revision REVISION --request-id draw-sample-001
-exactory-research batches --depth abstract --size 50 --destination cohort/sampled
-exactory-research read-batch --file cohort/sampled/notes-001.json --expected-revision REVISION --request-id read-sample-001   # items carry "placement"
-exactory-research require-fulltext --file core-reference.json --expected-revision REVISION --request-id core-001   # purpose core, depends_on
-exactory-research bind-verdict --file verdict-assessment.json --expected-revision REVISION --request-id assess-verdict-001
+exactory research read-batch --file notes-001.json --expected-revision REVISION --request-id read-sample-001
+exactory research require-fulltext --file core-reference.json --expected-revision REVISION --request-id core-001
 ```
 
 A placement states whether the target ranks `above` or `below` the sampled
@@ -2390,25 +2165,19 @@ captured query keeps its top 10 hits, and a verification registers at most 20
 abstract readings from search hits, each carrying `search_hit: true`
 (`search_reading_limit_reached` beyond that). A native capture also enumerates
 completely, so write the query narrow enough to return at most ten results in
-total, or import the results as a mapped capture and acquire each kept hit with
-`acquire` before it is read.
+total, and acquire each kept hit with `exactory research acquire` before reading it.
 
-`status` reports the percentile, the band and the placement counts under
-`limits.sample`. The verdict body carries that percentile and band, and
-`bind-verdict` refuses `prediction_mismatch` when the sample places no member,
-when the body states a different percentile, when its band does not contain the
-sample band, or, when more than 20 sampled members are unplaced, when its band is
-no wider than the sample band.
-
-`exactory verify` sends a verdict from any directory; a verification workspace that
-bound the verdict with `task --bind` and `bind-verdict` also records its receipt.
+Derive the percentile and band from the actual placements. At least one
+member must be placed. Include the sample band and widen it if more than
+20 members were unplaced. A direct `exactory verify IDENTIFIER --file verdict.json`
+requires the user's authorization and provides no managed binding.
 The [verification skill](../skills/verify/SKILL.md) states the direct procedure.
 `requestedByViewer` identifies the request opener and proves no authorship.
 
 For a native mathematical research attack, common preparation is optional:
 the schema-3 proposal may use `foundation: null` and records its stable common
-review workspace once. An optional foundation exports with `--kind native`
-for independent review of its exact retained evidence. Verification retains
+review workspace once. Use `exactory research foundation` to inspect preparation.
+Preserve the exact evidence separately for independent review. Verification retains
 the required current foundation and exact-source claim binding.
 Preserve the native original claim, novelty and strategy studies,
 proof checks, budgets, accounts, failed-method history, and checkpoint lineage.
@@ -2440,8 +2209,7 @@ origin failures, or, for the abstract of a non-arXiv work, complete registry cap
 from every registry that addresses its identifiers (or the saved import of a `url:` work) with no abstract in any of them. Critical sources stay
 pending until the actual dependency is resolved.
 
-On resume, read `status --summary`, `next --summary`, the `obligations` page for
-the code in hand, the search tree and relevant checkpoint records, and the
+On resume, read `status --summary`, `next --summary`, the search tree and relevant checkpoint records, and the
 current gate for the intended next action; run the default `status` only when
 the full nested report is needed. Continue independent work
 within the remaining authorized resources. When a required condition prevents

@@ -8,7 +8,7 @@ description: Use when a study needs an exploratory calculation at any stage, an 
 Read the [research constitution](../../RESEARCH_CONSTITUTION.md) and execute the
 [managed research workflow](../../docs/research-workflow.md) and
 [scientific contribution decisions](../../docs/research-decisions.md). Begin or resume with
-`exactory-research status --summary` and `next --summary`. Keep the complete objective, admitted cycle,
+`exactory research status --summary` and `next --summary`. Keep the complete objective, admitted cycle,
 resource account, advisory preparation, and exact output contract in view.
 This is a [tool](../../docs/research-tools.md) available at every stage.
 The caller states the question, depth and budget. Record effective amounts,
@@ -17,13 +17,13 @@ gates that accept a direction or result; a tool record grants no approval.
 
 ## Probe before or during any milestone
 
-Use `exactory-lab probe` for a quick calculation before choosing a theme, while
+Use `exactory lab probe` for a quick calculation before choosing a theme, while
 comparing approaches, or during a later stage. Configuration is required; a
 target and admitted cycle may still be absent. State the exact question, program,
 inputs and wall-time allowance:
 
 ```sh
-exactory-lab probe --id example-001 --question "Does the small example satisfy the conjectured relation?" \
+exactory lab probe --id example-001 --question "Does the small example satisfy the conjectured relation?" \
   --script experiment/check.py --input experiment/data.json --output-dir results --timeout 30
 ```
 
@@ -41,7 +41,7 @@ watchdog enforces the deadline after worker loss even without a retry. It writes
 `supervisor-timeout.json`, terminates the program group, verifies termination
 and writes `supervisor-terminal.json`. A later retry records the outcome and
 reconciles actual usage before releasing the reservation.
-When `exactory-lab probe` is refused with `store_busy`, read its message and run
+When `exactory lab probe` is refused with `store_busy`, read its message and run
 the same command again with the same `--id`. When a write of the probe was
 refused, the message says what was recorded and what that command does next.
 Use a new id only when the message says so.
@@ -93,36 +93,26 @@ exact backend, seed, timeout, paths, outputs, and usage. These are prerequisites
 for debugging, tuning and plotting when they form part of that planned execution,
 including a return from manuscript revision. Quick exploratory work uses the
 probe contract above. Planning and admission require configuration and a current
-cycle decision; the complete synthesis report remains advisory. Launch with the actual admission ID:
+cycle decision. The complete synthesis report remains advisory.
+
+For a Python workload, put the absolute path to the venv's `bin/python3` in
+the admission's `command.argv[0]` and the binding's `interpreter`. Keep that
+path even when it is a symlink so the worker uses the venv's packages. Put
+the script in `command.argv[1]`. Invoke the Rust CLI directly for both steps.
 
 ```sh
-exactory-lab run code/program.py --admission run-001 --backend local --timeout 30 \
-  --expected-revision 42 --request-id launch-cycle-001
-```
-
-The admitted `argv[0]` must resolve to the Python that runs `bind-run` and
-`exactory-lab run`. For a venv interpreter, start both with it, where `VENV` is the
-venv directory:
-
-```sh
-VENV/bin/python3 "$(command -v exactory-research)" bind-run --file run-binding.json \
+exactory research bind-run --file run-binding.json \
   --expected-revision 41 --request-id bind-cycle-001
-VENV/bin/python3 "$(command -v exactory-lab)" run code/program.py --admission run-001 \
+exactory lab run code/program.py --admission run-001 \
   --backend local --timeout 30 --expected-revision 42 --request-id launch-cycle-001
 ```
-
-The worker then starts that venv interpreter, so the program has the venv's packages.
-The launch of a binding that exactory-client 0.47.0 or earlier recorded starts the
-resolved file instead. To give the program the venv's packages, admit and bind a
-new run.
 
 Use the current revision and exact bound values, as described in the workflow.
 `cycle`, `admit` and `bind-run` accept `--check`, which reports the first refusal
 from one snapshot of the store and records nothing: an accepted check of `cycle`
-is no plan, and `admit` needs the recorded plan. `exactory-lab run --check` and
-`exactory-lab probe --check` are refused with `check_unsupported` before the
-launcher reads anything, because the launcher runs a program, and
-`reconcile-run --check` is refused for a new request.
+is no plan, and `admit` needs the recorded plan. Lab launches and probes
+refuse `--check`. For an interrupted run, preview reconciliation with
+`exactory research reconcile-run --file reconciliation.json --check`.
 The worker executes a private copy of pinned inputs and seals the observed output
 inventory. Metrics may be printed as JSON or written to the bound fallback path,
 but a process exit or metric alone is not a scientific assessment. Read the saved
@@ -151,7 +141,7 @@ with the same request ID reconciles the existing execution. When the program nev
 started, the same request starts it. That is the case for a run that no record
 released, that has no outcome, and whose folder holds no stream and no terminal
 outcome. The program of an admission never runs a second time. When
-`exactory-lab run` or `reconcile-run` is refused with `store_busy`, read its
+`exactory lab run` or `reconcile-run` is refused with `store_busy`, read its
 message and run the command that it names. After the program ran, that command
 records the run from the kept files. For a Colab job that no record released,
 that command records the release. It is then refused with
@@ -184,7 +174,7 @@ A result reference cites a whole output of any media type with
 `{"kind": "pdf", "page_index": 0, "printed_page": null, "region": [0, 0, 1, 1]}`,
 where the page count comes from `pdfinfo` on the output bytes. The reference's
 `artifact` must equal the output descriptor that the execution recorded. Take
-the three values from the object that `exactory-lab run` or `reconcile-run`
+the three values from the object that `exactory lab run` or `reconcile-run`
 printed for the run: `execution_id` from its `execution_id`, and `output_id`
 and `artifact` from the `id` and the `artifact` of the entry of its `outputs`
 list, unchanged. Both fields are null when the store holds no execution for
@@ -249,8 +239,8 @@ pipeline and retain pending or unaffordable requests as unresolved. A request
 response is not a final `value-review`; both final bars must exist before the
 slate is released. Reuse unaffected existing bars when the intent is unchanged.
 
-Record the evidence-bound `research-decision` and run
-`research-decision-assess --boundary write` with the current readiness gate.
+Record the evidence-bound decision with `exactory research research-decision`.
+Review its applicability to writing and run `exactory research gate readiness`.
 `develop_manuscript` needs both supported claims and a worthwhile realized
 consequence. Version-2 decisions require `q1_venue` passed in both reviews on
 the realized supported advance and actual evidence. `deliver_requested` can use an existing unconditional delivery
@@ -259,7 +249,7 @@ An explicit quality condition remains binding. Selected source-limited publicati
 contracts retain `gate manuscript-readiness`; whole-objective `gate readiness`
 continues to report the original objective. After an override of a gate
 ([Stops and overrides](../../docs/research-workflow.md#stops-and-overrides)),
-`exactory-lab probe` is the path for a calculation; `run` still needs its admission.
+`exactory lab probe` is the path for a calculation; `run` still needs its admission.
 
 Address findings with source corrections, appropriate validity checks, or further
 scoped cycles and affected independent reassessment. A material disagreement uses
@@ -272,7 +262,7 @@ Prepare result summaries and plots with stated units, populations/denominators,
 intervals, outcomes, baselines, uncertainty, and actual evidence references.
 Record every reportable claim in `evidence/claims.json`, including unknown or
 inapplicable dimensions with reasons. Check derived equations with
-`exactory-derive check` where applicable and report the check's actual scope.
+`exactory derive check` where applicable and report the check's actual scope.
 
 Report the supported result, comparisons, validity limits, failed approaches,
 remaining objective, and resource usage. Resume from current status, retained

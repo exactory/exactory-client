@@ -40,6 +40,15 @@ release note. Before you update a waiting agent or adopt an existing attack, rea
 the changelog and the [upgrade notes of 0.39.0](docs/releases/0.39.0.md). An
 update does not resume paused research or reset its budget.
 
+### Native CLI
+
+From a checkout, run `./scripts/install.sh` for a standalone `exactory`
+executable in `$HOME/.local/bin`, or choose a directory with `--dest DIR`.
+For a plugin install, run `./scripts/install.sh --plugin-bin` from the
+plugin root. Use `exactory --version` to confirm the selected runtime.
+The 0.95.3 plugin includes nine executable regular files as legacy
+compatibility aliases. New workflows need only the unified launcher.
+
 ### Claude Code
 
 ```
@@ -66,8 +75,8 @@ Start a new session, then open `/hooks` and review and trust the changed hooks;
 Codex skips a changed hook until it is trusted.
 
 Codex uses separate skill entrypoints and hooks. They call the shared workflows
-and Python commands. See the [Codex guide](codex/README.md) for command paths
-and independent reviewer requirements.
+and the Rust CLI. See the [Codex guide](codex/README.md) for installation,
+command paths and hook diagnostics.
 
 ### Antigravity
 
@@ -146,7 +155,7 @@ the file. The key stays valid until you revoke it on that page.
 The plugin never asks for the key in chat, never prints it, and the key never
 appears in a payload.
 
-`exactory-lab keys` prints which credentials this environment holds, what each
+`exactory lab keys` prints which credentials this environment holds, what each
 one unlocks, and what a study still does without it. It never prints a value.
 
 ## What runs without a key
@@ -186,8 +195,8 @@ observed input of each invocation rather than the reviewer's self-report.
 
 Investigations execute prospectively admitted cycles. The manuscript receives
 separate blind measurement and publication reviews. One canonical decision
-serves target, cycle, writing, publication and round boundaries; `round-admit`
-adapts an approved continuation without a second strategic approval. An approved
+serves target, cycle, writing, publication and round boundaries. An approved
+continuation requires no second strategic approval. An approved
 investigate/pivot round decision can return from `evaluate` to `literature`.
 Authorized deposit and submission follow the exact bundle's publication gates.
 The [research constitution](RESEARCH_CONSTITUTION.md) and
@@ -196,10 +205,10 @@ The [research constitution](RESEARCH_CONSTITUTION.md) and
 
 The agent develops hypotheses, writes and runs experiment code, and drafts the
 paper. Independent assessors review actual evidence and the manuscript. A study is one
-workspace, created by `exactory-lab init`; the loop reads `context/` at the
+workspace, created by `exactory lab init`; the loop reads `context/` at the
 start and at every improvement iteration, so the user drops material in as it
-runs. Experiments run on a pluggable compute layer (`local` by default, `colab`
-for GPU nodes, see [`colab/README.md`](colab/README.md)). Invoking the study
+runs. The Rust launcher runs admitted experiments locally. See the
+[Colab runner notes](colab/README.md) for the separate queue protocol. Invoking the study
 authorizes every stage, including deposit and submission. The shared workflow
 preserves resource limits, pending evidence and review obligations, and the pacing
 the user names. A mechanical gate does not certify scientific truth or a breakthrough.
@@ -244,11 +253,13 @@ Version 6 and its fixed contract in this release. See the
 
 ## CLIs
 
-Eight commands are available in the plugin's `bin/` directory. Each uses Python 3.9+
-with the standard library only. In Codex, the [runtime guide](codex/README.md)
-sets this directory on PATH for each shell call.
+Use the unified Rust CLI from the user workspace. Run `exactory --help`
+to list command groups and `exactory research --help` for research operations.
+The [Codex guide](codex/README.md) and [Antigravity guide](antigravity/README.md)
+show how to set PATH for each shell call. The launcher needs no Python
+interpreter. Individual workloads can require their own environments.
 
-**`exactory`** is the transport to the API:
+**Market commands** use the same executable.
 
 ```
 exactory login --email you@example.org
@@ -302,24 +313,27 @@ verifies every citation locator before it posts.
 Each command prints JSON on success. On failure it prints one error message on
 stderr and exits non-zero.
 
-**`exactory-cohort`** freezes the population a study is read against. `freeze`
+**`exactory cohort`** freezes the population a study is read against. `freeze`
 computes the field and the six-month window from the paper's own fields, with
 no network call, or from the source API as a fallback. This is a population
-definition; `exactory-research collect` enumerates its members and retains page
+definition; `exactory cohort collect` enumerates its members and retains page
 receipts. Actual reading records are separate from acquisition.
 
-**`exactory-research`** owns the shared SQLite research record. It acquires exact
-sources, records reading and synthesis, plans and admits cycles, binds actual
-execution, retains assessments and checkpoints, and exports real review inputs.
-`status --summary` and `next --summary` expose current obligations in a bounded
-form, `obligations` pages one code, and `gate` evaluates the intended action.
-`example OPERATION` returns the actual payload shape. Reading batches, search
-dispositions, resource budgets, the screened preparation policy, and neutral
-reviewer packets are described in the CLI reference. See the
-[CLI reference](docs/research-cli.md) for all operations, reliable request retries,
-explicit legacy adoption, recovery, and native mathematical foundation delivery.
+**`exactory research`** reads and updates the v2 store in
+`.exactory/store-v2.json`. Use `exactory research status --summary` and
+`exactory research next --summary` to resume. Check the intended action
+with `exactory research gate ACTION`. Before switching versions, run
+`exactory research record-check --workspace W` with the candidate binary.
+Check `ready`, `revision`, `checked_records`, `checked_artifacts` and `issues`.
+The check verifies referenced artifacts. It cannot migrate an older store.
 
-**`exactory-check`** keeps citations honest. `add` fetches a reference from
+Use `exactory research example --list` to find payload templates. Confirm
+the operation with the group's help before using a template. Problem
+records use `exactory problem`, independent reviews use `exactory review`,
+and cohort collection uses `exactory cohort collect --workspace W`.
+See the [CLI reference](docs/research-cli.md) for payloads and provenance.
+
+**`exactory check`** keeps citations honest. `add` fetches a reference from
 the registry (Crossref, DataCite, or the arXiv API) and writes the BibTeX
 entry itself. As a result, an entry cannot carry a wrong title or author
 list. `add --arxiv-id` cites the published version when the arXiv record or
@@ -331,7 +345,7 @@ citation are warnings. `lookup` writes a report to
 non-zero when the citation gate does not pass. The gate also fails when the
 bibliography or the manuscript changed after the report.
 
-**`exactory-draft`** manages the paper workspace. `init` creates the layout,
+**`exactory draft`** manages the paper workspace. `init` creates the layout,
 `package` writes a ZIP of the code, inputs, outputs and records behind a pinned
 manuscript for the deposit's sources archive, and `deposit` sends the built PDF
 and sources to Zenodo. The sandbox API and
@@ -349,122 +363,130 @@ It records a published deposition and stops. It continues a draft only when its 
 For a fresh draft that a plain run recorded, it stops before any write and says to delete the draft first.
 After a failure leaves a fresh draft without a problem journal, delete it with the Delete button before retrying.
 
-**`exactory-lab`** owns an Exactory AI Science study. `init` creates the study
-workspace and its git repository, `keys` reports which credentials the
-environment holds and what the study does without each one, `state` and
-`decide` drive the study state machine and its append-only decision log, and
-`run --admission ID` executes the exact prospectively admitted and bound script
-on a compute backend (`local`, or `colab` via `colab-status` and
-`colab-serve`), confined to the workspace and recording a result the experiment
-journal is built from.
+**`exactory lab`** manages a study. Start with
+`exactory lab init --dir study --slug study`. Use `exactory lab keys` for
+credential availability, `exactory lab state show` for the current stage
+and `exactory lab decide` for decisions. Bind an admitted workload with
+`exactory research bind-run` and launch it with
+`exactory lab run code/program.py --admission ID --backend local`.
+Keep the workload interpreter and arguments in the admission and binding.
 
-**`exactory-derive`** checks a paper's equation manipulations. `check` reads a
-JSON list of steps, each an evaluable `from` and `to` expression with the
-variables' ranges, and, using only a whitelisted arithmetic grammar (never
-`eval`), finds a point where the two sides differ. Such a point is a
-counterexample: the step is invalid, and the witness is reproducible. Agreement
-is soft evidence. When SymPy is installed it adds a symbolic verdict, but it is
-never a hard dependency. Each step is an object whose `vars` maps every variable
-name to a `[low, high]` range. Each bound is read with Python's `float()`, so
-`true`, `false` and a numeric string such as `"1"` count as numbers. A step is
-`unparseable`, which means not checked, when it is malformed or an expression
-cannot be evaluated at a sampled point. A bound that `float()` cannot read also
-makes the step `unparseable`. A sampled point at which a side has no finite
-value is skipped, and a step with no other point is `unparseable` too. A complex
-side of a witness is given as its `real` and `imag` parts. A witness point keeps
-the sampled values. With a range bound beyond the float range, a sampled value
-can be `Infinity`, `-Infinity` or `NaN`, which standard JSON lacks. A steps file
-fails with exit code 2, and no step is checked, when it is not a readable JSON
-list or nests more than 32 levels.
+**`exactory derive check --steps-file steps.json`** checks a list of
+equation steps with `from`, `to` and variable ranges in `vars`. A witness
+that the sides differ refutes the step. Agreement at sampled points alone
+does not prove it. Treat `unparseable` steps as unchecked.
 
-**`exactory-math`** runs the harness of the `/exactory:math-solver` skill
-from the user's workspace. A managed objective starts with `search init`,
-a schema-3 proposal, observed independent review and `search admit`.
-Research can use `foundation: null` with a stable common review workspace,
-or retain an optional exported foundation. Verification keeps its required
-current foundation and exact-source binding. The controller preserves the complete
-objective, proof standard, evidence graph, finite task admission, resource
-accounts, and checkpoint lineage. `search status` and `search next` identify the
-current action; a recorded pause requires an authorized explicit resume.
+### Native math and managed search in 0.95.3
 
-Admission creates the native workspace under `attack/<slug>/`. Within it,
-`check-problem`, `plan`, `rank`, and
-`check-unit` validate what the solver writes into it; `journal add` appends one
-move after checking that it is where the attack stands (the walk opens with the
-first strategy of the solver's ranking and grows one admissible step at a time,
-each step citing the record; the entry is one the strategy dispatches; the
-trigger is read from a settled shape field; the steps it ran have results; the
-move budget holds); `budget` prints that budget's state; `fail` ends a strategy
-and re-plans; `stall` writes the cash-out inventory once a cash-out rule holds,
-and refuses before; `verify` runs a deterministic step's check; `check-unit`
-reads a unit's evidence and ledger against its form and stamps the unit it
-accepted; `finish` closes the workspace once every unit is checked, drafted,
-and evaluated; `task` keeps the action list; and `status` prints where the
-attack stands and the next step, derived from the record. `skill-dir` prints
-the directory that holds the skill's own strategies and entries, which the
-solver reads as it works.
+Run math commands from the workspace. The default `--attack-root` is
+`attack`. Relative roots resolve under `--workspace-root` (alias `--workspace`) or the caller's
+directory. An absolute root stays absolute. For an existing native attack,
+start with `exactory math status SLUG` and `exactory math budget SLUG`.
+Use controller commands only for a managed root with `.search/tree.json`.
+Read `exactory math search status` and `exactory math search next` there.
+A pause requires an authorized resume. Consult `exactory math search help`
+for supported commands and their inputs.
 
-After new evidence, the controller can require reviewed strategy reassessment,
-including retained failed methods. Research validates retained pinned foundation
-evidence independently of current common preparation. Verification retains
-current preparation checks and applicable reviewed foundation amendments. Legacy `init` and `--from` remain part of
-the unmanaged native interface; managed children use reviewed controller proposals.
-Local `finish` does not complete the controller's root objective. See the
-[native controller contract](skills/math-solver/SEARCH.md) for its exact rules.
+A standalone attack starts with `exactory math init SLUG`. Managed search
+uses a contract, reviewed proposal and admission to create the native
+workspace. Use `check-problem`, `plan` and `rank` before making moves.
+The following rules apply to the native journal under either workflow.
 
-A session can end before an attack does. The record is the save: every
-harness command writes its file the moment it accepts, and five hooks hold
-the workspace to the flow and carry it across sessions. Outside an attack
-workspace they do nothing.
+- **Moves.** Each attack gets at most three passes of eight moves. Use
+  `next_move` and `current_pass` from the budget for the next append.
+  Normally moves 9 and 17 start passes 2 and 3. After move 24 the last
+  pass is full and `next_move` is null. A null value blocks spending even
+  if `moves_remaining` is positive. Historical early pass changes forfeit
+  unused slots. Inconsistent old labels produce diagnostics without
+  rewriting earlier journal bytes.
+- **Admission.** `exactory math journal add SLUG --json MOVE_JSON` checks
+  the projected move and pass, admitted strategy and study, ranking, walk,
+  citations, steps, costs and results. Use a catalogue entry allowed by the
+  opening or an explicitly declared custom pair. Each trigger must resolve
+  to a settled field in `problem.json`. For a managed node, reserve the
+  move first with `exactory math search begin NODE --request-id ID`.
+  The matching append acknowledges that reservation without a second
+  objective charge. Local, account and objective limits apply independently.
+- **Stopping.** A closing move, exhausted budget, three consecutive failures
+  across passes or a completed plan with no openings blocks another append.
+  `exactory math fail SLUG STRATEGY` ends the strategy, resets the failure
+  window and replans without refunding moves. When cash-out is due,
+  `exactory math stall SLUG` writes the inventory. Do not resume moves
+  after inventory or finish.
 
-- **Harness files.** A Write or an Edit to a file that the harness or a hook
-  writes (`journal.jsonl`, `openings.json`, `parent.json`, `tasks.json`,
-  `activity.jsonl`, a step's `result.json`, a unit's `check-unit.json`,
-  `units/FINISHED.json`) is denied. A shell command that writes (a word that
-  begins with `>`, or `tee`, `cp`, `mv`, `rm`, `truncate`, `dd` or `sed -i`) is
-  denied when one of its words names such a file by a path that contains a `/`,
-  resolved from the command's working directory. This check reads words, not
-  write targets: it also denies a writing command that only reads such a file,
-  and it misses a bare file name, a write after a `cd`, `2>`, `&>`, `>|file`
-  without a space, and `dd of=`. In an `attack/<slug>` workspace, the denial names the command that
-  writes the file, or, for `activity.jsonl`, the hook that writes it. In a
-  managed search tree (a workspace whose parent holds `.search/tree.json`), the
-  managed guard denies these writes first, with its own message.
-- **Unit flow.** A write under `units/<n>/` is denied until `stall` wrote the
-  inventory, and a `draft.md` or `evaluation.md` is denied until `check-unit`
-  stamped the unit as it stands.
-- **Activity.** After a Write or Edit under an attack workspace, one line goes
-  to its `activity.jsonl`. The same happens after a harness command
-  (`exactory-math` or `attack.py`) that names the attack. A harness command
-  whose own arguments include `--check` leaves no entry, because a check writes
-  nothing. The line holds the time, the tool, the file or command, the
-  host-qualified session and whether it was a harness command. An ordinary
-  shell command that names a path under the workspace is recorded only after a
-  harness-command entry of the same host and session. An inspection by another
-  session therefore leaves the file byte for byte unchanged, also at the
-  200-entry cap. `status` shows the last three entries of the latest session
-  with such an entry. A resumed session therefore sees what the previous one
-  was doing when it stopped.
-- **Resume.** At session start (a new session, a resume, a clear, or a
-  compaction), the hooks report managed controller actions and native status.
-  Resume from `search status` and `search next`, then the selected native record.
-  Reading status does not clear a pause or satisfy a current gate.
-- **Continue.** At each stop, the hook asks the controller (`hook-stop`)
-  whether the focused objective continues. The controller decides from its own
-  authority: budgets, pause state, and pending evidence or review. When the
-  objective has a next action, the hook blocks the stop and names that action.
-  When the objective is paused, resolved, blocked, handed off or waiting for an
-  execution, the session stops. The controller counts the stops of the
-  objective. At the fortieth it asks for one summary and pauses the objective.
-  Only an explicit authorized `search resume` clears the pause and starts a new
-  count. The bound is fixed. No environment variable changes it. A native
-  completion marker cannot close a broader managed objective with remaining
-  obligations.
+Use `exactory math task list SLUG` for the action list. Deterministic
+steps use `exactory math verify lean SLUG STEP_DIR` or
+`exactory math verify certificate SLUG STEP_DIR`. The command
+`exactory math skill-dir` needs the installed strategy and entry files.
+
+### Unit evidence and write gates
+
+After inventory, list evidence in `units/<n>/unit.json` as an array of
+nonempty strings, for example
+`"evidence": ["units/1/proof.md", "deterministic/step-1"]`.
+Resolve paths from the attack directory `<attack-root>/<slug>/`, including
+for a managed node. Use ordinary files or deterministic step directories.
+Absolute paths, traversal and symlinks are refused.
+
+Run `exactory math check-unit SLUG 1` for unit 1. The resulting
+`check-unit.json` binds the exact metadata bytes in `unit_sha256` and
+the canonical per-file `evidence_manifest` in `evidence_sha256`. Each
+manifest entry records path, size and SHA-256. A legacy stamp containing
+only `unit_sha256` checks metadata alone. An explicit successful recheck
+upgrades it. Inspection leaves old stamps untouched.
+
+Edit evidence or metadata first, rerun `check-unit`, then write `draft.md`
+and `evaluation.md`. The unit gate rejects stale or incomplete stamps.
+Codex also rejects a patch combining either document with changes to
+metadata or bound evidence. Hook discovery covers attacks directly under
+`attack/` or a managed root with `.search/tree.json`. A custom unmanaged
+root may fall outside that discovery.
+
+`exactory math finish SLUG` checks required units, drafts, evaluations
+and descendants. Native status validates an existing finish receipt.
+Managed reconciliation and attempt delivery revalidate the relevant
+receipts against live files. A local finish leaves the broader objective
+open until its own conditions hold.
+
+### Read-only math audits
+
+Use `exactory math audit` to inspect every native attack or select a
+subtree. This 0.95.3 command checks journals, finish receipts, unit stamps
+and evidence without running verifiers, repairing files, rendering views
+or appending activity. For example, in a workspace with a `root` attack
+and a Markdown index, run
+
+```sh
+exactory math --workspace-root . --attack-root attack audit --slug root --markdown attack/SEARCH_TREE.md --json
+```
+
+Repeat `--slug` or `--markdown` as needed. Use workspace-relative paths
+with `--source EVIDENCE ORIGINAL` to compare bytes or
+`--expect EVIDENCE SHA256` for an independent digest. Without a recorded
+evidence digest a historical stamp leaves freshness unknown. Check both
+`ok` and `complete` and read the findings. Exit 0 means complete without
+errors, 1 means findings, incomplete inspection or failure, and 2 means
+invalid usage. Use `--human` for a readable report.
+
+`exactory math search audit` checks the managed tree. Controller status,
+next and guard status are scheduling views. They cannot establish evidence
+freshness. See the [controller contract](skills/math-solver/SEARCH.md)
+for managed review, delivery and continuation.
+
+### Resuming across sessions
+
+Leave the journal, controller state, check stamps, deterministic results
+and finish receipts to the harness. Hooks guard those files, record activity
+and report work at session start. Keep independent proof review, resource
+limits and any required current verification foundation in force. On Stop,
+the controller can request the next action for a focused objective. A
+continuation limit or pause never authorizes more spending. Resume only
+with the user's authority. An update cannot reset the budget.
 
 ## Citation report and hooks
 
-`exactory submit` inside a draft workspace and `exactory-draft deposit
---production` run the offline citation check (`exactory-check gate`) before
+`exactory submit` inside a draft workspace and `exactory draft deposit
+--production` run the offline citation check (`exactory check gate`) before
 their first network call. The check passes when the report matches the current
 references file, has zero blocking findings, and has at least one verified
 entry. A failing check prints one line on stderr with the prefix
@@ -483,7 +505,7 @@ nothing.
 |---|---|---|
 | `EXACTORY_API_KEY` | API key, sent as a Bearer token. Optional: it wins over the file that `exactory login` writes. | none |
 | `EXACTORY_API_URL` | API base URL. | `https://www.exactory.ai` |
-| `EXACTORY_CONTACT_EMAIL` | Contact address that `exactory-check` adds to its registry requests. | none |
+| `EXACTORY_CONTACT_EMAIL` | Contact address that `exactory check` adds to its registry requests. | none |
 | `EXACTORY_ASSIGNED_SESSION` | Any nonempty value marks a session that was started for one assignment inside a study directory, such as a code review in `work/<name>/`. While a study is on autopilot, is not at its final stage (`complete`) and has no `waiting` reason, its Stop hook asks every session that stops inside the study to continue the study, up to a cap; it lets a marked session stop and does not count that stop. Set it when the session's CLI is started, and not for the session that coordinates the study. | none |
 | `ZENODO_SANDBOX_TOKEN` | Zenodo sandbox token, used for test deposits. | none |
 | `ZENODO_TOKEN` | Zenodo production token, used for real deposits. | none |

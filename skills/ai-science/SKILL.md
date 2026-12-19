@@ -49,7 +49,7 @@ toward them rigorous: each follows from established evidence.
 | `submit` | [Submit](../submit/SKILL.md) | Confirmed association with the concrete published record |
 | `complete` | Current status | Retained study and confirmed final state |
 
-Advance with the actual `exactory-lab state set` transitions and current gates.
+Advance with the actual `exactory lab state set` transitions and current gates.
 A move that a gate refuses is reported, and passed only on the user's instruction, as
 [Stops and overrides](../../docs/research-workflow.md#stops-and-overrides) describes; the one
 exception is the automatic pass of a stop that the harness classifies as its own defect, which
@@ -89,17 +89,17 @@ authority and explicit quality conditions.
 
 ## Initiate
 
-Create the workspace once with `exactory-lab init --dir PATH --slug SLUG`,
+Create the workspace once with `exactory lab init --dir PATH --slug SLUG`,
 retaining explicit revision/request identity for reliable retries. The default
 preparation preset is `lineage-v1` (the lineage and the classics in full, a
 bounded five-purpose loop with default limit 100 abstracts and default amounts
 of five innovation cases from ten candidates); pass `--preparation-policy exhaustive-v1` or
 `--preparation-policy screened-v1` only when the user chose them, and record the
-approved resource budget with `exactory-research budget` before costly calls.
+approved resource budget with `exactory research budget` before costly calls.
 Reviewer calls stay outside that budget; when the user sets a ceiling on their
-number, record it with `exactory-research review-budget` and `{max_calls,
-reason}`, and a run refused with `review_budget_exhausted` waits for a larger
-allowance from the user.
+number, record it with
+`exactory review budget --max-calls N --reason TEXT --request-id budget-001`.
+If the allowance runs out, wait for the user to raise it.
 Change research amounts through `depth` with a reason or explicit per-call
 overrides; record effective amounts and keep claim minimums fixed. Change into
 that workspace. Read the user's context and resource limits, preserve original
@@ -112,125 +112,44 @@ standard or `unspecified`, deliverables, publication instructions, resources and
 branch relationship. Do not invent a resource cap or ask again about existing
 authority. The prospective `strategy` uses a proposed-content binding before a
 native target exists. The independently assessed bar and slate decision precede
-exact target commitment. Commit the objective with its optional `title` (the
-working title of the paper) and `category` (its arXiv category) beside the
-statement: entering `write` records the draft workspace from them when no draft
-record and no `.exactory/draft.json` entry exist (STUDY.md gives every state).
-`target` treats the two fields added to a committed objective as a change of
-the objective and refuses them with `objective_locked`. Cycle planning and
+exact target commitment. Record the objective's title and arXiv category
+when known. Use them for draft initialization as described in STUDY.md.
+Cycle planning and
 admission require configuration and the current cycle decision; the complete
 synthesis report remains advisory.
 
-Inspect the observed output artifact from each `bar`, `slate` or `result`
-`review-run` for `source_requests` before recording a final `value-review` or
-support finding; the harness shows the output of each run in
-`intermediate/reviews/<role>/<root assignment id>/` beside its `series.json`.
-When a `result` review with the strategic dossier (the readiness review) does
-not fit one input of a text route with a local input limit, the harness
-delivers it as a series of fresh-input turns (`exactory-review-parts-v2`).
-Read `review_parts_plan` in the assignment result, and the allowances,
-estimates, progress and next action in `status` under
-`review.assignments.<id>.review_parts`. Then run
-`exactory-research review-series --assignment ID`, where ID is any assignment
-of the chain. It executes the planned actions of the chain in process, through
-the same operations as the CLI, until the chain is done or needs you: it runs
-each turn, assigns each next turn with the complete payload (a new id, the
-same role, dossier, route, reviewer and author, and `prior_assignment_id`
-inside `context` naming the turn that just ran), resumes a captured call with
-its original request id, runs again, waits, replaces or stops a turn whose
-attempts all ended without a completed output under the outcomes of the
-[CLI reference](../../docs/research-cli.md#review-chains-and-review-series)
-(a replacement keeps, for a continuation, its original `prior_assignment_id`,
-and for a first turn, its original context),
-and records the final when the recording needs no judgment (state `record`).
-Do not write your own driver, turn limit or retry loop around reviewer calls.
-It prints one JSON object per line for each step and ends in one of four
-ways. Exit status 0: the plan is `done`, and the final is recorded. Exit
-status 3 with a `handoff` on the last line: perform the step that the handoff
-names. Run `review-series` again only when the step leaves more work in the
-chain, and with the new assignment id when the step starts a new chain; a
-standalone `export` with kind `outputs` completes its delivery, and
-`review-series` does not run on that head again.
-`review_resampling_forbidden` (an initial bar, slate or result review ended
-without an output, and the same reviewer identity is not sampled again) names
-`review-assignment` for a new eligible reviewer. `review_context_*` and
-`review_route_retired` name the command of `details.step`, the step that the
-plan of the head names: `review-probe` of the route record that the step
-names, `review-context` for the retirement of a route record that takes no
-probe, or the step of the role of the head, which for a bar, a slate and a
-result is `review-assignment` for a context repair. When the handoff holds
-`details.turn`, the review records give no verified context for that turn of
-the review, and `details.message` states the state and the step.
-`review_recording_required` names the recording step of another role:
-`manuscript-review`, `export` with kind `outputs` for a standalone review, or
-`review`. `review_route_runtime_stale` names the command of `details.step`. The
-route record of the head pins another reviewer runtime than the installed one.
-Such a route record takes no assignment, no run, no probe and no output
-correction. The handoff carries `details.renewal`. With `admitted: true`, work
-of the head can run on another route record. This work is the replacement of a
-refused answer, the output correction, or the new chain of a stopped chain.
-`details.step` then names what the store lacks for that route record: a new
-route record and its probe, a probe, or a capacity probe. A capacity probe is a
-paid call, so obtain the owner's authorization before you run it. Take the
-step. Then run `review-series` on the same head again. With `admitted: false`,
-the next step of the head cannot move to another route record. `details.steps`
-then lists the steps of the stale-route procedure in the order to take them.
-For a slot, the first step is the retirement of the stale route. The second
-step is the probe of a route record with the same route identity (adapter,
-model, endpoint and configuration) that pins the installed runtime. When the
-store holds no such route record, the second step is `review-route` and its
-probe. The third step is the context repair. Keep that order, because the
-repair needs a probe that is later than the retirement. Then run
-`review-series` with the new assignment. When `details.steps` lists the
-retirement and `review-series` alone, the head holds an observed answer. Then
-retire the route. After the retirement, run `review-series` on the same head
-again. Exit status 3 with a
-`stop` on the last line: a typed limit or refusal with its `code` and
-`details`; the harness cannot continue the chain. `review_slot_exhausted`
-(the turn position is exhausted: no correction and no replacement that carries
-a refusal is admissible) ends the command as a handoff, not as a stop. For the
-readiness review, a `result` slot, `details.step` is `review-assignment` of a
-context repair with the member `exhaustion`. Probe the new route after the
-last refusal, then take the step; the CLI reference states the step of each
-role ([Review chains and `review-series`](../../docs/research-cli.md#review-chains-and-review-series)).
-A refused action of the
-chain ends the command this way with the refusal's code (for example a
-`review_parts_*` code); when the refusal recorded an output refusal, or its
-code is `review_invocation_pending`, the command plans again instead.
-After `store_busy` the command also plans again by itself, at most 8 times in
-a row. When `review-series` or `review-run` still ends with `store_busy`, read
-the message of that refusal. It names the command that goes on, which is not
-always the refused command.
-Read `code`, `details` and `stop_class`. When `stop_class` is
-`harness_defect` and the last line carries `stop_id`, request the automatic
-pass with that `stop_id`, as [The automatic pass](../../docs/research-workflow.md#the-automatic-pass)
-describes. When the step of the last line names `record-check` and not
-`gate-auto-pass`, run `record-check` and then `review-series` again before any
-automatic pass. A last line with `stop_record_error` carries no `stop_id`. The stop
-keeps its class, and [The class of a stop](../../docs/research-workflow.md#the-class-of-a-stop)
-names its next action. When the CLI reference names a step for that code,
-take it. Otherwise report the stop with its code and details in your summary
-and continue the work that does not depend on this chain. Exit status 4 with
-the plan and its `not_before` on the last line: a wait of more than 30
-minutes; run `review-series` again at `not_before`. The readiness gate
-credits only the final of a complete series (`review_parts_pending`
-otherwise), and the final output of a complete series is shown in
-`final/reviews/<role>/<series assignment id>/`.
+Inspect the observed output from each bar, slate or result review for
+source requests before recording a final `exactory review value-review`
+or support finding. Retain every turn and its provenance, including
+historical multipart assignments (`exactory-review-parts-v2`). An
+intermediate reading or a rejected output cannot supply final approval.
+
+Check `exactory review state --assignment-id ID` for outstanding obligations.
+`exactory review series --assignment-id ID` returns one JSON report.
+A `done` result (exit 0) identifies the selected attempt. A `stop` or
+`handoff` (exit 3) requires inspection of the stop or remaining obligations.
+A `wait` (exit 4) means an invocation is pending. Do not duplicate it.
+The command does not launch calls, retry failed work or record scientific
+approval. A live review uses `exactory review run --execute` with the
+actual assignment, attempt and request IDs. Preserve all failed attempts,
+respect route and budget limits and never resample an unfavorable review.
+Only a complete verified assessment can support the readiness gate.
+
 Follow the [reviewer delivery contract](../../docs/research-decisions.md#reviewer-delivery-and-disagreement)
 for native continuations in the same reviewer slot. Acquire unavailable exact
 sources through the ordinary source pipeline; retain pending or unaffordable
 requests and actual costs. The inventory grants no reading credit. Do not release
 the slate until both final independent bars are recorded.
 
-Run `exactory-lab keys` and announce which credential-dependent stages are
+Run `exactory lab keys` and announce which credential-dependent stages are
 available without exposing values. Acquisition, analysis, and local writing can
 use public sources without market credentials. Their completion still depends
 on actual access, evidence, resources, and independent assessment. A key alone
 does not guarantee a finished or acceptable paper.
 
 Keep `context/` available for new user material and read it at every substantive
-iteration. Record decisions with `exactory-lab decide`; after completing intake,
-enter the next milestone with `exactory-lab state set --waiting none --stage literature --status pending`.
+iteration. Record decisions with `exactory lab decide`; after completing intake,
+enter the next milestone with `exactory lab state set --waiting none --stage literature --status pending`.
 Use `cohort` instead when population work is the useful next action.
 Use a context grace wait only when the user asked for time.
 
@@ -244,24 +163,19 @@ requires assessment before another tranche; a new ID cannot reset the account.
 Deepen promising branches and retain failed evidence and remaining full-objective
 obligations. Adopted or deferred work is not attempted or validated work.
 
-Use the combined support/value assessment and current
-`research-decision-assess --boundary write` with the applicable readiness gate.
+Check the combined support and value assessment and the current decision.
+Run `exactory research gate readiness` or, for a selected source-limited
+contract, `exactory research gate manuscript-readiness`.
 Develop the supported consequence or honor a justified `deliver_requested`
 decision covered by the user's instruction. If the promised consequence shrinks,
 reconsider it against the original slate and later leads without credit for sunk
 effort. Preserve critical gaps and the original unmet aim. A branch can close
 with a result/failure report before any manuscript exists.
 
-Enter writing with `exactory-lab state set --stage write`. When the objective
-carries `title` and `category` and the workspace holds neither a draft record
-nor a `.exactory/draft.json` entry, that transition records the draft
-workspace, and the export writes `.exactory/draft.json` (the marker) and
-creates `draft/`. While no draft record exists, or the marker is not a regular
-file that holds the record's JSON, `status` and `next` select
-`draft_marker_missing` as `next` (the full list appends it after the other
-obligations), and STUDY.md names the step for the state. Take that step before
-the first LaTeX source: the authorship hook records a `.tex` file written with
-Write under `draft/` only while `.exactory/draft.json` is a file.
+Enter writing with `exactory lab state set --stage write`. Check the draft
+marker before writing the first LaTeX source. For a new draft, run
+`exactory draft init --title TITLE --category CATEGORY` in the workspace.
+See STUDY.md for handling an existing marker.
 
 After manuscript measurement, carry critical findings and every reviewer-demand
 disposition into the same canonical `research-decision`. Old `round`,
@@ -296,40 +210,28 @@ authorized budget. When a required condition prevents further progress, preserve
 its exact obligation, evidence, next action, and named wait. Missing credentials
 belong at the stage that uses them; do not ask for secret values in chat.
 
-Before you use a new harness version on an existing study, run
-`exactory-research record-check --workspace W` with that version, where `W`
-is the study workspace. This holds for every existing study: one whose
-wrapper pins a version, and one that runs the harness from PATH. The command
-checks a copy of the record and opens no SQLite connection on the record
-itself. When the report says `ready` true (exit status 0), update the version
-that the record's wrapper pins, or the command resolution that the record
-uses. Verify the executable path and the version that the record's command
-actually runs (the report's `runtime`, when the check ran through that
-command). Start a new session so that the new hooks load. When `ready` is
-false (exit status 1), keep the record on the version it runs. Report the
-failed step and its `error` in your summary. Continue the work on that
-version. A running session keeps the version it loaded; update the plugin
-cache only when no session that loaded it runs. The
-[CLI reference](../../docs/research-cli.md#record-check) states the check and
-the activation.
+Before switching versions in an existing study workspace, run
+`exactory research record-check --workspace W` with the candidate binary.
+Replace `W` with the workspace path. The command reads the v2 store snapshot
+and verifies each distinct artifact reference. The JSON report gives `ready`,
+`revision`, `checked_records`, `checked_artifacts` and `issues`. Each issue
+identifies the record `kind` and `key`, the artifact `path` and the `error`.
 
-On resume, read `exactory-research status --summary` and `next --summary`, then the `obligations` page for the code in hand first, then the search tree,
-checkpoints, pending admissions or remote intents, decisions, and user context.
-The current step results are shown in `final/` and every other output in
-`intermediate/`, both generated by the harness; STUDY.md states their layout and
-the rule that governs them. Reconcile existing work before dispatching more. Finish a `review-run`,
-`review-probe` or `review-output-correction` whose process stopped after its
-`review_call_observation` committed by repeating it with the same payload and the original request
-ID: the harness records the captured answer without a second call and refuses a new run of that
-assignment with `review_invocation_pending` until then. A process that stopped before the capture
-committed, even after the reviewer answered, leaves the invocation pending without a capture;
-reconcile it as the `review-run` row of the
-[CLI reference](../../docs/research-cli.md#scientific-contribution-decisions) describes.
-For a review assignment, `exactory-research review-series --assignment ID` finishes a captured
-call itself with its original request id (state `resume`) and reconciles an uncaptured current
-call through a `wait` with a new request id; a call of 0.69.x, which has no pool membership, is
-the handoff `review_worker_reconciliation_required` (command `review-attempt`). Run it instead
-of repeating `review-run` by hand (see "Initiate").
+Proceed only on `ready: true` (exit 0). On `ready: false` (exit 1) or a
+failure to read the store, keep the current version and report the issues or
+error. This check does not migrate a legacy store. After a successful check,
+update the pin or PATH, verify the resolved launcher with `command -v exactory`
+and `exactory --version`, and start a fresh session to load the hooks. Retain
+the previous plugin files while any session still uses them.
+
+On resume, read `exactory research status --summary` and
+`exactory research next --summary`, then check the relevant gate, search tree,
+checkpoints, pending admissions or remote work, decisions and user context.
+Use `exactory research export` for the summary and literature inventory.
+Reconcile existing work before dispatching more. Check
+`exactory review series --assignment-id ID` before retrying a review.
+Preserve the original assignment and request identity. Report an unresolved
+invocation and work on independent tasks until its outcome is known.
 Use the current gate for the next action. Preserve original objective, budgets, managed history, and uncommitted
 user work. Research continues from the recorded state rather than restarting.
 

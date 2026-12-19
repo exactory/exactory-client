@@ -12,9 +12,9 @@ scientific credit by itself. Independent assessment is a condition of a claim.
 
 Run commands from the study workspace with the installed plugin's `bin/` on
 `PATH` in each shell call. For a new mutation, read the current `REVISION` from
-`status` and supply a unique `--request-id`. Replay an interrupted mutation with
+`exactory research status` and supply a unique `--request-id` where supported. Replay an interrupted mutation with
 its original identity, revision and payload. Read
-[the CLI reference](research-cli.md) and `exactory-research example OPERATION`
+[the CLI reference](research-cli.md) and `exactory research example OPERATION`
 for complete existing payloads. Replace illustrative IDs and artifact descriptors
 with actual evidence before recording a call.
 
@@ -22,16 +22,21 @@ with actual evidence before recording a call.
 
 | Tool | Arguments, depth and budget | Commands | What the call records |
 | --- | --- | --- | --- |
-| Population | Corpus, category, window; abstract depth of none, a seeded sample of N (research with explicit depth or a selected plan; verification under its preset), screening, or every member; request, byte, screening and reading allowance. | `exactory-cohort freeze` defines the window; `collect`, `resume`, `import-oai-cohort` enumerate; `sample`, `select-cohort-abstract`, `batches`, `read-batch`, `screen-batch`, `screening-checkpoint` select and inspect. | The freeze result is a definition. Acquisition retains collections, original responses, page receipts, identities, exclusions, completeness and costs. `cohort_sample` keeps the seeded draw; `reading` and `reading_batch` keep actual inspections; screening records keep dispositions, audits and saturation evidence. `batches` writes work files without reading credit. |
-| Search | Question or purpose, queries, providers, hits per query and number of hit abstracts to read; request, byte and reading allowance. State how many distinct works to survey and how many receive abstract-only or full reading. | `acquire`, `import-response`, `search`, `read-batch`, `loop-close`; `population-query` supplies local candidates. | `literature_search` binds captures, scope or provisional question, dates, found works, dispositions, judgment, gaps and effective depth. Readings retain inspections; `loop_closure` records covered purposes, gaps, tried queries and its effective limit. Coverage describes captured results per query as below. |
-| Read | Exact works and versions, abstract or full-text depth, required units and supplements; acquisition and reading allowance. State the number of abstract-only and full readings. | `acquire`, `fulltext`, `fulltext-start`, `fulltext-resume`, `fulltext-status`, `visual`, `bundle`, `read`, `read-batch`, `require-fulltext`, `availability`, `defer-source`, `resume-source`. | Original bytes and extraction provenance, `source_bundle` unit and bibliography inventories, `reading` inspections and notes, `fulltext_requirement` dependencies, availability and source-deferral history. A capture establishes acquisition; a reading establishes only its inspected coverage. An unavailable unit remains a gap. |
-| Expand | Exact roots, references or citing works, number of levels and reading depth at each level; request, byte and reading allowance. | `roots`, `expand`, `acquire`, `import-response`, `search`, and the reading commands. | `literature_scope` selects exact roots and collections. Captured bibliography occurrences and provider responses preserve the source network and identity conflicts. `expand` acquires an unresolved identifier. The caller repeats expansion for the stated levels and records citing-work captures through search. Direction and levels are caller instructions, not additional `expand` flags. |
-| Ideate | Question, candidate count, credible alternatives, evidence, distinguishing tests, failure signals and resource demand. In a problem record: the question of the call with its places, the move, the inputs, and the amounts of forms, nearest alternatives, expected relations and compared pairs. For an import: the source record, its revision and the candidates that are taken up. | In a study: `intent`, `strategy`, `research-lead`, `work-item`. In a problem record: `forming`, `form-outcome`, `forming-import`. | `research_intent`, `strategy_dossier`, `research_lead` and `research_work_item` retain proposed questions, comparisons, provenance, dispositions, actual execution status and dependencies. Candidate count is the caller's requested depth. Committing a direction uses the orchestration's decision gate. `forming_call` retains the question, the move, the inputs, the amounts as the performer reports them, every form that the call produced, the probes that it used, the stopping reason, the performer and the measured usage. `form_outcome` retains how one form, one expected relation or one planned check ended, with its evidence. `problem_forming_import` retains a verified snapshot of the forming history of another problem record, and lists each record of it with its origin, its original id, its date and its standing. See [Forming calls and outcomes](#forming-calls-and-outcomes). |
-| Probe | Exact question, script, pinned inputs, timeout, optional observation text; for a preplan run of a program that a plan will admit, the future cycle id, the program's stable path and the outputs read. | `exactory-lab probe`. | `probe_intent` pins the program, inputs, and request identity; `probe_launch` retains the frozen local launch; `probe_artifact` pins captured artifacts; the `probe` outcome retains outputs, streams, exit status, elapsed time and observation with exploratory provenance. A preplan probe adds `cycle_id`, `program_path`, and `read_outputs`; without a read output its files and streams are sealed unread. See the probe contract below. |
-| Run | Current admitted prospective plan, pinned program and inputs, exact runtime, outputs, validation and resource reservation. In a problem record, optionally the test declaration of the plan: the alternative with the outcome that it excludes, the account of prior knowledge and the search for the outcome in print. | `cycle`, `admit`, `bind-run`, `exactory-lab run`, `reconcile-run`, `assess`, `checkpoint`. | `cycle_plan`, `execution_admission`, binding and execution observations, `cycle_assessment` and checkpoints preserve authority, original outcomes, sealed outputs, actual usage, validity, scope, failures and next questions. Acceptance of a result uses the orchestration's gate. A plan with a test declaration keeps the declaration, frozen before the execution. See [Run](#run). |
+| Population | Corpus, category, window, abstract depth, selection method and allowance. | `exactory cohort freeze`, `exactory cohort collect --definition FILE --request-id ID`, `exactory cohort collect --resume COLLECTION --request-id ID`, `exactory cohort status`, `exactory research population-query`. | Freeze defines the population. Collection retains pages and coverage. Preserve existing sample and screening records. Reading credit requires actual inspections. |
+| Search | Question, purpose, providers, queries, hits, reading depth and budget. | `exactory research query`, `exactory research search`, `exactory research read-batch`. | Retain captured responses, effective depth, scope, dispositions and gaps. Track coverage separately for each query. |
+| Read | Exact work, version, depth, required units, supplements and allowance. | `exactory research acquire`, `exactory research import-fulltext`, `exactory research read`, `exactory research read-batch`, `exactory research require-fulltext`, `exactory research availability`, `exactory research defer-source`, `exactory research resume-source`. | Keep original bytes, provenance, inspected locations, notes and missing units. Acquisition alone earns no reading credit. |
+| Expand | Roots, references or citing works, levels, depth and budget. | `exactory research acquire`, `exactory research query`, `exactory research search` and the reading commands. | Follow references individually. Keep exact roots, occurrences, provider responses and identity conflicts. Rust has no dedicated expansion command. |
+| Ideate | Question, candidate count, credible alternatives, evidence, distinguishing tests, failure signals and resource demand. In a problem record: the question of the call with its places, the move, the inputs, and the amounts of forms, nearest alternatives, expected relations and compared pairs. For an import: the source record, its revision and the candidates that are taken up. | In a study: `intent`, `strategy`, `research-lead`, `work-item`. In a problem record use `exactory problem forming` and `exactory problem form-outcome`. | `research_intent`, `strategy_dossier`, `research_lead` and `research_work_item` retain proposed questions, comparisons, provenance, dispositions, actual execution status and dependencies. Candidate count is the caller's requested depth. Committing a direction uses the orchestration's decision gate. `forming_call` retains the question, the move, the inputs, the amounts as the performer reports them, every form that the call produced, the probes that it used, the stopping reason, the performer and the measured usage. `form_outcome` retains how one form, one expected relation or one planned check ended, with its evidence. A legacy `problem_forming_import` retains a verified snapshot of the forming history of another problem record, and lists each record of it with its origin, its original id, its date and its standing. See [Forming calls and outcomes](#forming-calls-and-outcomes). |
+| Probe | Exact question, script, pinned inputs, timeout, optional observation text; for a preplan run of a program that a plan will admit, the future cycle id, the program's stable path and the outputs read. | `exactory lab probe`. | `probe_intent` pins the program, inputs, and request identity; `probe_launch` retains the frozen local launch; `probe_artifact` pins captured artifacts; the `probe` outcome retains outputs, streams, exit status, elapsed time and observation with exploratory provenance. A preplan probe adds `cycle_id`, `program_path`, and `read_outputs`; without a read output its files and streams are sealed unread. See the probe contract below. |
+| Run | Current admitted prospective plan, pinned program and inputs, exact runtime, outputs, validation and resource reservation. In a problem record, optionally the test declaration of the plan: the alternative with the outcome that it excludes, the account of prior knowledge and the search for the outcome in print. | `cycle`, `admit`, `bind-run`, `exactory lab run`, `reconcile-run`, `assess`, `checkpoint`. | `cycle_plan`, `execution_admission`, binding and execution observations, `cycle_assessment` and checkpoints preserve authority, original outcomes, sealed outputs, actual usage, validity, scope, failures and next questions. Acceptance of a result uses the orchestration's gate. A plan with a test declaration keeps the declaration, frozen before the execution. See [Run](#run). |
 | Synthesis notes | Exact supporting sources, field and applicability, claim scope, rationale, innovation cases and context; reading and analysis allowance. Innovation calls state candidate and case counts. | `standards`, `rationale`, `innovation`, `context`. | Selected immutable `synthesis` sections bind their own evidence and assessments. Innovation retains the effective candidate and case amounts. Notes inform claims; the direction gate checks the standards it needs. |
 | Challenges ahead | Ultimate and nearer goals, advance criteria, exact full-read evidence and reason for a changed direction; source and analysis allowance. | `grand-challenge`. | `grand_challenge` and its current selection retain goals, criteria and evidence for the study. This study record is distinct from a challenge posted on exactory. It belongs to ai-science's direction minimum. |
 | Depth plan | Default amounts and a reason for each change, within authorized resource budgets; for a verification, also the stopping criterion of the deeper reading. | `depth`. | Immutable `depth_plan` with `{id, profile, values, reason, revision}` and `stopping_criterion` (required for verification), and `depth_plan_selection` selecting the current plan of each profile. The plan stays outside configuration and claim dependency digests. |
+
+The Rust CLI has no managed sample draw, screening commands, generic
+response import, reader batch export or loop closure command. Preserve
+historical evidence and report unmet requirements. The example catalog
+can include historical payloads. Check the relevant group's `--help`.
 
 Tool budgets use the existing `budget` operation and `resource_budget` and
 `resource_account` records. The purposes are `literature`, `screening`,
@@ -52,7 +57,7 @@ before spawning the child process, runs the program under the configured timeout
 and stream limit, and commits `probe_artifact` and `probe` on completion.
 
 ```sh
-exactory-lab probe --id finite-example-001 --question "Does this finite example satisfy the proposed bound?" \
+exactory lab probe --id finite-example-001 --question "Does this finite example satisfy the proposed bound?" \
   --script experiment/check.py --input experiment/data.json --output-dir results --timeout 30 \
   --observation "The checked example satisfied the bound."
 ```
@@ -68,7 +73,7 @@ Each captured stream is bounded to 32 MiB by default. `status` is `completed`,
 or `timed_out`, `failed`, or `output_bound`. The CLI reference gives the
 [launcher and outcome contract](research-cli.md#exploratory-computation-probe).
 
-The `probe_intent` and `probe` records persisted by `exactory-lab probe` have
+The `probe_intent` and `probe` records persisted by `exactory lab probe` have
 the following shapes:
 
 ```json
@@ -159,12 +164,12 @@ the following shapes:
 
 The launcher commits `probe_intent`, `probe_launch`, `probe_artifact`, and
 `probe` records directly, and retains `config.json` and `terminal.json` under
-`research/probes/ID/<run-tag>/`. `exactory-lab probe --check` is refused with
+`research/probes/ID/<run-tag>/`. `exactory lab probe --check` is refused with
 `check_unsupported` before the launcher reads anything, because the launcher
 runs a program. A check of `artifact` on a probe path is refused with
 `check_unsupported`, because that pin commits in two steps.
 
-Each `exactory-lab probe` run acquires a per-probe exclusive lock, writes its
+Each `exactory lab probe` run acquires a per-probe exclusive lock, writes its
 artifacts inside an isolated per-run directory, enforces the timeout and stream
 limit directly, and records `terminal.json` before committing the `probe`
 record. An interrupted run retains its `probe_launch` record and fails replay
@@ -212,10 +217,8 @@ it ended. A forming call (`forming`) is one piece of forming work. It states
 its own question, for example the field question of the record or a narrower
 question of one step. That question takes the place that the intent has
 in a study. An outcome (`form-outcome`) records how one form, or one expected
-relation or planned check of a form, ended. A third command, `forming-import`,
-gives a problem record the forming history of another problem record whose
-candidate it takes up (below). In this release the three commands run
-in a problem record. In a study, a verification or a math-solver root they are
+relation or planned check of a form, ended. Use `exactory problem forming` and
+`exactory problem form-outcome` in a problem record. In a study, a verification or a math-solver root they are
 refused with `orchestration_conflict`. `intent` stays refused in a problem
 record (`orchestration_conflict`), and `strategy`, `research-lead` and
 `work-item` need a recorded intent (`research_intent_missing`), so the three
@@ -287,7 +290,9 @@ on a probe that exhibits the counterexample, and the outcome then records that
 the refutation rests on an exploratory computation. A later outcome of the same
 item supersedes the earlier one, which stays in the record.
 
-A forming import (`forming-import`) serves a record that takes up a candidate
+**Legacy compatibility.** Rust cannot create or refresh a forming import.
+Keep required imports pending. A historical `forming-import` served a record
+that took up a candidate
 of another problem record. The call names the source workspace, its current
 revision and the candidates that are taken up. It keeps a verified snapshot of
 the source in the destination, as the objection carry keeps the proof of its
@@ -306,27 +311,19 @@ source: the post gate reports a source whose forming history changed, and a
 new import refreshes the link.
 
 ```sh
-exactory-research forming --file forming.json --expected-revision REVISION --request-id forming-001
-exactory-research form-outcome --file form-outcome.json --expected-revision REVISION --request-id outcome-001
-exactory-research forming-import --file forming-import.json --expected-revision REVISION --request-id forming-import-001
+exactory problem forming --file forming.json --expected-revision REVISION --request-id forming-001
+exactory problem form-outcome --file form-outcome.json --expected-revision REVISION --request-id outcome-001
 ```
 
-`status` reports `forming: {calls, forms, by_standing, by_disposition,
-without_outcome, outcomes}` once the record holds a forming call, and the
-output folders show the calls in `intermediate/problem/forming/` and the
-outcomes in `intermediate/problem/form-outcomes/`. An import has no view of
-its own; its receipt returns the manifest. The CLI reference gives the
-[payloads and refusals](research-cli.md#forming-records) of the first two
-commands and those of the [import](research-cli.md#imported-forming-history),
-and the
-[math-conjecturer skill](../skills/math-conjecturer/SKILL.md#exploration) says
-when to use the commands.
+See the [forming record reference](research-cli.md#forming-records) and
+[math-conjecturer skill](../skills/math-conjecturer/SKILL.md#exploration)
+for payloads and how to preserve evidence across records.
 
 ## Run
 
 A run is the admitted execution of a plan that was frozen before it. `cycle`
 records the plan, `admit` and `bind-run` admit and bind the program,
-`exactory-lab run` executes it, `reconcile-run` records an interrupted outcome,
+`exactory lab run` executes it, `reconcile-run` records an interrupted outcome,
 and `assess` assesses the result against the failure signals of the plan. The
 CLI reference gives the [payloads](research-cli.md#operation-fields). A run
 supports its stated inputs and nothing beyond, and it is never a proof.
@@ -429,12 +426,12 @@ Preparation policies are presets. The research defaults are:
 
 | Key | Default | Effective amount recorded by |
 | --- | ---: | --- |
-| `loop_abstracts` | 100 | Loop readings and `loop-close`. |
+| `loop_abstracts` | 100 | Loop readings and historical closure records. |
 | `round_loop_abstracts` | 40 | Loop readings during a development round. |
 | `hits_per_query` | 10 | `search`. |
 | `innovation_candidates` | 10 | `innovation`. |
 | `innovation_cases` | 5 | `innovation`. |
-| `sample_size` | 100 | `sample`. |
+| `sample_size` | 100 | Historical sample records. |
 | `search_readings` | 20 | Search-hit readings. |
 | `core_fulltexts` | 10 | `require-fulltext` with purpose `core`. |
 
@@ -451,7 +448,7 @@ plan records the reason and all resolved defaults:
 ```
 
 ```sh
-exactory-research depth --file depth.json --expected-revision REVISION --request-id set-depth-002
+exactory research depth --file depth.json --expected-revision REVISION --request-id set-depth-002
 ```
 
 With a selected plan, `status` exposes `limits.depth: {plan_id, profile,
@@ -464,16 +461,10 @@ below their defaults of 10, 20 and 10; the selection is kept per profile, so
 a research plan never changes a verification search. The
 [CLI reference](research-cli.md#depth-plan-depth) gives the rules.
 
-Each consuming call accepts an optional `depth` object for its applicable keys:
-`search`, `sample`, `require-fulltext` for `core`, `innovation` and
-`loop-close`. A `read-batch` call keeps `depth: "abstract"` and supplies
-`depth_values` for its loop, round-loop or search-hit amounts; the earlier
-object form of `depth` also remains supported. Overrides belong to the call,
-rather than individual items. The `reading_batch` record saves
-`effective_depth`; samples and core requirements save `depth`; searches save
-`hits_per_query`; innovation saves its candidate and case amounts; and closure
-saves `depth.loop_abstracts`. Research `sample` requires an explicit `depth`
-object or selected plan. For example, a search may include
+Keep the effective amounts with each reading, search, core requirement
+and innovation case. A `read-batch` payload uses `depth: "abstract"` and
+`depth_values` for applicable overrides. Preserve the recorded depth of
+earlier sample and loop closure records. For example, a search may include
 `"depth": {"hits_per_query": 15}`; the search also accepts its own
 `hits_per_query` value. Record the resolved effective values alongside actual
 work. Reassess a saved record using its recorded amounts. Legacy records use

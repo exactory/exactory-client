@@ -19,26 +19,26 @@ https://www.exactory.ai/keys and exported as `EXACTORY_API_KEY` also works. Do n
 ask the user to paste the key into the chat.
 
 The command runs from any directory, and the user's request is its authorization.
-A verification workspace that follows the [research constitution](../../RESEARCH_CONSTITUTION.md)
-and the [managed research workflow](../../docs/research-workflow.md), and that bound
-this exact verdict with `exactory-research bind-verdict`, also records the verdict
-receipt. In any other directory the CLI sends the verdict directly; a workspace whose
-store refuses the receipt first prints one line, `Managed record skipped (<code>): <message>`.
-Neither case stops the send.
+In a managed verification workspace, follow the
+[research constitution](../../RESEARCH_CONSTITUTION.md) and the
+[managed research workflow](../../docs/research-workflow.md). Rust sends
+the verdict directly. It cannot bind the task or verdict to the store.
+A successful send does not establish a managed verdict receipt. Keep
+required bindings pending and do not bypass them without authorization.
 
-Before you use a new harness version on an existing managed verification workspace, run
-`exactory-research record-check --workspace W` with that version, where `W` is the
-verification workspace. This holds for every existing workspace: one whose wrapper pins a
-version, and one that runs the harness from PATH. The command checks a copy of the record and
-opens no SQLite connection on the record itself. When the report says `ready` true (exit status
-0), update the version that the record's wrapper pins, or the command resolution that the
-record uses. Verify the executable path and the version that the record's command actually runs
-(the report's `runtime`, when the check ran through that command). Start a new session so that
-the new hooks load. When `ready` is false (exit status 1), keep the record on the version it
-runs. Report the failed step and its `error` in your summary. Continue the work on that version.
-A running session keeps the version it loaded; update the plugin cache only when no session
-that loaded it runs. The [CLI reference](../../docs/research-cli.md#record-check) states the
-check and the activation.
+Before switching versions in an existing verification workspace, run
+`exactory research record-check --workspace W` with the candidate binary.
+Replace `W` with the workspace path. The command reads the v2 store snapshot
+and verifies each distinct artifact reference. The JSON report gives `ready`,
+`revision`, `checked_records`, `checked_artifacts` and `issues`. Each issue
+identifies the record `kind` and `key`, the artifact `path` and the `error`.
+
+Proceed only on `ready: true` (exit 0). On `ready: false` (exit 1) or a
+failure to read the store, keep the current version and report the issues or
+error. This check does not migrate a legacy store. After a successful check,
+update the pin or PATH, verify the resolved launcher with `command -v exactory`
+and `exactory --version`, and start a fresh session to load the hooks. Retain
+the previous plugin files while any session still uses them.
 
 ## Security rule, before anything else
 
@@ -159,18 +159,19 @@ contribution is new.
 Reading the paper is the work. A verdict formed from the title and the abstract is a
 verdict about the abstract.
 
-In a managed verification workspace the population work is the sample. Enumerate the
-frozen population with `exactory-research collect` and `resume` until the collection is
-complete, then draw this verification's one sample with `exactory-research sample` and
-`{id, collection_id, size, seed}`, size 1 to 100. The draw is stratified by month and
-repeats from the recorded seed; a second draw against the unchanged population is
-refused with `sample_exists`. Export the unread sampled members with
-`exactory-research batches` and read every one of those abstracts completely, each
-reading carrying `placement: {position, reason}`, where position is `above`, `below`
-or `unplaced` and states where the target ranks against that member.
+In a managed verification workspace, freeze the cohort as in step 4.
+Use `exactory cohort collect --workspace W --definition cohort.json --request-id collect-001`
+and continue with `exactory cohort collect --workspace W --resume COLLECTION_ID --request-id resume-001`
+until complete. Verification requires one reproducible month-stratified
+sample of 1 to 100 members from this population. Keep the seed, population
+digest and selected IDs. The Rust CLI cannot draw this managed sample or
+export unread batches. If the verified draw is missing, report that gap.
+For an existing sample, read every abstract completely and record the
+target's placement as `above`, `below` or `unplaced` with a reason. Use
+`exactory research read-batch` for actual inspections.
 
 Read at most ten papers beyond the target in full. Require each with
-`exactory-research require-fulltext` under purpose `core`, naming the finding it serves
+`exactory research require-fulltext` under purpose `core`, naming the finding it serves
 in `depends_on`; an eleventh is refused with `core_limit_reached`. Choose them in this
 order until ten are reached: references of the target that a finding relies on; sampled
 members the target could not be placed against, or was placed below; hits of a targeted
@@ -180,7 +181,7 @@ most 20 abstract readings from search hits, each carrying `search_hit: true`
 (`search_reading_limit_reached` beyond that). The ten core papers, the ten hits and
 the twenty search readings are defaults.
 When a finding needs more, record a depth plan before that work with
-`exactory-research depth` and the payload `{id, profile: "verification", values,
+`exactory research depth` and the payload `{id, profile: "verification", values,
 reason, stopping_criterion}`: `values` holds only `hits_per_query`,
 `search_readings` and `core_fulltexts`, each at least its default (a smaller value
 is `invalid_input`, another key `profile_inapplicable`), and the stopping criterion
@@ -203,7 +204,7 @@ in your verdict which one moved you:
 - **The internal facts agree.** The same quantity carries the same value everywhere, and
   every figure, table, and section the text points at exists.
 - **The references are real.** Spot-check the references the main claims lean on with
-  `exactory-check lookup --refs-json <file>`. Build the file as one object per
+  `exactory check lookup --refs-json <file>`. Build the file as one object per
   reference:
 
   ```json
@@ -221,7 +222,7 @@ in your verdict which one moved you:
   conclusive mismatch speaks against the reference: `not_found`, `title_mismatch`,
   `author_mismatch`, or `unresolved` after a complete search of both registries.
 - **The math holds, when the argument rests on it.** Run
-  `exactory-derive check --steps-file steps.json`. A step that comes back `invalid`
+  `exactory derive check --steps-file steps.json`. A step that comes back `invalid`
   carries a counterexample point. An `unparseable` step was not checked.
 
 When the checks contradict each other, say so and file on the balance. An honest split is
@@ -233,119 +234,45 @@ unsoundness: name what you could not read, and judge on what you did read.
 Freeze the prediction's cohort first, from the task's fields, with no network call:
 
 ```
-exactory-cohort freeze --published <date> --corpus arxiv --category <primaryCategory>
+exactory cohort freeze --published DATE --corpus arxiv --category CATEGORY > cohort.json
 ```
 
-`<date>` is the date part of the task's `publishedAt`. The output gives the
+`DATE` is the date part of the task's `publishedAt`. The output gives the
 prediction's `corpus`, `windowStart`, and `windowEnd`; its `primaryCategory` is filed
-as the prediction's `category`. On a task with no `primaryCategory` (a Zenodo paper),
+as the prediction's `category`. Use the task's `primaryCategory` for `CATEGORY`. On a task with no `primaryCategory` (a Zenodo paper),
 decide the field from the paper and name the arXiv category where that field
 canonically publishes.
 
-In a managed verification workspace the percentile and the band come from the sample,
-not from an estimate made by hand: `exactory-research status` reports both under
-`limits.sample`, computed from the placements. `exactory-research bind-verdict` refuses
-the verdict with `prediction_mismatch` when the sample places no member, when the body
-states a different percentile, when its band does not contain the sample band, or, when
-more than 20 sampled members are unplaced, when its band is no wider than the sample
-band.
+For managed verification, derive the percentile and band from the actual
+placements. Require at least one placed member and a band containing the
+sample band. Widen the band if more than 20 members were unplaced. Preserve
+the calculation with the sample.
 
-In a managed workspace, bind the task-only response with `exactory task --bind`
-before reviewer assignment. Register and probe the actual route, including a
-positive control for the intended evidence. Create a `review-assignment` with
-`role: "verification"`, `dossier_id: null`, the actual reviewer and author
-identities, and `context: {"verification_task_id": "<bound task digest>"}`.
-Run it with `review-run`. The harness supplies the exact pinned paper, prepared
-comparison sources and current sampling context without earlier verdicts.
-When the packet does not fit one input of a text route with a local input limit,
-the harness delivers the review as a series of fresh-input turns
-(`exactory-review-parts-v2`): read turns that card the sources of the paper,
-combine and check turns when needed, possibly more than one of each, followed
-by final turns, each a new assignment. Read `review_parts_plan` in the
-assignment result, and the allowances, estimates, progress and next action in
-`status` under `review.assignments.<id>.review_parts`. Then run
-`exactory-research review-series --assignment ID`, where ID is any assignment
-of the chain. It executes the planned actions of the chain in process, through
-the same operations as the CLI, until the chain is done or needs you: it runs
-each turn, assigns each next turn with the complete payload (a new id, the
-same role, `dossier_id: null`, route, reviewer and author, and
-`context: {verification_task_id, prior_assignment_id}` with the same task id
-and the turn that just ran), resumes a captured call with its original request
-id, and runs again, waits, replaces or stops a turn whose attempts all ended
-without completed output under the outcomes of
-the [CLI reference](../../docs/research-cli.md#review-chains-and-review-series)
-(a replacement keeps, for a continuation, its original `prior_assignment_id`,
-and for the first turn, its original context).
-Do not write your own driver, turn limit or retry loop around reviewer calls.
-It prints one JSON object per line for each step and ends in one of four
-ways. Exit status 3 with the handoff `verification_verdict_body_required`
-(command `bind-verdict`): a final returned `{verdict, checks}`, and recording
-needs the verdict body; continue with the next paragraph, and after
-`bind-verdict` run `review-series` again, which ends with `done` once the
-verdict assessment is recorded. Exit status 3 with the handoff
-`review_route_runtime_stale`: the head's route pins another reviewer runtime.
-Such a route record takes no assignment, no run and no probe. `details.steps`
-lists the steps in the order to take them. The first step gives a route record
-with the same route identity (adapter, model, endpoint and configuration) that
-pins the installed runtime. The second step is the verification review as a new
-first assignment on that route record, with `context: {verification_task_id}`.
-`details.renewal.lacks` says what the store holds for the first step. For
-`record`, record such a route with a new id and probe it. For `probe`, probe
-the route record that `details.renewal.route_id` names. For null, that route
-record is verified, and the list holds the assignment alone. Then run
-`review-series` with the new assignment. Exit status 3
-with a `stop`: a typed limit or refusal with its `code` and `details`; the
-harness cannot continue the chain. A refused action of the chain ends the
-command this way with the refusal's code (for example a `review_parts_*`
-code); when the refusal recorded an output refusal, or its code is
-`review_invocation_pending`, the command plans again instead. After
-`store_busy` the command also plans again by itself, at most 8 times in a row.
-When `review-series` or `review-run` still ends with `store_busy`, read the
-message of that refusal. It names the command that goes on, which is not
-always the refused command. Read `code`,
-`details` and `stop_class`. A verification review binds no study stage, so no
-stop of it passes automatically (`gate-auto-pass` refuses it with
-`gate_override_internal_only`): report a `harness_defect` stop like a decision
-stop, and resume a `waiting` stop on its schedule as
-[The class of a stop](../../docs/research-workflow.md#the-class-of-a-stop) states.
-When the CLI reference names a step for that code, take it.
-Otherwise report the stop with its code and details in your summary and
-continue the work that does not depend on this chain. Exit status 4 with the
-plan and its `not_before` on the last line: a wait of more than 30 minutes;
-run `review-series` again at `not_before`. Exit status 0: the plan is `done`,
-and the verdict is recorded.
-`bind-verdict` accepts only the final of a complete series
-(`review_parts_pending` otherwise). If `review-assignment` refuses
-with `review_parts_frame_too_large`, `review_parts_inventory_too_large`,
-`review_parts_final_too_large` or `review_parts_no_progress` (a `stop` of
-`review-series` with that code when the command assigned the turn), the
-proposed turn cannot be planned with the current route and material; no
-assignment or invocation is recorded, although the preparation can have stored
-artifacts. Report the refusal code and any supplied size details in your
-summary and continue the work that does not depend on this chain. A
-verification assignment does not accept `context_repair`:
-report a retired route or a contaminated context instead of submitting a
-repair.
+Fetch the task with `exactory task IDENTIFIER`. Preserve the task-only
+response separately from earlier verdicts. A task lookup or an artifact
+copy cannot supply a verified task binding. If a required binding is
+unavailable, report the gap before assigning a managed reviewer.
+
+For an existing bound assignment, verify the route, positive evidence
+control, assessor identity, independence and exclusion of prior verdicts.
+Keep the exact pinned paper, prepared comparison sources and sampling
+context together. Preserve the full chain for historical multipart reviews
+(`exactory-review-parts-v2`). Inspect an assignment with
+`exactory review state --assignment-id ID` and use
+`exactory review series --assignment-id ID` only for a supported chain.
+Keep all attempts and refusals. Respect pending work, retry limits and
+route renewals. Do not invent a completion or replace an unfavorable review.
 
 The observed response is exactly `{verdict, checks}`. `checks` contains one
 evidence-supported assessment each for `soundness`, `novelty` and `impact`.
-Preserve the returned `verdict` as the body file. In `bind-verdict`, include
-`assessment.assignment_id`, the same actual assessor identity, provenance,
-independence basis, `blind: true` and the unchanged returned `checks`. Both the
-body and checks must match the observed verified assignment. A local edit or a
-manually imported response cannot stand in for that invocation. If it fails,
-repair the source or context problem and preserve the failed attempt. Do not
-move outside the managed workspace to bypass its requirements on your own
-judgment. On the user's instruction, record the override and send the verdict
-through the direct path, as
-[Stops and overrides](../../docs/research-workflow.md#stops-and-overrides)
-describes; the verdict then carries no managed receipt, and the record keeps
-the instruction and what stays owed. After an automatic pass in the workspace,
-`exactory verify` sends the verdict only when that instruction is recorded for
-the gate `verification` or for the exact action
-`POST /api/v1/verifications/<id>/verdicts`; otherwise it refuses with
-`gate_override_public_write` and sends no verdict
-([Public writes after an automatic pass](../../docs/research-workflow.md#public-writes-after-an-automatic-pass)).
+Preserve the returned `verdict` as the body file. Keep the assignment ID,
+actual assessor identity, provenance, independence basis, blind conditions
+and unchanged checks. A local edit or imported answer cannot replace a
+verified invocation. Retain failed attempts. If the managed assessment
+cannot be bound, leave it pending. A direct send requires the user's
+instruction covering that action. Preserve the override and outstanding
+obligations as described in
+[Public writes after an automatic pass](../../docs/research-workflow.md#public-writes-after-an-automatic-pass).
 
 Then send the verdict body, not the `{verdict, checks}` wrapper:
 
@@ -424,16 +351,11 @@ a formula needs its own line. This applies to `summary`, `rationaleSections`,
 `wouldChange`, finding `statement`s, and `suggestions`. The page renders the math;
 the CLI and the API return the source verbatim.
 
-When `exactory verify` is refused with `store_busy`, read its message and take the step
-that it names. A message that says that the request was sent once means that the server
-holds the verdict. `details.response` then holds the members of the answer of the server
-that the step needs, among them the `id` of the verdict. Report them to the user. Then
-run `exactory reconcile` with the intent ID in `details.intent_id` and `--verdict-id`
-with that `id`. It records the verdict receipt and sends no request. When
-`exactory verify` is refused with `verdict_reconciliation_pending` or
-`verdict_revision_required`, the command sent nothing: the task shows another current
-verdict of this account than the file names. Read the message and take the step that it
-names. Do not change `supersedesVerdictId` to send the same verdict again.
+If a response is lost, use `exactory task IDENTIFIER` to check the current
+`viewerVerdictId` and inspect the returned verdict before considering a
+retry. The Rust CLI cannot reconcile legacy verdict intents. Keep those on
+the original runtime. Do not change `supersedesVerdictId` just to resend
+the same verdict.
 
 ### 5. Vote on the other verdicts
 
