@@ -18,39 +18,126 @@ fn count_run(bytes: &[u8], ch: u8) -> usize {
     bytes.iter().take_while(|&&b| b == ch).count()
 }
 
-fn is_code_line(line: &[u8], fence: &mut Option<(u8, usize)>) -> bool {
-    let mut body = line;
-    loop {
-        let spaces = count_run(body, b' ');
-        if spaces > 3 {
-            break;
+fn skip_indent(mut column: usize, mut body: &[u8]) -> (usize, &[u8]) {
+    while let Some((&ch, rest)) = body.split_first() {
+        match ch {
+            b' ' => column += 1,
+            b'\t' => column += 4 - column % 4,
+            _ => break,
         }
-        body = &body[spaces..];
-        let Some(quoted) = body.strip_prefix(b">") else {
-            break;
-        };
-        body = quoted.strip_prefix(b" ").unwrap_or(quoted);
+        body = rest;
     }
-    if let Some((ch, n)) = *fence {
-        let width = count_run(body, ch);
-        if width >= n && body[width..].iter().all(u8::is_ascii_whitespace) {
-            *fence = None;
+    (column, body)
+}
+
+fn list_marker_width(body: &[u8]) -> Option<usize> {
+    let width = match body.first()? {
+        b'-' | b'+' | b'*' => 1,
+        b'0'..=b'9' => {
+            let digits = body.iter().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 9 || !matches!(body.get(digits), Some(b'.' | b')')) {
+                return None;
+            }
+            digits + 1
         }
-        return true;
-    }
-    if let Some(&ch @ (b'`' | b'~')) = body.first() {
-        let n = count_run(body, ch);
-        if n >= 3 && (ch != b'`' || !body[n..].contains(&ch)) {
-            *fence = Some((ch, n));
-            return true;
+        _ => return None,
+    };
+    matches!(body.get(width), None | Some(b' ' | b'\t')).then_some(width)
+}
+
+enum Container {
+    Item(usize),
+    Quote,
+}
+
+#[derive(Default)]
+struct Blocks {
+    containers: Vec<Container>,
+    fence: Option<(u8, usize)>,
+    paragraph: bool,
+}
+
+impl Blocks {
+    // List indentation uses display columns. Return a byte offset to mask the
+    // prefix without changing the source locations of links or definitions.
+    fn prose_start(&mut self, line: &[u8]) -> Option<usize> {
+        let (mut column, mut body) = skip_indent(0, line);
+        let mut base = 0;
+        let mut depth = 0;
+        loop {
+            if body.is_empty() {
+                self.paragraph = false;
+                return None;
+            }
+            // A continuation can return to any enclosing item, even after a blank line.
+            if let Some(Container::Item(content)) = self.containers.get(depth)
+                && column >= *content
+            {
+                base = *content;
+                depth += 1;
+                continue;
+            }
+            let quoted = column - base <= 3 && body.starts_with(b">");
+            let continues_quote =
+                quoted && matches!(self.containers.get(depth), Some(Container::Quote));
+            if depth < self.containers.len() && !continues_quote {
+                self.containers.truncate(depth);
+                self.fence = None;
+            }
+            if !continues_quote && let Some((ch, n)) = self.fence {
+                let width = count_run(body, ch);
+                if column - base <= 3
+                    && width >= n
+                    && body[width..].iter().all(u8::is_ascii_whitespace)
+                {
+                    self.fence = None;
+                }
+                return None;
+            }
+            if column - base >= 4 {
+                // Indented code cannot interrupt an open paragraph.
+                return self.paragraph.then_some(line.len() - body.len());
+            }
+            if quoted {
+                if !continues_quote {
+                    self.containers.push(Container::Quote);
+                    self.paragraph = false;
+                }
+                base = column + 1;
+                (column, body) = skip_indent(base, &body[1..]);
+                base += usize::from(column > base);
+            } else if let Some(width) = list_marker_width(body) {
+                let end = column + width;
+                (column, body) = skip_indent(end, &body[width..]);
+                // More than four spaces after a marker start indented code.
+                base = if body.is_empty() || column - end > 4 {
+                    end + 1
+                } else {
+                    column
+                };
+                self.containers.push(Container::Item(base));
+                self.paragraph = false;
+            } else {
+                break;
+            }
+            depth += 1;
         }
+        if let Some(&ch @ (b'`' | b'~')) = body.first() {
+            let n = count_run(body, ch);
+            if n >= 3 && (ch != b'`' || !body[n..].contains(&ch)) {
+                self.fence = Some((ch, n));
+                self.paragraph = false;
+                return None;
+            }
+        }
+        self.paragraph = true;
+        Some(line.len() - body.len())
     }
-    body.starts_with(b"    ") || body.starts_with(b"\t")
 }
 
 fn mask_nonprose(bytes: &mut [u8]) {
     let mut i = 0;
-    let mut fence = None;
+    let mut blocks = Blocks::default();
     // Remember runs for which there is no closing delimiter so unmatched
     // backticks do not repeatedly rescan a long paragraph.
     let mut unmatched = BTreeMap::new();
@@ -60,11 +147,14 @@ fn mask_nonprose(bytes: &mut [u8]) {
                 .iter()
                 .position(|&b| b == b'\n')
                 .unwrap_or(bytes.len() - i);
-            if is_code_line(&bytes[i..end], &mut fence) {
+            let line = &bytes[i..end];
+            let Some(prefix) = blocks.prose_start(line.strip_suffix(b"\r").unwrap_or(line)) else {
                 bytes[i..end].fill(b' ');
                 i = end + 1;
                 continue;
-            }
+            };
+            bytes[i..i + prefix].fill(b' ');
+            i += prefix;
         }
         if bytes[i] == b'\\' {
             i += if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) {
@@ -190,7 +280,7 @@ fn collect_definitions<'a>(text: &'a str, bytes: &mut [u8]) -> BTreeMap<String, 
                 .unwrap_or(bytes.len() - base);
         offset = end + 1;
         let start = base + count_run(&bytes[base..end], b' ');
-        if start - base > 3 || bytes.get(start) != Some(&b'[') {
+        if bytes.get(start) != Some(&b'[') {
             continue;
         }
         let Some(close) = find_delimiter(&bytes[..end], start + 1, b']') else {
@@ -486,6 +576,60 @@ mod tests {
             resolve_target("index.md", "paper&amp;data.md"),
             Ok(Some("paper&data.md".into()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_list_links_keep_their_source_positions() -> ReadResult<()> {
+        let text = concat!(
+            "- Outer\n",
+            "    + [proof](ok.md)\n",
+            "      * [missing](lost.md)\n",
+            "        Follow [proof](ok.md)\n\n",
+            "        [missing][ref]\n\n",
+            "        [ref]: lost.md\n\n",
+            "1. Ordered\n",
+            "    1) [missing](lost.md)\n",
+            "        1. [proof](ok.md)\n",
+            "           [missing](lost.md)\n\n",
+            "    [proof](ok.md)\n",
+        );
+        let links = extract_links(text)?;
+        let actual: Vec<_> = links.iter().map(|r| (r.raw, r.line, r.column)).collect();
+        assert_eq!(
+            actual,
+            [
+                ("ok.md", 2, 7),
+                ("lost.md", 3, 9),
+                ("ok.md", 4, 16),
+                ("lost.md", 6, 9),
+                ("lost.md", 11, 8),
+                ("ok.md", 12, 12),
+                ("lost.md", 13, 12),
+                ("ok.md", 15, 5),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn code_indentation_is_relative_to_the_current_list_item() -> ReadResult<()> {
+        let text = concat!(
+            "    - [skip](code)\n\n",
+            "- Item\n",
+            "      [continuation](ok)\n\n",
+            "      [skip](code)\n\n",
+            "    [paragraph](ok)\n",
+            "    - ~~~\n",
+            "      [skip](code)\n",
+            "      ~~~\n\n",
+            "Outside\n\n",
+            "    [skip](code)\n",
+            "        [skip](code)\n",
+        );
+        let links = extract_links(text)?;
+        let actual: Vec<_> = links.iter().map(|r| (r.raw, r.line, r.column)).collect();
+        assert_eq!(actual, [("ok", 4, 7), ("ok", 8, 5)]);
         Ok(())
     }
 

@@ -390,6 +390,7 @@ fn audit_reports_missing_links_and_incomplete_requests_without_writes() -> TestR
     let human = fixture.audit(&["--human", "--markdown", "work/CHECKPOINT.md"], 1)?;
     let text = String::from_utf8(human.stdout)?;
     assert!(text.contains("missing_link") && text.ends_with("Result: FAIL\n"));
+    assert!(text.contains("line=1 column=1 target=work/missing.md"));
     for (flag, finding) in [
         ("--slug", "missing_attack"),
         ("--attack-root", "missing_attack_root"),
@@ -402,6 +403,27 @@ fn audit_reports_missing_links_and_incomplete_requests_without_writes() -> TestR
     symlink("ORIGINAL-A.md", fixture.workspace.join("work/link.md"))?;
     let unsafe_input = fixture.report(&["--markdown", "work/link.md"], 1)?;
     assert_eq!(unsafe_input["findings"][0]["code"], "unsafe_path");
+    Ok(())
+}
+
+#[test]
+fn human_findings_locate_links_in_journal_fields() -> TestResult {
+    let fixture = Fixture::create()?;
+    let sample = fixture.workspace.join("attack/sample");
+    fs::create_dir(&sample)?;
+    fs::write(sample.join("problem.json"), "{}")?;
+    fs::write(
+        sample.join("journal.jsonl"),
+        json!({"move":1, "output":"First line\nSee [proof](missing.md)"}).to_string(),
+    )?;
+    let text = String::from_utf8(fixture.audit(&["--human", "--slug", "sample"], 1)?.stdout)?;
+    let finding = text
+        .lines()
+        .find(|line| line.starts_with("missing_link"))
+        .ok_or("missing finding")?;
+    assert!(finding.contains("attack/sample/journal.jsonl"));
+    assert!(finding.contains("line=2 column=5 target=attack/sample/missing.md"));
+    assert!(finding.contains("move=1 pointer=/output"));
     Ok(())
 }
 
@@ -436,7 +458,35 @@ fn audit_compares_each_source_and_expected_digest_without_restamping() -> TestRe
         assert_eq!(finding["code"], code);
         assert_eq!(finding["path"], PROOF);
         assert_eq!(finding["expected"], expected);
-        assert_eq!(finding["actual"], compute_sha256_hex(edited.as_bytes()));
+        let actual = compute_sha256_hex(edited.as_bytes());
+        assert_eq!(finding["actual"], actual);
+        let human = fixture.audit(&[&["--human"][..], &args].concat(), 1)?;
+        let text = String::from_utf8(human.stdout)?;
+        assert!(text.lines().any(|line| line.starts_with(code)
+            && line.contains(&format!("expected={expected} actual={actual}"))));
+    }
+    Ok(())
+}
+
+#[test]
+fn conflicting_expectations_mark_the_file_stale_in_either_order() -> TestResult {
+    let fixture = Fixture::create()?;
+    // Sort the mismatch after the real digest to catch first-digest selection.
+    let wrong = "f".repeat(64);
+    for (first, second) in [(DATA_SHA, wrong.as_str()), (wrong.as_str(), DATA_SHA)] {
+        let report = fixture.report(&["--expect", DATA, first, "--expect", DATA, second], 1)?;
+        assert_eq!(report["ok"], false);
+        let file = &report["attacks"][0]["units"][0]["evidence"][1];
+        assert_eq!(file["path"], DATA);
+        assert_eq!(file["digest_state"], "mismatch");
+        assert_eq!(report["summary"]["stale_evidence"], 1);
+        assert_eq!(report["summary"]["unbound_evidence"], 2);
+        assert_eq!(report["summary"]["errors"], 1);
+        let finding = &report["findings"][0];
+        assert_eq!(finding["code"], "evidence_digest_mismatch");
+        assert_eq!(finding["path"], DATA);
+        assert_eq!(finding["expected"], wrong);
+        assert_eq!(finding["actual"], DATA_SHA);
     }
     Ok(())
 }

@@ -217,13 +217,27 @@ pub fn format_native_audit_human(report: &NativeAuditReport) -> String {
         }
     }
     for finding in &report.findings {
-        let _ = writeln!(
+        let _ = write!(
             out,
             "{}  {}  {}",
             finding["code"].as_str().unwrap_or(""),
             finding["path"].as_str().unwrap_or(""),
             finding["message"].as_str().unwrap_or("")
         );
+        for key in [
+            "line", "column", "target", "move", "pointer", "expected", "actual",
+        ] {
+            match &finding[key] {
+                Value::Number(n) => {
+                    let _ = write!(out, " {key}={n}");
+                }
+                Value::String(s) if !s.is_empty() => {
+                    let _ = write!(out, " {key}={s}");
+                }
+                _ => {}
+            }
+        }
+        out.push('\n');
     }
     let _ = writeln!(
         out,
@@ -240,11 +254,11 @@ pub fn format_native_audit_human(report: &NativeAuditReport) -> String {
 #[cfg(unix)]
 mod scan {
     use super::super::{
-        DEFAULT_JSON_MAX_DEPTH, MOVE_HARD_CAP, MOVES_PER_PASS, PASS_COUNT,
-        STALL_AFTER_CONSECUTIVE_FAILURES, TreeDocument, UNIT_FORMS, compute_canonical_digest,
+        DEFAULT_JSON_MAX_DEPTH, TreeDocument, UNIT_FORMS, budget, compute_canonical_digest,
         compute_native_ancestors, compute_sha256_hex, is_valid_step_dir_name, parse_strict_json,
-        replay_existing_tree, require_enum, require_str, validate_native_finish_receipt_bytes,
-        validate_sha256_hex, validate_slug,
+        replay_existing_tree, require_enum, require_str,
+        unit_evidence::{ParsedUnitStamp, UnitEvidenceFile, parse_unit_stamp_bytes},
+        validate_native_finish_receipt_bytes, validate_sha256_hex, validate_slug,
     };
     use super::*;
     use reader::{ConfinedReadOnlyRoot, Issue, Kind, ReadResult, validate_path};
@@ -421,15 +435,26 @@ mod scan {
             }
         }
 
-        fn read_json(&mut self, path: &str) -> Option<Value> {
+        fn read_json_value(&mut self, path: &str) -> Option<Value> {
             let raw = self.optional(path)?;
-            let doc = parse_json(&raw).filter(Value::is_object);
+            let doc = parse_json(&raw);
             if doc.is_none() {
                 self.report.complete = false;
                 self.report
-                    .error("invalid_json", path, "Expected a strict UTF-8 JSON object");
+                    .error("invalid_json", path, "Expected strict UTF-8 JSON");
             }
             doc
+        }
+
+        fn read_json_object(&mut self, path: &str) -> Option<Value> {
+            let doc = self.read_json_value(path)?;
+            if !doc.is_object() {
+                self.report.complete = false;
+                self.report
+                    .error("invalid_json", path, "Expected a JSON object");
+                return None;
+            }
+            Some(doc)
         }
 
         fn list(&mut self, path: &str) -> Vec<(String, ReadResult<Kind>)> {
@@ -494,7 +519,7 @@ mod scan {
                     continue;
                 }
                 if exists {
-                    let claim = self.read_json(&problem).is_some_and(|doc| {
+                    let claim = self.read_json_object(&problem).is_some_and(|doc| {
                         doc["claim"].as_str().is_some_and(|s| !s.trim().is_empty())
                     });
                     hierarchy.claims.insert(slug.clone(), claim);
@@ -508,7 +533,7 @@ mod scan {
                 }
                 let path = format!("{dir}/parent.json");
                 let errors = self.report.summary.errors;
-                if let Some(doc) = self.read_json(&path) {
+                if let Some(doc) = self.read_json_object(&path) {
                     if let Some(parent) = doc["parent"]
                         .as_str()
                         .map(str::trim)
@@ -925,41 +950,45 @@ mod scan {
             claim: bool,
         ) -> &'static str {
             let Some(rows) = rows else { return "unknown" };
-            let openings = self.read_json(&format!("{dir}/openings.json"));
-            let preconditions = self
-                .read_json(&format!("{dir}/preconditions.json"))
-                .unwrap_or_default();
-            let strategies = preconditions.get("strategies").unwrap_or(&preconditions);
-            let reset = strategies
-                .as_array()
-                .into_iter()
-                .flatten()
-                .chain(
-                    strategies
-                        .as_object()
-                        .into_iter()
-                        .flat_map(|map| map.values()),
-                )
-                .filter_map(|s| s["failed_after_move"].as_u64())
-                .max()
-                .unwrap_or(0);
-            let failures = rows
-                .iter()
-                .skip(reset as usize)
-                .rev()
-                .take_while(|r| r["failure_signal_fired"] == true)
-                .count();
-            let pass = rows.last().and_then(|r| r["pass"].as_u64()).unwrap_or(1);
-            let exhausted = pass >= PASS_COUNT as u64
-                && rows.iter().filter(|r| r["pass"] == pass).count() >= MOVES_PER_PASS;
-            if rows.last().is_some_and(|r| r["closes"] == true)
-                || rows.len() >= MOVE_HARD_CAP
-                || exhausted
-                || failures >= STALL_AFTER_CONSECUTIVE_FAILURES
-                || openings
-                    .as_ref()
-                    .is_some_and(|o| o["openings"].as_array().is_some_and(Vec::is_empty))
-            {
+            let openings = self.read_json_object(&format!("{dir}/openings.json"));
+            let zero_openings = openings
+                .as_ref()
+                .is_some_and(|o| o["openings"].as_array().is_some_and(Vec::is_empty));
+            let path = format!("{dir}/preconditions.json");
+            let reset = if let Some(doc) = self.read_json_value(&path) {
+                let valid = match doc.get("strategies").unwrap_or(&doc) {
+                    Value::Array(list) => list.iter().all(Value::is_object),
+                    Value::Object(map) => map.values().all(Value::is_object),
+                    _ => false,
+                };
+                if !valid {
+                    self.report.complete = false;
+                    self.report.error(
+                        "invalid_json",
+                        &path,
+                        "Expected a strategy map or array of objects",
+                    );
+                    return "unknown";
+                }
+                budget::extract_latest_failure_reset_from_preconditions_value(&doc)
+            } else {
+                0
+            };
+            // Only unfinished attacks without an inventory need a stage here.
+            let budget =
+                match budget::derive_move_budget(rows, None, reset, zero_openings, false, false) {
+                    Ok(budget) => budget,
+                    Err(err) => {
+                        self.report.complete = false;
+                        self.report.error(
+                            "invalid_journal",
+                            &format!("{dir}/journal.jsonl"),
+                            &err.to_string(),
+                        );
+                        return "unknown";
+                    }
+                };
+            if budget.cashout_due {
                 "stage 7 (cash out)"
             } else if openings.is_some() {
                 "stage 5 (attack)"
@@ -997,6 +1026,59 @@ mod scan {
                     );
                 }
             }
+        }
+
+        fn inspect_stamp(&mut self, path: &str, unit: &mut Unit) -> Option<Vec<UnitEvidenceFile>> {
+            let bytes = match self.read(path) {
+                Ok(bytes) => bytes,
+                Err(Issue::Missing) => {
+                    unit.unit_digest_state = "missing";
+                    self.report
+                        .error("missing_unit_stamp", path, "Unit check stamp is missing");
+                    return None;
+                }
+                Err(e) => {
+                    self.report.problem(path, e);
+                    return None;
+                }
+            };
+            let stamp = match parse_unit_stamp_bytes(&bytes) {
+                Ok(stamp) => stamp,
+                Err(err) => {
+                    self.report
+                        .error("invalid_unit_stamp", path, &err.to_string());
+                    return None;
+                }
+            };
+            let sha = stamp.unit_sha256();
+            unit.recorded_unit_sha256 = Some(sha.to_owned());
+            if let Some(live) = &unit.unit_sha256 {
+                if sha == live {
+                    unit.unit_digest_state = "match";
+                } else {
+                    unit.unit_digest_state = "mismatch";
+                    self.report.mismatch("unit_digest_stale", path, sha, live);
+                }
+            }
+            let ParsedUnitStamp::Extended(bound) = stamp else {
+                return None;
+            };
+            let manifest = bound.evidence_manifest;
+            if manifest
+                .iter()
+                .any(|file| validate_path(&file.path).is_err())
+                || !compute_canonical_digest(&json!(manifest))
+                    .is_ok_and(|sha| sha == bound.evidence_sha256)
+            {
+                unit.unit_digest_state = "invalid";
+                self.report.error(
+                    "invalid_unit_stamp",
+                    path,
+                    "Invalid evidence path or manifest digest",
+                );
+                return None;
+            }
+            Some(manifest)
         }
 
         fn inspect_unit(
@@ -1042,58 +1124,16 @@ mod scan {
             if !doc.is_object() {
                 self.report.complete = false;
             }
-            let mut state = "invalid";
-            let mut recorded = None;
-            let mut manifest = None;
-            match self.read(&stamp_path) {
-                Err(Issue::Missing) => {
-                    state = "missing";
-                    self.report.error(
-                        "missing_unit_stamp",
-                        &stamp_path,
-                        "Unit check stamp is missing",
-                    );
-                }
-                Err(e) => self.report.problem(&stamp_path, e),
-                Ok(raw) => {
-                    let stamp = parse_json(&raw).unwrap_or_default();
-                    if let Some(sha) = stamp["unit_sha256"]
-                        .as_str()
-                        .filter(|s| validate_sha256_hex(s).is_ok())
-                    {
-                        recorded = Some(sha.to_string());
-                        if let Some(digest) = &live {
-                            if sha == digest {
-                                state = "match";
-                            } else {
-                                state = "mismatch";
-                                self.report
-                                    .mismatch("unit_digest_stale", &stamp_path, sha, digest);
-                            }
-                        }
-                    }
-                    match parse_manifest(&stamp) {
-                        Ok(value) => manifest = value,
-                        Err(()) => state = "invalid",
-                    }
-                    if state == "invalid" && (recorded.is_none() || live.is_some()) {
-                        self.report.error(
-                            "invalid_unit_stamp",
-                            &stamp_path,
-                            "Invalid SHA-256 or evidence manifest in unit stamp",
-                        );
-                    }
-                }
-            }
             let mut unit = Unit {
                 number,
                 form: form.map(String::from),
                 moves,
                 unit_sha256: live,
-                recorded_unit_sha256: recorded,
-                unit_digest_state: state,
+                recorded_unit_sha256: None,
+                unit_digest_state: "invalid",
                 evidence: Vec::new(),
             };
+            let manifest = self.inspect_stamp(&stamp_path, &mut unit);
             let Some(entries) = doc["evidence"].as_array() else {
                 self.report.error(
                     "invalid_evidence",
@@ -1144,10 +1184,14 @@ mod scan {
                     let first = seen.insert(rel.clone());
                     let mut file = self.inspect_file(&full, first);
                     if let Some(bound) = &manifest {
-                        let expected = bound.get(&rel);
-                        file.recorded_evidence_sha256 = expected.map(|(sha, _)| sha.clone());
-                        if expected.is_some_and(|(sha, size)| {
-                            file.evidence_sha256.as_ref() == Some(sha) && file.size == Some(*size)
+                        let expected = bound
+                            .binary_search_by(|item| item.path.cmp(&rel))
+                            .ok()
+                            .map(|index| &bound[index]);
+                        file.recorded_evidence_sha256 = expected.map(|item| item.sha256.clone());
+                        if expected.is_some_and(|item| {
+                            file.evidence_sha256.as_ref() == Some(&item.sha256)
+                                && file.size.is_some_and(|n| n as u64 == item.size_bytes)
                         }) {
                             file.digest_state = "match";
                         } else {
@@ -1185,7 +1229,7 @@ mod scan {
                 }
             }
             if let Some(bound) = manifest
-                && bound.keys().any(|path| !seen.contains(path))
+                && bound.iter().any(|item| !seen.contains(&item.path))
             {
                 // Never open a path solely on the authority of a stored manifest.
                 self.report.error(
@@ -1406,7 +1450,7 @@ mod scan {
 
         fn check_comparisons(&mut self) {
             let mut sources: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-            let mut expected = BTreeMap::new();
+            let mut expectations_matched = BTreeMap::new();
             for (path, original) in self.request.source_pairs.iter().collect::<BTreeSet<_>>() {
                 if !self.identities.contains_key(path) {
                     self.report.error(
@@ -1453,11 +1497,12 @@ mod scan {
                 }
                 if let Ok(bytes) = self.read(path) {
                     let actual = compute_sha256_hex(&bytes);
-                    if digest != &actual {
+                    let matched = digest == &actual;
+                    *expectations_matched.entry(path).or_insert(true) &= matched;
+                    if !matched {
                         self.report
                             .mismatch("evidence_digest_mismatch", path, digest, &actual);
                     }
-                    expected.entry(path).or_insert(digest);
                 }
             }
             let mut counted = BTreeSet::new();
@@ -1472,8 +1517,8 @@ mod scan {
                                     Some(json!(values))
                                 };
                             }
-                            if let Some(sha) = expected.get(&file.path) {
-                                if file.evidence_sha256.as_ref() != Some(*sha) {
+                            if let Some(&all_matched) = expectations_matched.get(&file.path) {
+                                if !all_matched {
                                     file.digest_state = "mismatch";
                                 } else if file.digest_state == "not_recorded" {
                                     file.digest_state = "match";
@@ -1727,40 +1772,11 @@ mod scan {
             _ => true,
         }
     }
-
-    type Manifest = BTreeMap<String, (String, usize)>;
-
-    fn parse_manifest(stamp: &Value) -> Result<Option<Manifest>, ()> {
-        let (manifest, sha) = match (stamp.get("evidence_manifest"), stamp.get("evidence_sha256")) {
-            (None, None) => return Ok(None),
-            (Some(m), Some(s)) => (m, s.as_str().ok_or(())?),
-            _ => return Err(()),
-        };
-        if compute_canonical_digest(manifest).map_err(|_| ())? != sha {
-            return Err(());
-        }
-        let mut bound = Manifest::new();
-        for item in manifest.as_array().ok_or(())? {
-            let path = item["path"].as_str().ok_or(())?;
-            validate_path(path).map_err(|_| ())?;
-            if item.as_object().is_none_or(|v| v.len() != 3)
-                || bound
-                    .last_key_value()
-                    .is_some_and(|(key, _)| key.as_str() >= path)
-            {
-                return Err(());
-            }
-            let digest = item["sha256"].as_str().ok_or(())?;
-            validate_sha256_hex(digest).map_err(|_| ())?;
-            let size = usize::try_from(item["size_bytes"].as_u64().ok_or(())?).map_err(|_| ())?;
-            bound.insert(path.into(), (digest.into(), size));
-        }
-        Ok(Some(bound))
-    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
+    use super::super::{budget, compute_attack_status, unit_evidence};
     use super::*;
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -2098,6 +2114,63 @@ mod tests {
     }
 
     #[test]
+    fn unit_evidence_stamp_schema_matches_finish_verification() -> TestResult {
+        let ws = build_fixture()?;
+        let root = fs::canonicalize(ws.path())?;
+        let dir = root.join("attack/a");
+        let raw = fs::read(root.join(META))?;
+        let validated = unit_evidence::validate_and_hash_unit_evidence(
+            &dir,
+            1,
+            &raw,
+            &serde_json::from_slice(&raw)?,
+            &[json!({"move":1})],
+        )?;
+        let extended = unit_evidence::format_check_unit_stamp_value(&validated);
+        let legacy = json!({"unit_sha256":validated.unit_sha256});
+        let mut extra = extended.clone();
+        extra["unknown"] = json!(true);
+        let mut malformed = extended.clone();
+        malformed["evidence_manifest"][0]["size_bytes"] = json!("3");
+        let request = NativeAuditRequest {
+            slugs: vec!["a".into()],
+            ..Default::default()
+        };
+        for stamp in [
+            json!({"unit_sha256":validated.unit_sha256, "unknown":true}),
+            json!({"unit_sha256":validated.unit_sha256, "evidence_sha256":validated.evidence_sha256}),
+            json!({"unit_sha256":validated.unit_sha256, "evidence_manifest":validated.evidence_manifest}),
+            extra,
+            malformed,
+        ] {
+            fs::write(root.join(STAMP), stamp.to_string())?;
+            let error = unit_evidence::verify_unit_stamp_read_only(&dir, 1, true)
+                .err()
+                .ok_or("finish accepted an invalid stamp")?;
+            assert!(error.to_string().contains("invalid_unit_stamp"));
+            let report = audit(&root, &request)?;
+            assert_code(&report, "invalid_unit_stamp");
+            assert_eq!(
+                report["attacks"][0]["units"][0]["unit_digest_state"],
+                "invalid"
+            );
+            assert_eq!(report["attacks"][0]["finish"]["state"], "invalid");
+        }
+        for (stamp, state) in [(legacy, "not_recorded"), (extended, "match")] {
+            fs::write(root.join(STAMP), stamp.to_string())?;
+            unit_evidence::verify_unit_stamp_read_only(&dir, 1, true)?;
+            let report = audit(&root, &request)?;
+            assert_eq!(report["ok"], true, "{}", report["findings"]);
+            assert_eq!(report["attacks"][0]["finish"]["state"], "valid");
+            assert_eq!(
+                report["attacks"][0]["units"][0]["evidence"][0]["digest_state"],
+                state
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a11_a12_evidence_semantics_and_step_precedence() -> TestResult {
         let ws = build_fixture()?;
         let root = fs::canonicalize(ws.path())?;
@@ -2203,6 +2276,48 @@ mod tests {
     }
 
     #[test]
+    fn nested_links_report_resolved_and_missing_targets_at_their_original_positions() -> TestResult
+    {
+        let ws = unfinished_attack()?;
+        let root = fs::canonicalize(ws.path())?;
+        fs::write(
+            root.join("attack/sample/novelty.md"),
+            concat!(
+                "- Evidence\n",
+                "    - [problem](problem.json)\n",
+                "      1. [missing](lost.md)\n",
+                "         [problem](problem.json)\n\n",
+                "1. More\n",
+                "    1. [problem](problem.json)\n",
+                "        - [missing](lost.md)\n\n",
+                "Outside\n\n",
+                "    [code](ignored.md)\n",
+            ),
+        )?;
+        let report = audit(&root, &Default::default())?;
+        assert_code(&report, "missing_link");
+        assert_eq!(report["summary"]["local_links"], 5);
+        assert_eq!(report["summary"]["missing_links"], 2);
+        for (link, (line, column, status)) in report["links"]
+            .as_array()
+            .ok_or("missing links")?
+            .iter()
+            .zip([
+                (2, 7, "resolved"),
+                (3, 10, "missing"),
+                (4, 10, "resolved"),
+                (7, 8, "resolved"),
+                (8, 11, "missing"),
+            ])
+        {
+            assert_eq!(link["line"], line);
+            assert_eq!(link["column"], column);
+            assert_eq!(link["status"], status);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a17_a18_refuse_symlinks_and_special_files() -> TestResult {
         let ws = build_fixture()?;
         let root = fs::canonicalize(ws.path())?;
@@ -2280,6 +2395,75 @@ mod tests {
         fs::remove_dir(root.join("attack/a/units/01"))?;
         fs::write(root.join("attack/a/units/1/evaluation.md"), "")?;
         assert_code(&audit(&root, &request)?, "invalid_finish_receipt");
+        Ok(())
+    }
+
+    #[test]
+    fn stages_follow_status_and_move_budget_for_historical_journals() -> TestResult {
+        let ws = unfinished_attack()?;
+        let root = fs::canonicalize(ws.path())?;
+        let mut early: Vec<_> = (1..=17)
+            .map(|n| {
+                let pass = match n {
+                    1 => 1,
+                    2..=9 => 2,
+                    _ => 3,
+                };
+                json!({"move":n,"pass":pass})
+            })
+            .collect();
+        check_stage(&root, &early, 0, true)?;
+        // An inconsistent label cannot restore slots forfeited on move two.
+        early[16]["pass"] = json!(1);
+        check_stage(&root, &early, 0, true)?;
+        let mut walsh: Vec<_> = (1..=24).map(|n| json!({"move":n,"pass":1})).collect();
+        for n in 21..=24 {
+            check_stage(&root, &walsh[..n], 0, n == 24)?;
+        }
+        walsh[0]["closes"] = json!(true);
+        check_stage(&root, &walsh[..3], 0, true)?;
+        Ok(())
+    }
+
+    fn unfinished_attack() -> TestResult<TempDir> {
+        let ws = tempfile::tempdir()?;
+        let dir = ws.path().join("attack/sample");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("problem.json"), "{}")?;
+        fs::write(dir.join("openings.json"), r#"{"openings":[{"name":"A"}]}"#)?;
+        Ok(ws)
+    }
+
+    fn check_stage(root: &Path, rows: &[Value], reset: usize, due: bool) -> TestResult {
+        let journal = rows
+            .iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>();
+        fs::write(root.join("attack/sample/journal.jsonl"), &journal)?;
+        let expected = budget::derive_move_budget(rows, None, reset, false, false, false)?;
+        assert_eq!(expected.cashout_due, due);
+        let status = compute_attack_status(&root.join("attack"), "sample")?;
+        assert_eq!(status["budget"], json!(expected));
+        let report = audit(root, &Default::default())?;
+        assert_eq!(report["ok"], true, "{}", report["findings"]);
+        assert_eq!(report["complete"], true);
+        assert_eq!(report["attacks"][0]["stage"], status["stage"], "{journal}");
+        Ok(())
+    }
+
+    #[test]
+    fn array_preconditions_reset_the_failure_window() -> TestResult {
+        let ws = unfinished_attack()?;
+        let root = fs::canonicalize(ws.path())?;
+        let rows: Vec<_> = (1..=4)
+            .map(|n| json!({"move":n,"pass":1,"failure_signal_fired":true}))
+            .collect();
+        check_stage(&root, &rows, 0, true)?;
+        fs::write(
+            root.join("attack/sample/preconditions.json"),
+            r#"[{"name":"A","failed_after_move":3},{"name":"B","failed_after_move":1}]"#,
+        )?;
+        check_stage(&root, &rows, 3, false)?;
         Ok(())
     }
 

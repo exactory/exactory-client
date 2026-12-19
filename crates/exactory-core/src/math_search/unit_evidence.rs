@@ -513,13 +513,25 @@ pub fn format_check_unit_stamp_value(validated: &ValidatedUnit) -> Value {
     })
 }
 
-fn parse_stamp(bytes: &[u8], number: u64) -> CoreResult<VerifiedUnitStamp> {
-    let invalid = |reason: &str| {
-        CoreError::Validation(format!(
-            "invalid_unit_stamp: units/{number}/check-unit.json {reason}"
-        ))
-    };
-    let doc = parse_document(bytes).map_err(|e| invalid(&e.to_string()))?;
+/// Each reader must compare the recorded fields with its own snapshot before
+/// treating a stamp as verified.
+pub(crate) enum ParsedUnitStamp {
+    Legacy(String),
+    Extended(ValidatedUnit),
+}
+
+impl ParsedUnitStamp {
+    pub(crate) fn unit_sha256(&self) -> &str {
+        match self {
+            Self::Legacy(sha) => sha,
+            Self::Extended(unit) => &unit.unit_sha256,
+        }
+    }
+}
+
+pub(crate) fn parse_unit_stamp_bytes(bytes: &[u8]) -> CoreResult<ParsedUnitStamp> {
+    let invalid = |reason: &str| CoreError::Validation(reason.to_owned());
+    let doc = parse_document(bytes)?;
     let obj = doc
         .as_object()
         .ok_or_else(|| invalid("must be a JSON object"))?;
@@ -531,13 +543,11 @@ fn parse_stamp(bytes: &[u8], number: u64) -> CoreResult<VerifiedUnitStamp> {
         obj.contains_key("evidence_sha256"),
         obj.contains_key("evidence_manifest"),
     ) {
-        (false, false) if obj.len() == 1 => {
-            return Ok(VerifiedUnitStamp {
-                standing: UnitStampStanding::LegacyMetadataOnly,
-                unit_sha256: unit_sha256.to_owned(),
-                evidence_sha256: String::new(),
-                evidence_manifest: Vec::new(),
-            });
+        (false, false) => {
+            if obj.len() != 1 {
+                return Err(invalid("allows only unit_sha256 in a legacy stamp"));
+            }
+            return Ok(ParsedUnitStamp::Legacy(unit_sha256.to_owned()));
         }
         (true, true) => (),
         _ => {
@@ -573,12 +583,7 @@ fn parse_stamp(bytes: &[u8], number: u64) -> CoreResult<VerifiedUnitStamp> {
         }
         previous = Some(item.path.as_str());
     }
-    Ok(VerifiedUnitStamp {
-        standing: UnitStampStanding::EvidenceBound,
-        unit_sha256: recorded.unit_sha256,
-        evidence_sha256: recorded.evidence_sha256,
-        evidence_manifest: recorded.evidence_manifest,
-    })
+    Ok(ParsedUnitStamp::Extended(recorded))
 }
 
 fn find_changed_path<'a>(
@@ -609,21 +614,30 @@ pub fn verify_unit_stamp_read_only(
     let stamp = dirs.unit.read_file("check-unit.json").map_err(|e| CoreError::Validation(format!(
         "invalid_unit_stamp: units/{unit_num}/check-unit.json must be a readable regular file: {e}"
     )))?;
-    let recorded = parse_stamp(&stamp, unit_num)?;
+    let recorded = parse_unit_stamp_bytes(&stamp).map_err(|err| {
+        CoreError::Validation(format!(
+            "invalid_unit_stamp: units/{unit_num}/check-unit.json {err}"
+        ))
+    })?;
     let raw = dirs.unit.read_file("unit.json").map_err(|e| {
         CoreError::Validation(format!(
             "stale_unit_metadata: cannot read units/{unit_num}/unit.json: {e}"
         ))
     })?;
     let digest = compute_sha256_hex(&raw);
-    if digest != recorded.unit_sha256 {
+    if digest != recorded.unit_sha256() {
         return Err(CoreError::Validation(format!(
             "stale_unit_metadata: units/{unit_num}/check-unit.json does not match current unit.json. Re-run check-unit."
         )));
     }
-    let bound = recorded.standing == UnitStampStanding::EvidenceBound;
+    let bound = matches!(recorded, ParsedUnitStamp::Extended(_));
     if !bound && !require_full_semantics {
-        return Ok(recorded);
+        return Ok(VerifiedUnitStamp {
+            standing: UnitStampStanding::LegacyMetadataOnly,
+            unit_sha256: digest,
+            evidence_sha256: String::new(),
+            evidence_manifest: Vec::new(),
+        });
     }
     let unit = parse_unit(&raw)?;
     if require_full_semantics {
@@ -641,7 +655,7 @@ pub fn verify_unit_stamp_read_only(
             err
         }
     })?;
-    if bound {
+    let standing = if let ParsedUnitStamp::Extended(recorded) = recorded {
         if let Some(path) = find_changed_path(&recorded.evidence_manifest, &live.evidence_manifest)
         {
             return Err(CoreError::Validation(format!(
@@ -653,9 +667,12 @@ pub fn verify_unit_stamp_read_only(
                 "stale_unit_evidence: units/{unit_num}/check-unit.json evidence_sha256 does not match the current manifest. Re-run check-unit."
             )));
         }
-    }
+        UnitStampStanding::EvidenceBound
+    } else {
+        UnitStampStanding::LegacyMetadataOnly
+    };
     Ok(VerifiedUnitStamp {
-        standing: recorded.standing,
+        standing,
         unit_sha256: live.unit_sha256,
         evidence_sha256: live.evidence_sha256,
         evidence_manifest: live.evidence_manifest,
@@ -1335,6 +1352,7 @@ mod tests {
             json!({}),
             json!({"unit_sha256":"bad"}),
             json!({"unit_sha256":null}),
+            json!({"unit_sha256":sha, "unknown":true}),
             json!({"unit_sha256":sha, "evidence_sha256":ABC_DIGEST}),
             json!({"unit_sha256":sha, "evidence_manifest":[]}),
             json!({"unit_sha256":sha, "evidence_manifest":null}),
@@ -1343,6 +1361,7 @@ mod tests {
             reject(&serde_json::to_vec(&bad)?)?;
         }
         for (field, value) in [
+            ("unknown", json!(true)),
             ("evidence_sha256", Value::Null),
             ("unit_sha256", json!(ABC_DIGEST.to_uppercase())),
             ("evidence_sha256", json!("g".repeat(64))),
