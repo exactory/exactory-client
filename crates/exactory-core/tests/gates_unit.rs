@@ -868,6 +868,7 @@ mod unit_flow {
             (r#"{"evidence":["a//b"]}"#, false),
             (r#"{"evidence":null,"evidence":[]}"#, false),
             (r#"{"evidence":["deterministic/step/result.json"]}"#, false),
+            (r#"{"evidence":["Deterministic/step/result.json"]}"#, false),
             ("{}", false),
         ] {
             let digest = prepare_unit(&attack, doc.as_bytes())?;
@@ -879,6 +880,50 @@ mod unit_flow {
                 }))?,
             )?;
             check_both_writes(&attack, allowed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn blocks_quoted_archive_substitutions_eval_and_mixed_case_output_views()
+    -> Result<(), Box<dyn Error>> {
+        use exactory_core::gates::{
+            ToolAction, evaluate_attack_files_gate, evaluate_pre_tool_gate,
+        };
+        let tmp = tempdir()?;
+        let ws = tmp.path();
+        fs::create_dir_all(ws.join("attack/demo"))?;
+        fs::write(ws.join("attack/demo/problem.json"), "{}")?;
+        for cmd in [
+            r#"echo "$(tar -xf evil.tar)""#,
+            r#"x="$(bsdtar -xf evil.tar)""#,
+            "echo `{tar -xf evil.tar;}`",
+            "eval 'tar -xf evil.tar'",
+            "env -S 'tar -xf evil.tar'",
+        ] {
+            assert!(
+                matches!(
+                    evaluate_attack_files_gate(
+                        ws,
+                        &ToolAction::RunCommand {
+                            command: cmd.to_string(),
+                        },
+                    ),
+                    GateDecision::Deny { .. }
+                ),
+                "expected deny for {cmd}"
+            );
+        }
+        fs::create_dir_all(ws.join(".exactory"))?;
+        fs::write(ws.join(".exactory/output-views.json"), "{}")?;
+        for rel in ["FINAL/report.md", "INTERMEDIATE/draft.md"] {
+            assert!(
+                matches!(
+                    evaluate_pre_tool_gate(ws, &ToolAction::WriteFile { path: ws.join(rel) }),
+                    GateDecision::Deny { .. }
+                ),
+                "expected output-views deny for {rel}"
+            );
         }
         Ok(())
     }

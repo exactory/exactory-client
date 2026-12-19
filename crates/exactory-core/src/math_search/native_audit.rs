@@ -970,7 +970,18 @@ mod scan {
                     );
                     return "unknown";
                 }
-                budget::extract_latest_failure_reset_from_preconditions_value(&doc)
+                match budget::extract_validated_failure_reset(&doc, rows.len()) {
+                    Ok((reset, _)) => reset,
+                    Err(_) => {
+                        self.report.complete = false;
+                        self.report.error(
+                            "invalid_json",
+                            &path,
+                            "Expected a strategy map or array of objects",
+                        );
+                        return "unknown";
+                    }
+                }
             } else {
                 0
             };

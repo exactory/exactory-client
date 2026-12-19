@@ -447,11 +447,12 @@ fn read_optional_json(dir: &Path, rel: &str) -> CoreResult<Option<Value>> {
         .map_err(|e| CoreError::Validation(format!("{rel}: {e}")))
 }
 
-fn read_failure_reset(dir: &Path, moves_used: usize) -> CoreResult<(usize, Vec<Value>)> {
+pub(super) fn extract_validated_failure_reset(
+    doc: &Value,
+    moves_used: usize,
+) -> CoreResult<(usize, Vec<Value>)> {
     let mut warnings = Vec::new();
-    let Some(mut doc) = read_optional_json(dir, "preconditions.json")? else {
-        return Ok((0, warnings));
-    };
+    let mut doc = doc.clone();
     let invalid =
         || CoreError::Validation("preconditions.json requires a strategy map or array".into());
     // Discard future stamps before selecting the latest reset so that a
@@ -491,6 +492,13 @@ fn read_failure_reset(dir: &Path, moves_used: usize) -> CoreResult<(usize, Vec<V
         extract_latest_failure_reset_from_preconditions_value(&doc),
         warnings,
     ))
+}
+
+fn read_failure_reset(dir: &Path, moves_used: usize) -> CoreResult<(usize, Vec<Value>)> {
+    let Some(doc) = read_optional_json(dir, "preconditions.json")? else {
+        return Ok((0, Vec::new()));
+    };
+    extract_validated_failure_reset(&doc, moves_used)
 }
 
 pub(super) fn read_local_budget(

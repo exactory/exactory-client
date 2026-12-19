@@ -124,14 +124,32 @@ fn validate_coverage<'a>(
 }
 
 fn is_reserved_component(part: &str) -> bool {
-    [
-        ".search",
-        ".exactory",
-        SEALED_PROBE_MARKER_FILE_NAME,
-        "sealed",
-    ]
-    .iter()
-    .any(|name| part.eq_ignore_ascii_case(name))
+    let lower = part.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        ".search"
+            | ".exactory"
+            | ".sealed"
+            | "sealed"
+            | "verifier"
+            | ".verifier"
+            | "verified-steps"
+            | "verifier-state"
+            | "verifier-keys"
+            | "verifier.lock"
+            | "step-locks"
+            | "verifier-key-v1.bin"
+            | "check-unit.json"
+    ) || lower.starts_with("verifier-key")
+        || part.eq_ignore_ascii_case(SEALED_PROBE_MARKER_FILE_NAME)
+}
+
+fn is_reserved_relative_path(path: &str) -> bool {
+    if path.split('/').any(is_reserved_component) {
+        return true;
+    }
+    let framed = format!("/{}/", path.to_ascii_lowercase());
+    framed.contains("/research/sources/sealed/") || framed.contains("/research/probes/")
 }
 
 pub(super) fn validate_analytical_refs(
@@ -437,21 +455,30 @@ pub(crate) fn verify_analytical_artifacts_confined(
     }
 }
 
-pub(super) fn read_review_bytes(
+pub(super) fn read_optional_review_bytes(
     root: &Path,
     path: &str,
     digest: &str,
     remaining: u64,
-) -> CoreResult<Vec<u8>> {
+) -> CoreResult<Option<Vec<u8>>> {
     super::reassessment::validate_relative_path(path)?;
-    if path.split('/').any(is_reserved_component) {
+    if is_reserved_relative_path(path) {
         return Err(CoreError::Validation("Internal review input".into()));
     }
+    crate::store::reject_sealed_path_with_base(None, root, Path::new("."), "review input")?;
+    crate::store::reject_sealed_path_with_base(None, root, Path::new(path), "review input")?;
     #[cfg(unix)]
     {
-        let file = confined::open_root(root)
-            .and_then(|dir| confined::open_artifact(&dir, path))
-            .map_err(|e| CoreError::format_io(&root.join(path), e))?;
+        let dir = match confined::open_root(root) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(CoreError::format_io(&root.join(path), e)),
+        };
+        let file = match confined::open_artifact(&dir, path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(CoreError::format_io(&root.join(path), e)),
+        };
         let size = file
             .metadata()
             .map_err(|e| CoreError::format_io(&root.join(path), e))?
@@ -469,6 +496,7 @@ pub(super) fn read_review_bytes(
                 sha256: digest.into(),
             },
         )
+        .map(Some)
     }
     #[cfg(not(unix))]
     {
@@ -477,6 +505,20 @@ pub(super) fn read_review_bytes(
             "Confined review inputs require Unix".into(),
         ))
     }
+}
+
+pub(super) fn read_review_bytes(
+    root: &Path,
+    path: &str,
+    digest: &str,
+    remaining: u64,
+) -> CoreResult<Vec<u8>> {
+    read_optional_review_bytes(root, path, digest, remaining)?.ok_or_else(|| {
+        CoreError::format_io(
+            &root.join(path),
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing review input"),
+        )
+    })
 }
 
 pub(super) fn encode_base64(bytes: &[u8]) -> String {

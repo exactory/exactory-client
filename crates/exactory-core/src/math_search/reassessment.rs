@@ -146,11 +146,34 @@ pub(super) fn read_strings(v: &Value) -> CoreResult<BTreeSet<&str>> {
 }
 
 pub(super) fn validate_relative_path(path: &str) -> CoreResult<()> {
+    let lower = path.to_ascii_lowercase();
+    let framed = format!("/{lower}/");
     require(
         !path.contains(['\\', '\0', ':'])
-            && !path
-                .split('/')
-                .any(|s| matches!(s, "" | "." | ".." | ".search" | ".git")),
+            && !path.chars().any(char::is_control)
+            && !framed.contains("/research/sources/sealed/")
+            && !framed.contains("/research/probes/")
+            && !lower.split('/').any(|s| {
+                matches!(
+                    s,
+                    "" | "."
+                        | ".."
+                        | ".search"
+                        | ".exactory"
+                        | ".git"
+                        | ".sealed"
+                        | "sealed"
+                        | "verifier"
+                        | ".verifier"
+                        | "verified-steps"
+                        | "verifier-state"
+                        | "verifier-keys"
+                        | "verifier.lock"
+                        | "step-locks"
+                        | "verifier-key-v1.bin"
+                        | "check-unit.json"
+                ) || s.starts_with("verifier-key")
+            }),
         "Expected a confined relative path",
     )
 }

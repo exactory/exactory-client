@@ -522,8 +522,12 @@ fn resolve_evidence_entry(
         ))
     };
     let explicit = entry.strip_prefix("deterministic/");
+    let first_is_deterministic = entry
+        .split('/')
+        .next()
+        .is_some_and(|part| part.eq_ignore_ascii_case("deterministic"));
     let name = explicit.map_or(entry, |rest| rest.trim_end_matches('/'));
-    if entry == "deterministic"
+    if (first_is_deterministic && explicit.is_none())
         || !is_confined_path(name)
         || (explicit.is_some() && name.contains('/'))
     {

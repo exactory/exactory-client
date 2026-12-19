@@ -20015,6 +20015,8 @@ fn apply_operation(
                 ));
             }
             let disp = json!({"kind": "result_set_aside", "target": target, "instruction": instr});
+            let idx = state.dispositions.len();
+            state.dispositions.push(disp.clone());
             if target.is_some_and(|id| {
                 state
                     .checkpoints
@@ -20024,7 +20026,7 @@ fn apply_operation(
                 .get("objective_id")
                 .is_none_or(|v| v == &state.objective_id)
             {
-                state.dispositions.push(disp.clone());
+                state.v3.valid_historical_dispositions.insert(idx);
             } else {
                 state.v3.diagnostics.push(json!({"code":"ambiguous_historical_disposition","target":target,"sequence":state.revision+1}));
             }
@@ -21293,12 +21295,14 @@ fn apply_operation(
                 }
                 rec["supersedes_checkpoint_id"] = prev.clone();
             }
+            let is_standalone_ckpt = controller_v3::standalone_owner(state, &rec).is_some();
             state
                 .v3
                 .checkpoint_policy
                 .insert(ckpt_id.clone(), policy_version);
             state.checkpoints.insert(ckpt_id.clone(), rec);
-            if matches!(state.proof_status.as_str(), "proved" | "disproved") {
+            if !is_standalone_ckpt && matches!(state.proof_status.as_str(), "proved" | "disproved")
+            {
                 state.proof_status = "open".into();
                 if !matches!(state.execution_status.as_str(), "paused" | "ended") {
                     state.execution_status = "needs_replan".into();
@@ -21690,12 +21694,16 @@ fn apply_operation(
                 validate_analytical_binding(state, &ckpt, &rec, Some(spec))?;
             }
             {
-                for disposition in &mut state.dispositions {
+                for (idx, disposition) in state.dispositions.iter_mut().enumerate() {
                     if disposition["kind"] == "result_set_aside"
                         && disposition["target"] == ckpt_id
                         && disposition["ended_by_acceptance_id"].is_null()
+                        && !state.v3.ended_dispositions.contains_key(&idx)
                     {
-                        disposition["ended_by_acceptance_id"] = json!(acc_id);
+                        state.v3.ended_dispositions.insert(idx, acc_id.clone());
+                        if policy_version >= SEARCH_EVENT_POLICY_VERSION_V3 {
+                            disposition["ended_by_acceptance_id"] = json!(acc_id);
+                        }
                     }
                 }
             }
@@ -24820,6 +24828,21 @@ fn verify_acceptance_live_step_evidence(
         .get(ob_id)
         .and_then(|ob| ob.pointer("/claim/proof_policy"))
         .and_then(Value::as_str)
+        .or_else(|| {
+            if ob_id.is_empty() && controller_v3::standalone_acceptance(state, acc) {
+                ckpt_opt
+                    .and_then(|c| c.pointer("/claim/proof_policy"))
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        ckpt_opt
+                            .and_then(|c| controller_v3::standalone_owner(state, c))
+                            .and_then(|n| n.pointer("/claim/proof_policy"))
+                            .and_then(Value::as_str)
+                    })
+            } else {
+                None
+            }
+        })
         .ok_or_else(|| {
             CoreError::Validation(format!(
                 "evidence_policy_invalid: unknown obligation '{ob_id}' or missing claim.proof_policy on acceptance '{acc_id}'"

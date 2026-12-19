@@ -611,7 +611,7 @@ fn check_output_views_write(abs_path: &Path) -> Option<GateDecision> {
         let Some(first) = parts.first().map(String::as_str) else {
             continue;
         };
-        if first == "final" {
+        if first.eq_ignore_ascii_case("final") {
             return Some(GateDecision::Deny {
                 rule: "guard-output-views".into(),
                 reason: format!(
@@ -620,9 +620,11 @@ fn check_output_views_write(abs_path: &Path) -> Option<GateDecision> {
                 ),
             });
         }
-        if first == "intermediate" {
-            let is_legacy_descendant =
-                parts.get(1).map(String::as_str) == Some("legacy") && parts.len() > 2;
+        if first.eq_ignore_ascii_case("intermediate") {
+            let is_legacy_descendant = parts
+                .get(1)
+                .is_some_and(|part| part.eq_ignore_ascii_case("legacy"))
+                && parts.len() > 2;
             if !is_legacy_descendant {
                 return Some(GateDecision::Deny {
                     rule: "guard-output-views".into(),
@@ -2514,13 +2516,15 @@ fn is_archive_program(word: &str) -> bool {
 }
 
 fn contains_archive_word(text: &str) -> bool {
-    text.split(|ch: char| ch.is_whitespace() || "`'\";|&()<>".contains(ch))
+    text.split(|ch: char| ch.is_whitespace() || "`'\";|&()<>{}$\\".contains(ch))
         .any(is_archive_program)
 }
 
 fn is_archive_command(tokens: &[ShellToken]) -> bool {
-    // Backticks can embed a command in an argument or a quoted word.
-    if tokens.iter().any(|t| t.text.contains('`'))
+    // Command substitutions can embed an archive command inside a quoted word.
+    if tokens
+        .iter()
+        .any(|t| t.text.contains('`') || t.text.contains("$("))
         && tokens.iter().any(|t| contains_archive_word(&t.text))
     {
         return true;
@@ -2538,8 +2542,8 @@ fn is_archive_command(tokens: &[ShellToken]) -> bool {
             }
             let base = extract_basename(word).to_ascii_lowercase();
             if COMMAND_PREFIX_WORDS.contains(&base.as_str()) {
-                // Prefixes (including env with its own options) never qualify.
-                return words.any(|t| is_archive_program(&t.text));
+                // Prefixes (including env -S or eval with quoted payloads) never qualify.
+                return words.any(|t| contains_archive_word(&t.text));
             }
             return is_archive_program(word);
         }
@@ -2800,7 +2804,8 @@ fn evaluate_archive_inspection(cwd: &Path, command: &str) -> Option<GateDecision
                 || check_exactory_file_write(path).is_some()
                 || check_protected_file_write(path, &state.registries, false).is_some()
                 || (path.components().any(|part| {
-                    matches!(part.as_os_str().to_str(), Some("final" | "intermediate"))
+                    part.as_os_str().eq_ignore_ascii_case("final")
+                        || part.as_os_str().eq_ignore_ascii_case("intermediate")
                 }) && check_output_views_write(path).is_some())
         })
     {

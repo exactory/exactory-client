@@ -19,6 +19,8 @@ pub(super) struct PolicyState {
     pub proofs: BTreeSet<String>,
     pub refresh: BTreeMap<String, Value>,
     pub checkpoint_policy: BTreeMap<String, u64>,
+    pub valid_historical_dispositions: BTreeSet<usize>,
+    pub ended_dispositions: BTreeMap<usize, String>,
     pub moves: BTreeMap<String, Value>,
     pub messages: BTreeSet<String>,
     pub assessments: Vec<reassessment::StoredAssessment>,
@@ -103,24 +105,42 @@ pub(super) fn verify_studies(root: &Path, p: &Value, capture: bool) -> CoreResul
         }
         let mut source = None;
         for path in paths {
-            if let Some(raw) = crate::fs_atomic::read_confined_regular_file(root, &path)? {
+            if let Some(raw) = analytical::read_optional_review_bytes(
+                root,
+                &path,
+                digest,
+                MAX_REVIEW_ARTIFACT_BYTES,
+            )? {
                 require(
-                    !raw.iter().all(u8::is_ascii_whitespace) && compute_sha256_hex(&raw) == digest,
-                    "study digest mismatch",
+                    !raw.iter().all(u8::is_ascii_whitespace),
+                    "study content cannot be whitespace only",
                 )?;
                 source = Some(raw);
                 break;
             }
         }
-        if let Some(raw) =
-            crate::fs_atomic::read_confined_regular_file(root, &format!(".search/blobs/{digest}"))?
+        let blob_path = blobs.join(digest);
+        if blob_path
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_file() && meta.len() <= MAX_REVIEW_ARTIFACT_BYTES)
         {
+            let raw = crate::fs_atomic::read_confined_regular_file(
+                root,
+                &format!(".search/blobs/{digest}"),
+            )?
+            .ok_or_else(|| CoreError::Validation("immutable study blob missing".into()))?;
             require(
-                !raw.iter().all(u8::is_ascii_whitespace) && compute_sha256_hex(&raw) == digest,
+                raw.len() as u64 <= MAX_REVIEW_ARTIFACT_BYTES
+                    && !raw.iter().all(u8::is_ascii_whitespace)
+                    && compute_sha256_hex(&raw) == digest,
                 "immutable study blob mismatch",
             )?;
+        } else if blob_path.symlink_metadata().is_ok() {
+            return Err(CoreError::Validation(
+                "immutable study blob exceeds size cap or is unsafe".into(),
+            ));
         } else if capture && let Some(raw) = source {
-            write_atomic_bytes(&blobs.join(digest), &raw, false)?;
+            write_atomic_bytes(&blob_path, &raw, false)?;
         } else {
             return Err(CoreError::Validation(format!(
                 "missing immutable {name} study for {slug}"
@@ -871,6 +891,7 @@ fn unresolved_runs(state: &ControllerState) -> bool {
 }
 
 pub(super) fn require_completion(state: &ControllerState) -> CoreResult<()> {
+    require(state.v3.intent.is_none(), "unresolved move intent")?;
     require(
         pending_results(state).is_empty(),
         "mandatory pending result",
@@ -886,10 +907,13 @@ pub(super) fn is_control(command: &str) -> bool {
 }
 
 fn is_disposed(state: &ControllerState, id: &str) -> bool {
-    state.dispositions.iter().any(|d| {
+    state.dispositions.iter().enumerate().any(|(idx, d)| {
         d["kind"] == "result_set_aside"
             && d["target"] == id
             && d["ended_by_acceptance_id"].is_null()
+            && !state.v3.ended_dispositions.contains_key(&idx)
+            && (d.get("provenance").is_some()
+                || state.v3.valid_historical_dispositions.contains(&idx))
     })
 }
 
