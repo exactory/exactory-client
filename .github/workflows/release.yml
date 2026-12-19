@@ -140,6 +140,73 @@ jobs:
               shasum -a 256 "$archive" > "${archive}.sha256"
             fi
           )
+      - name: Check shell syntax and smoke test the archive in a regular-file-only plugin
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          unset EXACTORY_BIN EXACTORY_INVOKED_AS
+          export EXACTORY_UPDATE_MODE=off
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          stage="$tmp_dir/plugin with spaces"
+          mkdir -p "$stage/bin" "$stage/scripts"
+          names=(check cohort derive draft lab math problem research review)
+          for script in bin/_resolve_exactory.sh bin/exactory bin/exactory-hook scripts/install.sh "${names[@]/#/bin/exactory-}"; do
+            if [[ -L "$script" || ! -f "$script" ]]; then
+              echo "Expected a regular file at $script" >&2
+              exit 1
+            fi
+            sh -n "$script"
+            cp -p "$script" "$stage/$script"
+          done
+          archive="exactory-${VERSION}-${TARGET}.tar.gz"
+          tar -xzf "dist/$archive" -C "$stage" exactory
+          mv "$stage/exactory" "$stage/bin/exactory-native"
+          for name in "${names[@]}"; do
+            wrapper="$stage/bin/exactory-$name"
+            [[ -f "$wrapper" && ! -L "$wrapper" && -x "$wrapper" ]]
+            cmp "$stage/bin/exactory" "$wrapper"
+            "$stage/bin/exactory" "$name" --help > "$stage/expected"
+            "$wrapper" --help > "$stage/actual"
+            diff -u "$stage/expected" "$stage/actual"
+          done
+
+          # Exercise the installer against this job's local archive and digest.
+          # The cross-built Intel archive has a different uname on Apple Silicon.
+          if [[ "$TARGET" != x86_64-apple-darwin || "$(uname -m)" == x86_64 ]]; then
+            export RELEASE_DIR="$PWD/dist"
+            cp "dist/$archive.sha256" dist/SHA256SUMS
+            cat > "$stage/curl" <<'EOF'
+          #!/bin/sh
+          set -eu
+          while [ "$1" != -o ]; do shift; done
+          cp "$RELEASE_DIR/${3##*/}" "$2"
+          EOF
+            chmod +x "$stage/curl"
+            rm "$stage/bin/exactory-native" "$stage/bin/exactory-research" "$stage/bin/exactory-review"
+            export PATH="$stage:$PATH"
+            "$stage/scripts/install.sh" --version "$VERSION" --plugin-bin
+            cmp "target/$TARGET/release/exactory" "$stage/bin/exactory-native"
+            "$stage/bin/exactory-research" --help >/dev/null
+            "$stage/bin/exactory-review" --help >/dev/null
+            for name in "${names[@]}"; do rm "$stage/bin/exactory-$name"; done
+            "$stage/scripts/install.sh" --version "$VERSION" --plugin-bin
+            for name in "${names[@]}"; do
+              wrapper="$stage/bin/exactory-$name"
+              [[ -f "$wrapper" && ! -L "$wrapper" && -x "$wrapper" ]]
+              cmp "$stage/bin/exactory" "$wrapper"
+            done
+            echo unrelated > "$stage/bin/exactory-review"
+            if "$stage/scripts/install.sh" --version "$VERSION" --plugin-bin 2>"$stage/error"; then
+              echo 'Installer accepted an unknown wrapper' >&2
+              exit 1
+            fi
+            grep -q 'bin/exactory-review' "$stage/error"
+            grep -qx unrelated "$stage/bin/exactory-review"
+          fi
       - name: Upload release archive and checksum
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

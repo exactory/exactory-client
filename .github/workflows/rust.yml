@@ -73,8 +73,68 @@ jobs:
           ./target/release/exactory --version
           ./target/release/exactory doctor
           ./target/release/exactory plugin generate --root . --check
-          sh -n bin/_resolve_exactory.sh bin/exactory bin/exactory-hook scripts/install.sh
-          EXACTORY_BIN="$PWD/target/release/exactory" ./bin/exactory-check --version
+      - name: Check shell syntax and smoke test a regular-file-only plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset EXACTORY_BIN EXACTORY_INVOKED_AS
+          export EXACTORY_UPDATE_MODE=off
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          stage="$tmp_dir/plugin with spaces"
+          mkdir -p "$stage/bin" "$stage/scripts"
+          names=(check cohort derive draft lab math problem research review)
+          for script in bin/_resolve_exactory.sh bin/exactory bin/exactory-hook scripts/install.sh "${names[@]/#/bin/exactory-}"; do
+            if [[ -L "$script" || ! -f "$script" ]]; then
+              echo "Expected a regular file at $script" >&2
+              exit 1
+            fi
+            sh -n "$script"
+            cp -p "$script" "$stage/$script"
+          done
+          cp target/release/exactory "$stage/bin/exactory-native"
+          for name in "${names[@]}"; do
+            wrapper="$stage/bin/exactory-$name"
+            [[ -f "$wrapper" && ! -L "$wrapper" && -x "$wrapper" ]]
+            cmp "$stage/bin/exactory" "$wrapper"
+            "$stage/bin/exactory" "$name" --help > "$stage/expected"
+            "$wrapper" --help > "$stage/actual"
+            diff -u "$stage/expected" "$stage/actual"
+            # Test the resolver directly so a regression cannot loop in exec.
+            SCRIPT_DIR="$stage/bin" PLUGIN_ROOT="$stage" EXACTORY_BIN="$wrapper" sh -c '
+              . "$SCRIPT_DIR/_resolve_exactory.sh"
+              [ "$?" = 1 ] && [ -z "$EXACTORY_RESOLVED_BIN" ] && [ "$EXACTORY_RESOLUTION_FAILURE" = invalid_override ]
+            '
+          done
+      - name: Check hook failures and diagnostic redaction
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          cat > "$tmp_dir/private-process_error" <<'EOF'
+          #!/bin/sh
+          echo '{"decision":"allow"}'
+          echo "private error" >&2
+          exit 33
+          EOF
+          chmod +x "$tmp_dir/private-process_error"
+          for host in codex claude antigravity; do
+            for classification in resolution_error process_error; do
+              status=0
+              EXACTORY_BIN="$tmp_dir/private-$classification" ./bin/exactory-hook "$host" pre-tool-use guard-attack-files \
+                </dev/null >"$tmp_dir/out" 2>"$tmp_dir/err" || status=$?
+              if [[ "$host" == antigravity ]]; then
+                [[ "$status" == 0 ]]
+                jq -es 'length == 1 and .[0].decision == "deny"' "$tmp_dir/out"
+              else
+                [[ "$status" == 2 && ! -s "$tmp_dir/out" ]]
+              fi
+              jq -es --arg kind "$classification" 'length == 1 and .[0].classification == $kind and
+                ($kind != "process_error" or .[0].process_exit_code == 33)' "$tmp_dir/err"
+              if grep -q private "$tmp_dir/err"; then exit 1; fi
+            done
+          done
       - name: Smoke test plugin hooks
         shell: bash
         run: |

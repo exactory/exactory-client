@@ -1,5 +1,7 @@
 #!/bin/sh
-set -eu
+# Dash applies errexit to a sourced helper even inside a condition. Handle
+# resolution failures explicitly until the helper has returned.
+set -u
 
 if [ "$#" -ne 3 ]; then
   printf '%s\n' 'Usage: exactory-hook <host> <event> <target>' >&2
@@ -9,57 +11,200 @@ fi
 HOST="$1"
 EVENT="$2"
 TARGET="$3"
+PLUGIN_ROOT=""
+EXACTORY_RESOLVED_BIN=""
+EXACTORY_RESOLUTION_SOURCE=none
+EXACTORY_RESOLUTION_FAILURE=wrapper_unavailable
+PROCESS_STATUS=null
+MISSING_MSG='[exactory] Native exactory binary not found. Install it with scripts/install.sh inside the plugin directory, build with cargo build --release --bin exactory, or set EXACTORY_BIN.'
+PROCESS_MSG='[exactory] The native hook failed. Cannot check this tool call.'
 
-SCRIPT_PATH="$0"
-LINK_HOPS=0
-while :; do
-  case "$SCRIPT_PATH" in
-    -*) SCRIPT_PATH="./$SCRIPT_PATH" ;;
+# Only fixed labels may enter a wrapper diagnostic. Never interpolate a
+# candidate path, native error message or unchecked command-line argument.
+report_failure() {
+  case "$HOST" in
+    codex|claude|antigravity) host="$HOST" ;;
+    *) host=unknown ;;
   esac
-  [ -L "$SCRIPT_PATH" ] || break
-  LINK_HOPS=$((LINK_HOPS + 1))
-  if [ "$LINK_HOPS" -gt 40 ]; then
-    printf '%s\n' '[exactory] Too many symbolic links while resolving hook wrapper path.' >&2
+  case "$EVENT" in
+    pre-tool-use) event=PreToolUse ;;
+    post-tool-use) event=PostToolUse ;;
+    session-start) event=SessionStart ;;
+    pre-invocation) event=PreInvocation ;;
+    stop) event=Stop ;;
+    *) event=unknown ;;
+  esac
+  case "$TARGET" in
+    guard-attack-files|guard-experiment-exec|enforce-decision-log|enforce-unit-flow|\
+    check-references-edit|record-paper-authorship|record-attack-activity|\
+    session-start|resume-attack|flush-advisories|continue-autopilot|continue-attack) target="$TARGET" ;;
+    *) target=unknown ;;
+  esac
+  version=""
+  if [ -n "$PLUGIN_ROOT" ] && [ -f "$PLUGIN_ROOT/.claude-plugin/plugin.json" ]; then
+    version=$(sed -nE 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"([0-9A-Za-z.-]{1,64})".*/\1/p' \
+      "$PLUGIN_ROOT/.claude-plugin/plugin.json" 2>/dev/null | head -n 1)
+  fi
+  case "$1" in
+    resolution_error) message="$MISSING_MSG" ;;
+    output_error) message='[exactory] Cannot deliver the hook response.' ;;
+    *) message="$PROCESS_MSG" ;;
+  esac
+  printf '{"component":"exactory-hook","version":"%s","host":"%s","event":"%s","target":"%s","classification":"%s","code":"%s","resolution_source":"%s","rule":null,"cwd_id":"<redacted>","exit_code":%s,"process_exit_code":%s,"message":"%s"}\n' \
+    "${version:-unknown}" "$host" "$event" "$target" "$1" "$2" "$EXACTORY_RESOLUTION_SOURCE" "$3" "$PROCESS_STATUS" "$message" >&2
+}
+
+fail_hook() {
+  case "$EVENT" in
+    stop) status=0 ;;
+    post-tool-use|session-start|pre-invocation) status=1 ;;
+    *) status=2 ;;
+  esac
+
+  # Deliver the denial even if the host has closed its diagnostic stream.
+  trap '' PIPE
+  if [ "$HOST" = antigravity ]; then
+    status=0
+    response='{}'
+    if [ "$EVENT" = pre-tool-use ]; then
+      reason="$PROCESS_MSG"
+      if [ "$1" = resolution_error ]; then reason="$MISSING_MSG"; fi
+      response=$(printf '{"decision":"deny","reason":"%s On Antigravity, the user runs `agy plugin disable exactory`."}' "$reason")
+    fi
+    # Isolate the write so a shell that buffers failed output cannot flush
+    # part of the response into the next diagnostic on stderr.
+    if ! (printf '%s\n' "$response") 2>/dev/null; then
+      report_failure output_error stdout_unavailable 2 || :
+      exit 2
+    fi
+  fi
+  report_failure "$1" "$2" "$status" || :
+  exit "$status"
+}
+
+resolve_hook_binary() {
+  script_path="$0"
+  link_hops=0
+  while :; do
+    case "$script_path" in
+      -*) script_path="./$script_path" ;;
+    esac
+    [ -L "$script_path" ] || break
+    link_hops=$((link_hops + 1))
+    [ "$link_hops" -le 40 ] || return 1
+    link_dir=$(CDPATH= cd -- "$(dirname -- "$script_path")" && pwd -P) || return 1
+    link_target=$(readlink "$script_path") || return 1
+    case "$link_target" in
+      /*) script_path="$link_target" ;;
+      *) script_path="${link_dir%/}/$link_target" ;;
+    esac
+  done
+  SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$script_path")" && pwd -P) || return 1
+  PLUGIN_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P) || return 1
+  EXACTORY_RESOLUTION_FAILURE=helper_unavailable
+  [ -f "$SCRIPT_DIR/_resolve_exactory.sh" ] && [ -r "$SCRIPT_DIR/_resolve_exactory.sh" ] || return 1
+  . "$SCRIPT_DIR/_resolve_exactory.sh" || return 1
+  [ -n "${EXACTORY_RESOLVED_BIN:-}" ]
+}
+
+if ! resolve_hook_binary 2>/dev/null; then
+  fail_hook resolution_error "$EXACTORY_RESOLUTION_FAILURE"
+fi
+set -e
+
+# Keep incomplete responses and shell launch errors private until the child
+# exits. In particular, a failed process must never publish a partial allow.
+work_dir=$(mktemp -d 2>/dev/null) || fail_hook process_error staging_failed
+trap 'rm -rf -- "$work_dir"' EXIT
+unset EXACTORY_INVOKED_AS
+export EXACTORY_PLUGIN_ROOT="$PLUGIN_ROOT"
+
+# Leave one second for fallback delivery before the manifest's host timeout.
+case "$TARGET" in
+  session-start|flush-advisories) timeout_seconds=9 ;;
+  guard-attack-files|resume-attack|continue-attack) timeout_seconds=29 ;;
+  continue-autopilot)
+    if [ "$HOST" = claude ]; then timeout_seconds=14; else timeout_seconds=29; fi ;;
+  *) timeout_seconds=14 ;;
+esac
+
+run_hook() {
+  "$EXACTORY_RESOLVED_BIN" plugin hook --host "$HOST" --event "$EVENT" \
+    --plugin-root "$PLUGIN_ROOT" "$TARGET" <&3 3<&- >"$work_dir/out" 2>"$work_dir/err" &
+  child=$!
+  (
+    sleep "$timeout_seconds" &
+    timer=$!
+    trap 'kill "$timer" 2>/dev/null || :; exit' TERM
+    wait "$timer" || exit
+    : >"$work_dir/timeout"
+    kill -KILL "$child"
+  ) </dev/null >/dev/null 3<&- &
+  watcher=$!
+  trap 'kill "$watcher" "$child" 2>/dev/null || :; exit 2' HUP INT TERM
+  PROCESS_STATUS=0
+  wait "$child" || PROCESS_STATUS=$?
+  kill "$watcher" || :
+  wait "$watcher" || :
+  trap - HUP INT TERM
+}
+run_hook 2>/dev/null 3<&0 || fail_hook process_error stdin_unavailable
+
+# The native adapter owns protocol decisions, including classified errors
+# with exit 1 or 2. Forward its single structured record only once.
+diagnostic=""
+if [ -s "$work_dir/err" ] && [ "$PROCESS_STATUS" -le 2 ]; then
+  diagnostic=$(LC_ALL=C awk '
+    NR == 1 && length <= 4096 && /^\{.*\}$/ &&
+    /"component" *: *"exactory-hook"/ && /"classification" *: *"[a-z_]+"/ {
+      n = split(substr($0, 2, length - 2), fields, ",")
+      for (i = 1; i <= n; i++) {
+        if (fields[i] !~ /^ *"(component|version|host|event|target|classification|code|rule|cwd_id|exit_code)" *: *("[A-Za-z0-9_.:<>-]*"|null|[0-9]+) *$/) exit
+      }
+      record=$0
+    }
+    END { if (NR == 1) print record }
+  ' "$work_dir/err" 2>/dev/null) || diagnostic=""
+fi
+
+if [ -f "$work_dir/timeout" ] || [ "$PROCESS_STATUS" -eq 124 ]; then
+  fail_hook process_error timeout
+elif [ "$PROCESS_STATUS" -gt 128 ]; then
+  fail_hook process_error signal
+elif [ "$PROCESS_STATUS" -ne 0 ] && [ -z "$diagnostic" ]; then
+  fail_hook process_error native_failed
+fi
+
+validate_hook_response() {
+  # The native wire format consists of a single object with string leaves
+  # and nested objects or arrays. Collapse inner values before the enclosing
+  # ones. A raw S or V outside a quoted string cannot count as a token.
+  LC_ALL=C awk '
+    NR != 1 || !/^[ \t]*\{.*\}[ \t]*$/ { exit 1 }
+    {
+      strings = gsub(/"([^"\\[:cntrl:]]|\\(["\\\/bfnrt]|u[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]))*"/, "S")
+      if (gsub(/[SV]/, "&") != strings) exit 1
+      gsub(/[ \t]/, "")
+      for (depth = 0; depth < 8; depth++) {
+        if (!gsub(/\{(S:[SV](,S:[SV])*)?\}|\[([SV](,[SV])*)?\]/, "V")) break
+      }
+      if ($0 != "V") exit 1
+    }
+    END { if (NR != 1) exit 1 }
+  ' "$work_dir/out"
+}
+
+trap '' PIPE
+if [ "$PROCESS_STATUS" -eq 0 ] && [ -s "$work_dir/out" ]; then
+  validate_hook_response 2>/dev/null || fail_hook process_error invalid_response
+  if ! cat "$work_dir/out" 2>/dev/null; then
+    report_failure output_error stdout_unavailable 2 || :
     exit 2
   fi
-  SCRIPT_LINK_DIR=$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)
-  LINK_TARGET=$(readlink "$SCRIPT_PATH")
-  case "$LINK_TARGET" in
-    /*) SCRIPT_PATH="$LINK_TARGET" ;;
-    *) SCRIPT_PATH="${SCRIPT_LINK_DIR%/}/$LINK_TARGET" ;;
-  esac
-done
-
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)
-PLUGIN_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
-
-RESOLVE_STATUS=1
-if [ -f "$SCRIPT_DIR/_resolve_exactory.sh" ] && [ -r "$SCRIPT_DIR/_resolve_exactory.sh" ]; then
-  set +e
-  . "$SCRIPT_DIR/_resolve_exactory.sh"
-  RESOLVE_STATUS=$?
-  set -e
+elif [ "$HOST" = antigravity ] && [ "$EVENT" = pre-tool-use ]; then
+  fail_hook process_error missing_response
 fi
-
-if [ "$RESOLVE_STATUS" -eq 0 ] && [ -n "${EXACTORY_RESOLVED_BIN:-}" ]; then
-  exec env -u EXACTORY_INVOKED_AS EXACTORY_PLUGIN_ROOT="$PLUGIN_ROOT" "$EXACTORY_RESOLVED_BIN" plugin hook --host "$HOST" --event "$EVENT" --plugin-root "$PLUGIN_ROOT" "$TARGET"
+if [ -n "$diagnostic" ]; then
+  printf '%s\n' "$diagnostic" >&2 || :
 fi
-
-MISSING_MSG="[exactory] Native exactory binary not found. Install it with scripts/install.sh inside the plugin directory, build with cargo build --release --bin exactory, or set EXACTORY_BIN."
-printf '%s\n' "$MISSING_MSG" >&2
-
-if [ "$HOST" = "antigravity" ]; then
-  if [ "$EVENT" = "pre-tool-use" ]; then
-    printf '%s\n' '{"decision": "deny", "reason": "[exactory] Native exactory binary not found. Install it with scripts/install.sh inside the plugin directory, build with cargo build --release --bin exactory, or set EXACTORY_BIN. On Antigravity, the user runs `agy plugin disable exactory`."}'
-  else
-    printf '%s\n' '{}'
-  fi
-  exit 0
-fi
-
-case "$EVENT" in
-  pre-tool-use) exit 2 ;;
-  post-tool-use|session-start|pre-invocation) exit 1 ;;
-  stop) exit 0 ;;
-  *) exit 2 ;;
-esac
+exit "$PROCESS_STATUS"

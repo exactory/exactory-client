@@ -6,12 +6,15 @@ print_usage() {
 Usage: install.sh [--version <version>] [--dest <dir> | --plugin-bin] [--help]
 
 Install the native exactory binary for the current OS and CPU architecture.
+Standalone mode installs only exactory. Plugin mode requires an existing
+plugin checkout and repairs missing or legacy compatibility launchers.
 
 Options:
   --version <version>  Release version to install (default: version in .claude-plugin/plugin.json).
   --dest <dir>         Destination directory for the exactory binary
                        (default: $EXACTORY_INSTALL_DIR or $HOME/.local/bin).
-  --plugin-bin         Install to <repo_root>/bin/exactory-native.
+  --plugin-bin         Verify the plugin launcher and helper, restore all nine
+                       wrappers and install <plugin_root>/bin/exactory-native.
   --help               Show this help text and exit.
 EOF
 }
@@ -41,6 +44,62 @@ resolve_script_dir() {
     esac
   done
   CDPATH= cd -- "$(dirname -- "$script_path")" && pwd -P
+}
+
+# Check every reserved path before downloading. Repeat these checks at
+# installation time so a change during the download cannot bypass them.
+prepare_plugin_bin() {
+  if [ -L "$DEST_DIR" ] || [ ! -d "$DEST_DIR" ]; then
+    fail_with_msg "Expected a regular plugin bin directory."
+  fi
+  for script in exactory _resolve_exactory.sh; do
+    path="$DEST_DIR/$script"
+    if [ -L "$path" ] || [ ! -f "$path" ] || [ ! -r "$path" ] || [ ! -s "$path" ] || ! sh -n "$path"; then
+      fail_with_msg "Expected a readable, regular shell script at bin/$script."
+    fi
+  done
+  launcher="$DEST_DIR/exactory"
+  if [ ! -x "$launcher" ]; then
+    fail_with_msg "The plugin launcher bin/exactory must be executable."
+  fi
+  if [ -L "$DEST_PATH" ]; then
+    fail_with_msg "Refusing unexpected symlink at bin/exactory-native."
+  elif [ -e "$DEST_PATH" ] && { [ ! -f "$DEST_PATH" ] || [ ! -x "$DEST_PATH" ]; }; then
+    fail_with_msg "Refusing to replace unexpected bin/exactory-native."
+  fi
+
+  for name in check cohort derive draft lab math problem research review; do
+    wrapper="$DEST_DIR/exactory-$name"
+    replace=0
+    if [ -L "$wrapper" ]; then
+      # Keep trailing newlines in the target distinct from the known name.
+      link=$(readlink -n "$wrapper" && printf .) || fail_with_msg "Cannot read bin/exactory-$name."
+      case "$link" in
+        exactory.|./exactory.) replace=1 ;;
+        *) fail_with_msg "Refusing unexpected symlink at bin/exactory-$name." ;;
+      esac
+    elif [ -e "$wrapper" ]; then
+      if [ ! -f "$wrapper" ] || ! cmp -s "$launcher" "$wrapper"; then
+        fail_with_msg "Refusing unexpected file at bin/exactory-$name."
+      fi
+      if [ -x "$wrapper" ]; then
+        continue
+      fi
+      replace=1
+    fi
+    if [ "$1" = install ]; then
+      STAGED_PATH=$(mktemp "$DEST_DIR/.exactory-install.XXXXXX")
+      install -m 0755 -- "$launcher" "$STAGED_PATH"
+      if [ "$replace" -eq 1 ]; then
+        mv -f -- "$STAGED_PATH" "$wrapper"
+      else
+        # Publish missing copies without clobbering a newly created entry.
+        ln -n "$STAGED_PATH" "$wrapper" || fail_with_msg "Cannot create bin/exactory-$name."
+        rm -f -- "$STAGED_PATH"
+      fi
+      STAGED_PATH=""
+    fi
+  done
 }
 
 VERSION=""
@@ -103,6 +162,7 @@ esac
 if [ "$USE_PLUGIN_BIN" -eq 1 ]; then
   DEST_DIR="$REPO_ROOT/bin"
   DEST_PATH="$DEST_DIR/exactory-native"
+  prepare_plugin_bin check
 else
   if [ "$HAS_DEST" -eq 0 ]; then
     if [ -n "${EXACTORY_INSTALL_DIR:-}" ]; then
@@ -232,7 +292,11 @@ else
   fail_with_msg "Archive ${ARCHIVE_NAME} does not contain an exactory binary."
 fi
 
-mkdir -p -- "$DEST_DIR"
+if [ "$USE_PLUGIN_BIN" -eq 1 ]; then
+  prepare_plugin_bin install
+else
+  mkdir -p -- "$DEST_DIR"
+fi
 case "$DEST_DIR" in
   -*) STAGED_DIR="./$DEST_DIR" ;;
   *) STAGED_DIR="$DEST_DIR" ;;
