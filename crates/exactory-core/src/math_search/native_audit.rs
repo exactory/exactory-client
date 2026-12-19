@@ -2440,7 +2440,8 @@ mod tests {
             .map(|row| format!("{row}\n"))
             .collect::<String>();
         fs::write(root.join("attack/sample/journal.jsonl"), &journal)?;
-        let expected = budget::derive_move_budget(rows, None, reset, false, false, false)?;
+        let expected =
+            budget::derive_move_budget(rows, None, reset, false, false, false)?.with_slug("sample");
         assert_eq!(expected.cashout_due, due);
         let status = compute_attack_status(&root.join("attack"), "sample")?;
         assert_eq!(status["budget"], json!(expected));
