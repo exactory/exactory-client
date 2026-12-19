@@ -533,6 +533,116 @@ fn preserves_gate_rules_and_redacts_cwd_session_paths_and_patch_text() -> Result
 }
 
 #[test]
+fn reports_structured_gate_errors_and_denials() -> Result<(), Box<dyn Error>> {
+    let ws = tempdir()?;
+    let check = |command: &str, classification: &str, code: &str| -> Result<(), Box<dyn Error>> {
+        let diagnostic = check_pre_tool_denial(
+            PluginHost::Claude,
+            HookTarget::GuardAttackFiles,
+            json!({"cwd":ws.path(),"tool_name":"Bash","tool_input":{"command":command}}),
+            classification,
+        )?;
+        assert_eq!(diagnostic["rule"], "guard-attack-files");
+        assert_eq!(diagnostic["code"], code);
+        Ok(())
+    };
+    check("tar -tf 'bad", "invalid_input", "shell_parse_failed")?;
+    check(
+        "bsdtar -xf data",
+        "policy_denial",
+        "archive_inspection_not_allowed",
+    )?;
+    fs::create_dir(ws.path().join(".exactory"))?;
+    fs::write(ws.path().join(".exactory/math-search.json"), "{")?;
+    check(
+        "touch file",
+        "controller_error",
+        "registry_verification_failed",
+    )?;
+
+    let unit = ws.path().join("attack/demo/units/1");
+    fs::create_dir_all(&unit)?;
+    fs::write(ws.path().join("attack/demo/problem.json"), "{}")?;
+    fs::write(ws.path().join("attack/demo/units/INVENTORY.md"), "unit 1")?;
+    let metadata = br#"{"evidence":["missing.md"]}"#;
+    fs::write(unit.join("unit.json"), metadata)?;
+    let check_unit = |code: &str| -> Result<(), Box<dyn Error>> {
+        let diagnostic = check_pre_tool_denial(
+            PluginHost::Claude,
+            HookTarget::EnforceUnitFlow,
+            json!({"cwd":ws.path(),"tool_name":"Write","tool_input":{"file_path":unit.join("draft.md")}}),
+            "policy_denial",
+        )?;
+        assert_eq!(diagnostic["code"], code);
+        Ok(())
+    };
+    let stamp = unit.join("check-unit.json");
+    check_unit("invalid_unit_stamp")?;
+    fs::write(
+        &stamp,
+        json!({"unit_sha256":compute_sha256_hex(b"{}")}).to_string(),
+    )?;
+    check_unit("stale_unit_metadata")?;
+    fs::write(
+        &stamp,
+        json!({
+            "unit_sha256":compute_sha256_hex(metadata),
+            "evidence_sha256":compute_sha256_hex(b"[]"),
+            "evidence_manifest":[],
+        })
+        .to_string(),
+    )?;
+    check_unit("stale_unit_evidence")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn guard_attack_files_uses_the_explicit_plugin_root() -> Result<(), Box<dyn Error>> {
+    let ws = tempdir()?;
+    let managed = make_managed_search_root(ws.path())?;
+    let plugin = tempdir()?;
+    let root = plugin.path().canonicalize()?;
+    fs::create_dir(root.join(".claude-plugin"))?;
+    fs::write(
+        root.join(".claude-plugin/plugin.json"),
+        r#"{"name":"exactory"}"#,
+    )?;
+    fs::create_dir(root.join("bin"))?;
+    let launcher = root.join("bin/exactory");
+    fs::write(&launcher, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
+    let payload = json!({"cwd":managed, "tool_name":"Bash",
+        "tool_input":{"command":format!("{} math status demo", launcher.display())}})
+    .to_string();
+    let run = |plugin_root| {
+        execute_plugin_hook(
+            PluginHost::Claude,
+            HookEvent::PreToolUse,
+            HookTarget::GuardAttackFiles,
+            plugin_root,
+            &payload,
+        )
+    };
+    let denied = run(None);
+    let diagnostic = check_diagnostic(
+        &denied,
+        PluginHost::Claude,
+        HookEvent::PreToolUse,
+        HookTarget::GuardAttackFiles,
+        "policy_denial",
+    )?;
+    assert_eq!(diagnostic["code"], "managed_command_not_allowed");
+    let allowed = run(Some(&root));
+    assert_eq!(allowed.exit_code, 0);
+    assert!(
+        allowed.stdout.is_none() && allowed.stderr.is_none(),
+        "{allowed:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn distinguishes_controller_discovery_and_accounting_errors() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     fs::create_dir_all(dir.path().join(".search"))?;
@@ -670,11 +780,14 @@ fn blocks_combined_evidence_edits_moves_and_deletes_for_the_referencing_unit()
                 .to_string(),
         )
     };
-    for doc in ["draft.md", "evaluation.md"] {
+    for doc in ["draft.md", "evaluation.md", "Draft.md", "Evaluation.MD"] {
         let unrelated = run(doc, "*** Update File: attack/demo/notes.md\n+other");
         assert_eq!(unrelated.exit_code, 0);
         assert!(unrelated.stdout.is_none());
         for change in [
+            "*** Update File: attack/demo/Units/1/Unit.json\n+{}",
+            "*** Update File: attack/demo/Units/1/PROOF.md\n+proof",
+            "*** Delete File: attack/demo/units/Inventory.md",
             "*** Update File: attack/demo/units/1/proof.md\n+proof",
             "*** Delete File: attack/demo/lemma.md",
             "*** Update File: attack/demo/notes.md\n*** Move to: attack/demo/units/1/proof.md",
@@ -694,7 +807,22 @@ fn blocks_combined_evidence_edits_moves_and_deletes_for_the_referencing_unit()
                 serde_json::from_str(response.stderr.as_deref().ok_or("missing diagnostic")?)?;
             assert_eq!(diagnostic["classification"], "policy_denial");
             assert_eq!(diagnostic["rule"], "enforce-unit-flow");
+            assert_eq!(diagnostic["code"], "combined_unit_changes");
         }
+    }
+    for change in [
+        "*** Delete File: attack/demo/units/INVENTORY.md",
+        "*** Update File: attack/demo/UNITS/inventory.MD\n-# inv",
+    ] {
+        let response = run("Unit.json", change);
+        let diagnostic = check_diagnostic(
+            &response,
+            PluginHost::Codex,
+            HookEvent::PreToolUse,
+            HookTarget::EnforceUnitFlow,
+            "policy_denial",
+        )?;
+        assert_eq!(diagnostic["code"], "combined_unit_changes");
     }
     Ok(())
 }
@@ -905,6 +1033,58 @@ fn excludes_only_inspection_segments_with_custom_roots_and_reports_failed_log_wr
 }
 
 #[test]
+fn logs_math_mutations_with_option_values_and_output_redirection() -> Result<(), Box<dyn Error>> {
+    let ws = tempdir()?;
+    let demo = ws.path().join("attack/demo");
+    fs::create_dir_all(&demo)?;
+    fs::write(demo.join("problem.json"), "{}")?;
+    let log = demo.join("activity.jsonl");
+    let record = |cwd: &Path, command: &str| {
+        let payload = json!({"cwd":cwd, "session_id":"s", "tool_name":"Bash",
+            "tool_input":{"command":command}});
+        let response = execute_plugin_hook(
+            PluginHost::Claude,
+            HookEvent::PostToolUse,
+            HookTarget::RecordAttackActivity,
+            None,
+            &payload.to_string(),
+        );
+        assert!(response.stderr.is_none(), "{response:?}");
+    };
+    for cmd in [
+        "exactory math search --spec propose status",
+        "exactory math search reconcile --check",
+    ] {
+        record(&demo, cmd);
+        assert!(!log.exists(), "{cmd}");
+    }
+    for cmd in [
+        "exactory math search --spec status propose",
+        "exactory math search --file audit propose",
+        "exactory math search --request-id next propose",
+        "exactory math search --expected-revision status propose",
+        "exactory math search propose -- --check",
+        "exactory math search --spec --check propose",
+        "exactory math search -- --spec status",
+    ] {
+        record(&demo, cmd);
+        assert!(log.exists(), "{cmd}");
+        fs::remove_file(&log)?;
+    }
+    for cmd in [
+        "exactory math audit > attack/demo/notes.md",
+        "exactory math audit 2>>attack/demo/notes.md",
+        "exactory math search reconcile --check &> attack/demo/notes.md",
+        "exactory math audit --check >|attack/demo/notes.md",
+    ] {
+        record(ws.path(), cmd);
+        assert!(log.exists(), "{cmd}");
+        fs::remove_file(&log)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn records_attack_activity_and_runs_in_process_math_resume_and_stop() -> Result<(), Box<dyn Error>>
 {
     let ws = tempdir()?;
@@ -1075,6 +1255,60 @@ fn plugin_fixture() -> Result<tempfile::TempDir, Box<dyn Error>> {
     }
     fs::write(bin.join("_resolve_exactory.sh"), b"# helper\n")?;
     Ok(repo)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn installer_handles_a_leading_dash_and_colon_in_the_temp_path() -> Result<(), Box<dyn Error>> {
+    use std::process::Command;
+
+    let ws = tempdir()?;
+    let root = ws.path();
+    fs::write(root.join("exactory"), "local release")?;
+    let archive = root.join("release.tar.gz");
+    let status = Command::new("tar")
+        .current_dir(root)
+        .args(["-czf", "release.tar.gz", "exactory"])
+        .status()?;
+    assert!(status.success());
+    // Serve a local release and force the same relative temp path on both platforms.
+    for (name, script) in [
+        (
+            "mktemp",
+            r#"if [ "$1" != -d ]; then exec /usr/bin/mktemp "$@"; fi
+mkdir -p -- "$TMPDIR/download"
+echo "$TMPDIR/download""#,
+        ),
+        (
+            "curl",
+            r#"while [ "$1" != -o ]; do shift; done
+case "$2" in
+    *.tar.gz)
+        cp release.tar.gz "./$2"
+        printf '%s  %s\n' "$DIGEST" "${2##*/}" > "$TMPDIR/download/SHA256SUMS"
+        ;;
+esac"#,
+        ),
+    ] {
+        let path = root.join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}\n"))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    let output = Command::new("sh")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.sh"))
+        .args(["--dest", "installed"])
+        .current_dir(root)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+        .env("TMPDIR", "-cache:local")
+        .env("DIGEST", compute_sha256_hex(&fs::read(archive)?))
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(root.join("installed/exactory"))?,
+        "local release"
+    );
+    Ok(())
 }
 
 #[cfg(unix)]

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Component, Path};
 
 #[cfg(unix)]
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fstat, openat, statat};
@@ -14,8 +14,13 @@ use sha2::{Digest, Sha256};
 use super::{UNIT_FORMS, is_valid_step_dir_name, require_enum, require_obj, require_str};
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::compute_sha256_hex;
-use crate::store::{compute_canonical_digest, validate_sha256_hex};
+use crate::store::{
+    SEALED_PROBE_MARKER_FILE_NAME, compute_canonical_digest, reject_sealed_path_with_base,
+    validate_sha256_hex,
+};
 use crate::validation::{DEFAULT_JSON_MAX_DEPTH, parse_strict_json};
+
+const METADATA_LIMIT: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,13 +61,55 @@ struct Directory(rustix::fd::OwnedFd);
 #[cfg(unix)]
 impl Directory {
     fn open_root(path: &Path) -> io::Result<Self> {
+        let absolute = std::path::absolute(path)?;
+        // Only the root-owned system aliases may redirect the initial lookup.
+        #[cfg(target_os = "macos")]
+        let absolute = {
+            use std::os::unix::fs::MetadataExt;
+            let mut physical = absolute.clone();
+            for alias in ["var", "tmp", "etc"] {
+                let link = Path::new("/").join(alias);
+                if let Ok(tail) = absolute.strip_prefix(&link)
+                    && std::fs::symlink_metadata(&link)?.uid() == 0
+                    && std::fs::read_link(&link)? == Path::new("private").join(alias)
+                {
+                    physical = Path::new("/private").join(alias).join(tail);
+                }
+            }
+            physical
+        };
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        Ok(Self(openat(
-            CWD,
-            path.components().as_path(),
-            flags,
-            Mode::empty(),
-        )?))
+        let mut dir = Self::unsealed(openat(CWD, "/", flags, Mode::empty())?)?;
+        for part in absolute.components() {
+            match part {
+                Component::RootDir => continue,
+                Component::Normal(name) if !name.to_str().is_some_and(is_reserved_component) => {
+                    dir = Self::unsealed(dir.open_child(name, FileType::Directory)?)?;
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid attack root",
+                    ));
+                }
+            }
+        }
+        Ok(dir)
+    }
+
+    fn unsealed(fd: rustix::fd::OwnedFd) -> io::Result<Self> {
+        match statat(
+            &fd,
+            SEALED_PROBE_MARKER_FILE_NAME,
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Err(rustix::io::Errno::NOENT) => Ok(Self(fd)),
+            Err(err) => Err(err.into()),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "sealed directory",
+            )),
+        }
     }
 
     fn validate_entry_type(actual: FileType, required: FileType) -> io::Result<()> {
@@ -79,7 +126,11 @@ impl Directory {
         Err(io::Error::new(io::ErrorKind::InvalidInput, reason))
     }
 
-    fn open_child(&self, name: &str, kind: FileType) -> io::Result<rustix::fd::OwnedFd> {
+    fn open_child(
+        &self,
+        name: &std::ffi::OsStr,
+        kind: FileType,
+    ) -> io::Result<rustix::fd::OwnedFd> {
         let before = statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
         Self::validate_entry_type(FileType::from_raw_mode(before.st_mode), kind)?;
         // Exclude devices before open and prevent blocking if a FIFO replaces
@@ -96,15 +147,22 @@ impl Directory {
         {
             return Err(io::Error::other("entry replaced during open"));
         }
+        if kind == FileType::RegularFile && after.st_nlink != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unexpected hard link",
+            ));
+        }
         Ok(fd)
     }
 
     fn open_dir(&self, name: &str) -> io::Result<Self> {
-        self.open_child(name, FileType::Directory).map(Self)
+        Self::unsealed(self.open_child(name.as_ref(), FileType::Directory)?)
     }
 
     fn open_file(&self, name: &str) -> io::Result<File> {
-        self.open_child(name, FileType::RegularFile).map(File::from)
+        self.open_child(name.as_ref(), FileType::RegularFile)
+            .map(File::from)
     }
 }
 
@@ -114,11 +172,36 @@ struct Directory(std::path::PathBuf);
 #[cfg(not(unix))]
 impl Directory {
     fn open_root(path: &Path) -> io::Result<Self> {
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.is_symlink() || !meta.is_dir() {
-            return Err(io::Error::other("expected a non-symlink directory"));
+        if path.components().any(|part| part == Component::ParentDir) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid attack root",
+            ));
         }
-        Ok(Self(path.to_owned()))
+        let absolute = std::path::absolute(path)?;
+        for dir in absolute.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            let meta = std::fs::symlink_metadata(dir)?;
+            if meta.is_symlink()
+                || !meta.is_dir()
+                || dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(is_reserved_component)
+            {
+                return Err(io::Error::other("expected a non-symlink directory"));
+            }
+            match std::fs::symlink_metadata(dir.join(SEALED_PROBE_MARKER_FILE_NAME)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "sealed directory",
+                    ));
+                }
+            }
+        }
+        Ok(Self(absolute))
     }
 
     fn open_dir(&self, name: &str) -> io::Result<Self> {
@@ -136,7 +219,15 @@ impl Directory {
 impl Directory {
     fn read_file(&self, name: &str) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
-        self.open_file(name)?.read_to_end(&mut bytes)?;
+        self.open_file(name)?
+            .take(METADATA_LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > METADATA_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "metadata exceeds the 16 MiB limit",
+            ));
+        }
         Ok(bytes)
     }
 
@@ -169,6 +260,8 @@ impl<'a> UnitDirs<'a> {
                 path.display()
             ))
         })?;
+        // An attack can itself be inside a probe run with no on-disk marker.
+        reject_sealed_path_with_base(None, path, Path::new("."), "unit metadata")?;
         let units = attack.open_dir("units").map_err(|e| {
             CoreError::Validation(format!(
                 "invalid_evidence_path: cannot open units under '{}': {e}",
@@ -296,8 +389,35 @@ fn parse_unit(bytes: &[u8]) -> CoreResult<Value> {
         .map_err(|err| CoreError::Validation(format!("unit.json failed strict parsing: {err}")))
 }
 
+fn is_reserved_component(part: &str) -> bool {
+    let lower = part.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        ".exactory"
+            | ".search"
+            | ".sealed"
+            | "sealed"
+            | "verifier"
+            | ".verifier"
+            | "verified-steps"
+            | "verifier-state"
+            | "verifier.lock"
+            | "step-locks"
+            | "check-unit.json"
+    ) || lower.starts_with("verifier-key")
+}
+
 fn is_confined_path(path: &str) -> bool {
-    !path.contains('\0') && path.split('/').all(is_valid_step_dir_name)
+    if path.contains([':', '\\'])
+        || path.chars().any(char::is_control)
+        || !path
+            .split('/')
+            .all(|part| is_valid_step_dir_name(part) && !is_reserved_component(part))
+    {
+        return false;
+    }
+    let framed = format!("/{}/", path.to_ascii_lowercase());
+    !framed.contains("/research/probes/") && !framed.contains("/research/sources/sealed/")
 }
 
 // Ordinary evidence and step companions can be large. Count the bytes
@@ -334,6 +454,7 @@ fn add_step_evidence(
     files: &mut EvidenceFiles,
 ) -> CoreResult<()> {
     let path = format!("{prefix}/result.json");
+    reject_sealed_path_with_base(None, attack, Path::new(prefix), "unit step evidence")?;
     let invalid = |reason: &str| {
         CoreError::Validation(format!(
             "invalid_deterministic_evidence: {label} '{path}' under attack directory '{}': {reason}",
@@ -446,6 +567,8 @@ fn resolve_evidence_entry(
         )),
         _ => invalid(&e.to_string()),
     })?;
+    // The store can seal a probe even without a marker. Read only from the pinned file.
+    reject_sealed_path_with_base(None, dirs.path, Path::new(entry), "unit evidence")?;
     let record = hash_file(file, entry).map_err(|e| invalid(&e.to_string()))?;
     files.insert(entry.to_owned(), record);
     Ok(())
@@ -457,10 +580,19 @@ fn parse_evidence_entries<'a>(attack_dir: &Path, unit: &'a Value) -> CoreResult<
         "invalid_unit_evidence: unit.json 'evidence' must be a JSON array of non-empty strings relative to attack directory '{base}', e.g. [\"units/1/proof.md\"]"
     )))?;
     entries.iter().enumerate().map(|(index, value)| {
-        value.as_str().map(str::trim).filter(|s| !s.is_empty())
-            .ok_or_else(|| CoreError::Validation(format!(
+        let raw = value.as_str().unwrap_or_default();
+        let entry = raw.trim();
+        if entry.is_empty() {
+            return Err(CoreError::Validation(format!(
                 "invalid_unit_evidence: unit.json evidence[{index}] must be a non-empty string relative to attack directory '{base}'"
-            )))
+            )));
+        }
+        if raw.chars().any(char::is_control) {
+            return Err(CoreError::Validation(format!(
+                "invalid_evidence_path: unit.json evidence[{index}] {entry:?} contains a control character under attack directory '{base}'"
+            )));
+        }
+        Ok(entry)
     }).collect()
 }
 
@@ -915,6 +1047,130 @@ mod tests {
         assert_eq!(
             validate(&attack, json!([rel]))?.evidence_manifest[0].path,
             rel
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reject_parent_components_and_sealed_directories() -> TestResult {
+        let root = build_attack()?;
+        let attack = root.path().join("attack");
+        assert_rejected(
+            validate(&attack.join("../attack"), json!([PROOF_PATH])),
+            "invalid_evidence_path",
+            "attack directory",
+        );
+        fs::create_dir_all(attack.join("notes/proofs"))?;
+        fs::write(attack.join("notes/proofs/a"), b"proof")?;
+        for dir in ["notes", "units", "units/1", ""] {
+            let marker = attack.join(dir).join(".sealed");
+            fs::write(&marker, b"")?;
+            assert_rejected(
+                validate(&attack, json!(["notes/proofs/a"])),
+                "invalid_evidence_path",
+                "sealed",
+            );
+            fs::remove_file(marker)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_symlink_ancestors_and_hard_linked_evidence() -> TestResult {
+        let root = build_attack()?;
+        let attack = root.path().join("attack");
+        symlink(root.path(), root.path().join("alias"))?;
+        assert_rejected(
+            validate(&root.path().join("alias/attack"), json!([PROOF_PATH])),
+            "invalid_evidence_path",
+            "attack directory",
+        );
+        fs::hard_link(attack.join(PROOF_PATH), root.path().join("other"))?;
+        assert_rejected(
+            validate(&attack, json!([PROOF_PATH])),
+            "invalid_evidence_path",
+            "hard link",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reject_a_store_sealed_probe_without_a_marker() -> TestResult {
+        let root = build_attack()?;
+        let run = root.path().join("research/probes/sample/first");
+        fs::create_dir_all(&run)?;
+        let attack = run.join("attack");
+        fs::rename(root.path().join("attack"), &attack)?;
+        write_checked_unit(&attack, json!([PROOF_PATH]))?;
+        let store = crate::store::ResearchStore::open(root.path(), true)?;
+        store.mutate("probe", json!({}), 0, "seal-first", |tx| {
+            tx.put_record(
+                "probe_launch",
+                "sample:first",
+                json!({
+                    "run_dir": "research/probes/sample/first",
+                    "sealed_run_dir": true,
+                }),
+            )?;
+            Ok(json!({}))
+        })?;
+        assert!(!run.join(".sealed").exists());
+        assert_rejected(
+            validate(&attack, json!([PROOF_PATH])),
+            "artifact_sealed",
+            "unit",
+        );
+        assert_rejected(
+            verify_unit_stamp_read_only(&attack, 1, false),
+            "artifact_sealed",
+            "unit",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reject_reserved_unit_evidence_paths() -> TestResult {
+        let root = build_attack()?;
+        let attack = root.path().join("attack");
+        for path in [
+            ".SeArCh/tree.json",
+            ".EXACTORY/ledger",
+            "research/sources/sealed/data",
+            "notes/Research/Probes/run/data",
+            "units/1/Check-Unit.json",
+            "verifier-key-backup",
+            "notes/verified-steps/file",
+        ] {
+            let file = attack.join(path);
+            fs::create_dir_all(file.parent().ok_or("missing parent")?)?;
+            fs::write(file, "data")?;
+            assert_rejected(
+                validate(&attack, json!([path])),
+                "invalid_evidence_path",
+                path,
+            );
+        }
+        for path in ["C:proof", "a/b:c", "a\\b", "a\nb", "a\u{7f}b"] {
+            assert!(!is_confined_path(path), "{path:?}");
+        }
+        assert_rejected(
+            validate(&attack, json!([format!("{PROOF_PATH}\n")])),
+            "invalid_evidence_path",
+            PROOF_PATH,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reject_oversized_unit_metadata_before_parsing() -> TestResult {
+        let root = build_attack()?;
+        let attack = root.path().join("attack");
+        File::create(attack.join(STAMP_PATH))?.set_len(16 * 1024 * 1024 + 1)?;
+        assert_rejected(
+            verify_unit_stamp_read_only(&attack, 1, false),
+            "invalid_unit_stamp",
+            "16 MiB",
         );
         Ok(())
     }

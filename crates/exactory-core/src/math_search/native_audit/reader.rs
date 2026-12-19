@@ -99,13 +99,22 @@ mod unix {
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
     }
 
+    fn check_unsealed(dir: &OwnedFd) -> ReadResult<()> {
+        match statat(dir, ".sealed", AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => Ok(()),
+            _ => Err(Issue::Unsafe),
+        }
+    }
+
     fn open_directory(base: &OwnedFd, path: &Path) -> ReadResult<OwnedFd> {
         let mut dir = openat(base, ".", directory_flags(), Mode::empty())?;
+        check_unsealed(&dir)?;
         for component in path.components() {
             let Component::Normal(name) = component else {
                 return Err(Issue::Unsafe);
             };
             dir = openat(&dir, name, directory_flags(), Mode::empty())?;
+            check_unsealed(&dir)?;
         }
         Ok(dir)
     }
@@ -174,9 +183,11 @@ mod unix {
     impl ConfinedReadOnlyRoot {
         pub fn open(workspace: &Path, attack: &Path) -> ReadResult<Self> {
             let root = resolve_workspace(workspace)?;
-            let slash = openat(CWD, "/", directory_flags(), Mode::empty())?;
-            let workspace =
-                open_directory(&slash, root.strip_prefix("/").map_err(|_| Issue::Unsafe)?)?;
+            // The workspace is the first directory subject to the seal policy.
+            let mut workspace = openat(CWD, "/", directory_flags(), Mode::empty())?;
+            for name in root.strip_prefix("/").map_err(|_| Issue::Unsafe)? {
+                workspace = openat(&workspace, name, directory_flags(), Mode::empty())?;
+            }
             let attack = if attack.is_absolute() {
                 if attack.as_os_str().as_encoded_bytes().starts_with(b"//") {
                     return Err(Issue::Unsafe);
@@ -260,7 +271,11 @@ mod unix {
             let fd = openat(
                 dir,
                 leaf,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                OFlags::RDONLY
+                    | OFlags::NOFOLLOW
+                    | OFlags::CLOEXEC
+                    | OFlags::NONBLOCK
+                    | OFlags::NOCTTY,
                 Mode::empty(),
             )
             .map_err(|e| {
@@ -314,6 +329,24 @@ mod unix {
             assert_eq!(identify(&fstat(&socket)?), Err(Issue::Unsafe));
             let device = statat(CWD, "/dev/null", AtFlags::SYMLINK_NOFOLLOW)?;
             assert_eq!(identify(&device), Err(Issue::Unsafe));
+            Ok(())
+        }
+
+        #[test]
+        fn reject_sealed_directories_during_traversal() -> Result<(), Box<dyn Error>> {
+            let ws = tempfile::tempdir()?;
+            let root = fs::canonicalize(ws.path())?;
+            fs::create_dir_all(root.join("attack/ordinary/subdir"))?;
+            fs::write(root.join("attack/ordinary/subdir/proof"), b"abc")?;
+            let mut reader =
+                ConfinedReadOnlyRoot::open(&root, Path::new("attack")).map_err(|e| e.code())?;
+            let path = "attack/ordinary/subdir/proof";
+            assert!(reader.read(path).is_ok());
+            std::os::unix::fs::symlink("missing", root.join("attack/ordinary/.sealed"))?;
+            assert_eq!(reader.read(path), Err(Issue::Unsafe));
+            assert!(matches!(reader.list("attack/ordinary"), Err(Issue::Unsafe)));
+            fs::write(root.join(".sealed"), b"")?;
+            assert_eq!(reader.read("missing"), Err(Issue::Unsafe));
             Ok(())
         }
 

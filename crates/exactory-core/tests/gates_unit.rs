@@ -208,6 +208,7 @@ mod archive {
     use std::error::Error;
     use std::fs;
     use std::path::Path;
+    use std::process::Command;
 
     use exactory_core::fs_atomic::compute_sha256_hex;
     use exactory_core::gates::{
@@ -225,6 +226,22 @@ mod archive {
                 command: command.into(),
             },
         )
+    }
+
+    // Cargo sets loader variables for test executables. Exercise trusted
+    // archive inspections in a child with a controlled environment.
+    fn run_in_clean_environment(test: &str) -> Result<bool, Box<dyn Error>> {
+        if std::env::var_os("EXACTORY_TEST_ARCHIVE_CLEAN").is_some() {
+            return Ok(false);
+        }
+        let status = Command::new(std::env::current_exe()?)
+            .args(["--exact", &format!("archive::{test}")])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("EXACTORY_TEST_ARCHIVE_CLEAN", "1")
+            .status()?;
+        assert!(status.success(), "{test}");
+        Ok(true)
     }
 
     fn init_tree(ws: &Path) -> Result<(), Box<dyn Error>> {
@@ -265,6 +282,9 @@ mod archive {
     #[cfg(unix)]
     #[test]
     fn permits_only_literal_listing_and_stdout_inspection() -> Result<(), Box<dyn Error>> {
+        if run_in_clean_environment("permits_only_literal_listing_and_stdout_inspection")? {
+            return Ok(());
+        }
         let tmp = tempdir()?;
         let ws = tmp.path().canonicalize()?;
         init_tree(&ws)?;
@@ -283,6 +303,8 @@ mod archive {
         )?;
         for command in [
             "tar -tf sample.tar",
+            #[cfg(target_os = "macos")]
+            "bsdtar -tf sample.tar",
             "tar -t -f sample.tar attack/.search/tree.json",
             "tar -xOf sample.tar attack/demo/LINEAGE.md",
             "tar -x -O -f sample.tar attack/demo/LINEAGE.md attack/.search/tree.json",
@@ -338,8 +360,70 @@ mod archive {
     }
 
     #[test]
+    fn rejects_unmanaged_archive_mutations_and_mixed_case_writers() -> Result<(), Box<dyn Error>> {
+        let tmp = tempdir()?;
+        let ws = tmp.path();
+        fs::create_dir_all(ws.join("attack/demo"))?;
+        fs::write(ws.join("attack/demo/problem.json"), "{}")?;
+        for command in [
+            "bsdtar -cf sample.tar notes",
+            "TAR -xf sample.tar",
+            "BSDTAR -xf sample.tar",
+            "env GTAR -xf sample.tar",
+            "`tar -xf payload.tar`",
+            "echo `/usr/bin/BSDTAR -xf payload.tar`",
+            "echo \"prefix`tar -xf payload.tar`\"",
+            "RM attack/demo/journal.jsonl",
+            "Mv attack/demo/journal.jsonl old",
+            "CP other attack/demo/journal.jsonl",
+            "TEE attack/demo/journal.jsonl",
+            "Sed -i s/a/b/ attack/demo/journal.jsonl",
+            "PYTHON3 -c 'print(\".exactory/private\")'",
+        ] {
+            assert!(
+                matches!(run_shell_gate(ws, command), GateDecision::Deny { .. }),
+                "{command}"
+            );
+        }
+        assert_eq!(run_shell_gate(ws, "echo tar"), GateDecision::Allow);
+        Ok(())
+    }
+
+    #[test]
+    fn protects_mixed_case_attack_and_search_records() -> Result<(), Box<dyn Error>> {
+        let tmp = tempdir()?;
+        let ws = tmp.path().canonicalize()?;
+        init_tree(&ws)?;
+        fs::create_dir_all(ws.join("attack/demo"))?;
+        fs::write(ws.join("attack/demo/problem.json"), "{}")?;
+        for path in [
+            "attack/demo/Journal.JSONL",
+            "attack/demo/UNITS/Finished.json",
+            "attack/demo/Units/1/CHECK-unit.json",
+            "attack/demo/Deterministic/step/Result.json",
+            "attack/demo/Lineage.MD",
+            "attack/Search_Tree.md",
+            "attack/.SeArCh/data",
+        ] {
+            assert!(
+                matches!(
+                    evaluate_attack_files_gate(&ws, &ToolAction::WriteFile { path: path.into() }),
+                    GateDecision::Deny { rule, .. } if rule.code == "protected_attack_operation"
+                ),
+                "{path}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn refuses_shell_features_untrusted_options_and_ambiguous_members() -> Result<(), Box<dyn Error>>
     {
+        if run_in_clean_environment(
+            "refuses_shell_features_untrusted_options_and_ambiguous_members",
+        )? {
+            return Ok(());
+        }
         let tmp = tempdir()?;
         let ws = tmp.path().canonicalize()?;
         init_tree(&ws)?;
@@ -440,6 +524,9 @@ mod archive {
     #[test]
     fn refuses_protected_or_indirect_archive_and_executable_paths() -> Result<(), Box<dyn Error>> {
         use std::os::unix::fs::{PermissionsExt, symlink};
+        if run_in_clean_environment("refuses_protected_or_indirect_archive_and_executable_paths")? {
+            return Ok(());
+        }
         let tmp = tempdir()?;
         let ws = tmp.path().canonicalize()?;
         init_tree(&ws)?;
@@ -518,7 +605,6 @@ mod archive {
     #[test]
     fn refuses_shadowed_missing_or_configured_tar() -> Result<(), Box<dyn Error>> {
         use std::os::unix::fs::symlink;
-        use std::process::Command;
         if std::env::var_os("EXACTORY_TEST_ARCHIVE_CHILD").is_some() {
             let ws = std::env::current_dir()?;
             assert!(matches!(
@@ -533,12 +619,20 @@ mod archive {
         fs::create_dir(ws.join("empty"))?;
         fs::create_dir(ws.join("helpers"))?;
         symlink("/usr/bin/gzip", ws.join("helpers/gzip"))?;
+        fs::create_dir(ws.join("extra"))?;
+        symlink("/usr/bin/gzip", ws.join("extra/lz4"))?;
         symlink("/usr/bin/tar", ws.join("tar"))?;
-        for (path, options) in [
+        for (path, variable) in [
             (ws.join("empty").display().to_string(), None),
             (format!("{}:/usr/bin", ws.display()), None),
-            ("/usr/bin".to_string(), Some("--verbose")),
+            ("/usr/bin".to_string(), Some("TAR_OPTIONS")),
+            ("/usr/bin".to_string(), Some("LZOP")),
+            ("/usr/bin".to_string(), Some("LD_LIBRARY_PATH")),
+            ("/usr/bin".to_string(), Some("dyld_test")),
+            ("/usr/bin".to_string(), Some("BASH_ENV")),
+            ("/usr/bin".to_string(), Some("ENV")),
             (format!("{}/helpers:/usr/bin", ws.display()), None),
+            (format!("{}/extra:/usr/bin", ws.display()), None),
         ] {
             let mut child = Command::new(std::env::current_exe()?);
             child
@@ -547,12 +641,13 @@ mod archive {
                     "--exact",
                     "archive::refuses_shadowed_missing_or_configured_tar",
                 ])
+                .env_clear()
                 .env("EXACTORY_TEST_ARCHIVE_CHILD", "1")
                 .env("PATH", path);
-            if let Some(options) = options {
-                child.env("TAR_OPTIONS", options);
+            if let Some(key) = variable {
+                child.env(key, "test");
             }
-            assert!(child.status()?.success());
+            assert!(child.status()?.success(), "{variable:?}");
         }
         Ok(())
     }
@@ -560,6 +655,11 @@ mod archive {
     #[test]
     fn preserves_denial_rule_and_distinguishes_verification_failures() -> Result<(), Box<dyn Error>>
     {
+        if run_in_clean_environment(
+            "preserves_denial_rule_and_distinguishes_verification_failures",
+        )? {
+            return Ok(());
+        }
         let tmp = tempdir()?;
         let ws = tmp.path().canonicalize()?;
         init_tree(&ws)?;
@@ -622,6 +722,34 @@ mod unit_flow {
                 "{name} {verdict:?}"
             );
         }
+    }
+
+    #[test]
+    fn requires_a_real_nonempty_inventory_and_checks_mixed_case_units() -> Result<(), Box<dyn Error>>
+    {
+        let tmp = tempdir()?;
+        let attack = tmp.path().join("attack/demo");
+        prepare_unit(&attack, b"{}")?;
+        let check = |rel: &str| evaluate_unit_flow_gate(&attack, Path::new(rel));
+        for path in ["Units/1/Draft.md", "units/1/EVALUATION.md"] {
+            assert!(
+                matches!(check(path), GateDecision::Deny { rule, .. } if rule.code == "invalid_unit_stamp")
+            );
+        }
+        let inventory = attack.join("units/INVENTORY.md");
+        fs::write(&inventory, "")?;
+        assert!(
+            matches!(check("UNITS/1/Unit.json"), GateDecision::Deny { rule, .. } if rule.code == "unit_inventory_required")
+        );
+        #[cfg(unix)]
+        {
+            fs::remove_file(&inventory)?;
+            std::os::unix::fs::symlink("1/unit.json", &inventory)?;
+            assert!(
+                matches!(check("units/1/unit.json"), GateDecision::Deny { rule, .. } if rule.code == "unit_inventory_required")
+            );
+        }
+        Ok(())
     }
 
     #[test]

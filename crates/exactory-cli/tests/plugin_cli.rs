@@ -1,5 +1,7 @@
 use std::error::Error;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use assert_cmd::Command;
 use serde_json::{Value, json};
@@ -292,13 +294,40 @@ fn build_write_input() -> String {
 #[test]
 fn emits_only_protocol_json_and_a_single_redacted_diagnostic() -> Result<(), Box<dyn Error>> {
     let ws = tempdir()?;
+    let hook = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin/exactory-hook");
+    #[cfg(unix)]
+    let failed_native = {
+        let path = ws.path().join("failed-native");
+        fs::write(
+            &path,
+            r#"#!/bin/sh
+echo '{"component":"exactory-hook","classification":"process_error","exit_code":1}' >&2
+exit 1
+"#,
+        )?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        path
+    };
     for host in HOSTS {
+        #[cfg(unix)]
+        {
+            let output = Command::new(&hook)
+                .env("EXACTORY_BIN", &failed_native)
+                .args([host, "pre-tool-use", "guard-attack-files"])
+                .write_stdin(build_write_input())
+                .output()?;
+            if host == "antigravity" {
+                check_host_denial(&output, host)?;
+            } else {
+                assert_eq!(output.status.code(), Some(2));
+                assert!(output.stdout.is_empty());
+            }
+            let diagnostic = check_hook_diagnostic(&output, host, "process_error")?;
+            assert_eq!(diagnostic["process_exit_code"], 1);
+        }
         for wrapper in [false, true] {
             let mut cmd = if wrapper {
-                let mut cmd = Command::new(
-                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../bin/exactory-hook"),
-                );
+                let mut cmd = Command::new(&hook);
                 cmd.env("EXACTORY_BIN", assert_cmd::cargo::cargo_bin!("exactory"))
                     .args([host, "pre-tool-use", "guard-attack-files"]);
                 cmd
@@ -453,12 +482,17 @@ fn generates_and_checks_twenty_nine_files_without_touching_checkout() -> Result<
         ".antigravity-plugin/plugin.json",
         "Cargo.toml",
         "bin/exactory",
+        "bin/exactory-hook",
         "bin/_resolve_exactory.sh",
     ] {
         let dst = repo.path().join(path);
         fs::create_dir_all(dst.parent().ok_or("missing parent")?)?;
         fs::copy(source.join(path), dst)?;
     }
+    #[cfg(unix)]
+    let hook = repo.path().join("bin/exactory-hook");
+    #[cfg(unix)]
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
     for entry in fs::read_dir(source.join("skills"))? {
         let skill = entry?.path().join("SKILL.md");
         if skill.is_file() {
@@ -484,6 +518,8 @@ fn generates_and_checks_twenty_nine_files_without_touching_checkout() -> Result<
     }
     // Execute generated fallbacks with the hook launcher absent.
     #[cfg(unix)]
+    fs::rename(&hook, repo.path().join("saved-hook"))?;
+    #[cfg(unix)]
     for (host, path, key) in [
         ("antigravity", "hooks.json", "exactory"),
         ("codex", "codex/hooks.json", "hooks"),
@@ -507,6 +543,8 @@ fn generates_and_checks_twenty_nine_files_without_touching_checkout() -> Result<
         }
         check_hook_diagnostic(&output, host, "resolution_error")?;
     }
+    #[cfg(unix)]
+    fs::rename(repo.path().join("saved-hook"), hook)?;
     let wrapper = repo.path().join("bin/exactory-math");
     fs::remove_file(&wrapper)?;
     let failed = make_exactory_cmd()?

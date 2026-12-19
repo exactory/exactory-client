@@ -62,7 +62,7 @@ pub enum GateDecision {
 
 /// Keep two-field denial patterns and human-readable rule names while carrying
 /// stable diagnostics independent of the wording of the reason.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct GateRule {
     #[serde(rename = "rule")]
     pub name: &'static str,
@@ -552,7 +552,9 @@ pub fn find_attack_workspace(target: &Path) -> Option<PathBuf> {
         if anc.join("problem.json").is_file()
             && let Some(parent) = anc.parent()
         {
-            let parent_is_attack = parent.file_name().and_then(|n| n.to_str()) == Some("attack");
+            let parent_is_attack = parent
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("attack"));
             let parent_is_tree = parent.join(".search").join("tree.json").exists();
             if parent_is_attack || parent_is_tree {
                 return Some(anc.to_path_buf());
@@ -636,6 +638,8 @@ fn check_output_views_write(abs_path: &Path) -> Option<GateDecision> {
 }
 
 fn is_protected_attack_relpath(rel_posix: &str, include_container_dirs: bool) -> bool {
+    let lower = rel_posix.to_ascii_lowercase();
+    let rel_posix = lower.as_str();
     if matches!(
         rel_posix,
         "." | ""
@@ -644,7 +648,7 @@ fn is_protected_attack_relpath(rel_posix: &str, include_container_dirs: bool) ->
             | "parent.json"
             | "tasks.json"
             | "activity.jsonl"
-            | "units/FINISHED.json"
+            | "units/finished.json"
     ) {
         return true;
     }
@@ -686,13 +690,15 @@ fn is_protected_attack_relpath(rel_posix: &str, include_container_dirs: bool) ->
 }
 
 fn is_protected_search_tree_relpath(rel_posix: &str) -> bool {
-    if matches!(rel_posix, "." | "" | ".search" | "SEARCH_TREE.md")
+    let lower = rel_posix.to_ascii_lowercase();
+    let rel_posix = lower.as_str();
+    if matches!(rel_posix, "." | "" | ".search" | "search_tree.md")
         || rel_posix.starts_with(".search/")
     {
         return true;
     }
     let parts: Vec<&str> = rel_posix.split('/').collect();
-    parts.len() == 2 && parts[1] == "LINEAGE.md"
+    parts.len() == 2 && parts[1] == "lineage.md"
 }
 
 fn is_math_search_registry_path(abs_path: &Path) -> bool {
@@ -751,7 +757,10 @@ fn check_protected_file_write(
 fn check_unit_flow_write(abs_path: &Path) -> Option<GateDecision> {
     let attack_ws = find_attack_workspace(abs_path)?;
     let rel = abs_path.strip_prefix(&attack_ws).ok()?;
-    let rel_posix = rel.to_string_lossy().replace('\\', "/");
+    let rel_posix = rel
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     let parts: Vec<&str> = rel_posix.split('/').collect();
     if parts.len() != 3
         || parts[0] != "units"
@@ -762,12 +771,11 @@ fn check_unit_flow_write(abs_path: &Path) -> Option<GateDecision> {
     }
 
     let inventory = attack_ws.join("units").join("INVENTORY.md");
-    if !inventory.is_file() {
+    if !fs::symlink_metadata(inventory).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
         return Some(GateDecision::Deny {
             rule: "enforce-unit-flow".into(),
-            reason:
-                "units/INVENTORY.md is missing; create unit inventory before editing unit files"
-                    .into(),
+            reason: "Create a nonempty regular units/INVENTORY.md file before editing unit files."
+                .into(),
         });
     }
 
@@ -2498,7 +2506,25 @@ fn has_glob_meta(token: &str) -> bool {
     token.contains('*') || token.contains('?') || token.contains('[')
 }
 
+fn is_archive_program(word: &str) -> bool {
+    matches!(
+        extract_basename(word).to_ascii_lowercase().as_str(),
+        "tar" | "gtar" | "bsdtar"
+    )
+}
+
+fn contains_archive_word(text: &str) -> bool {
+    text.split(|ch: char| ch.is_whitespace() || "`'\";|&()<>".contains(ch))
+        .any(is_archive_program)
+}
+
 fn is_archive_command(tokens: &[ShellToken]) -> bool {
+    // Backticks can embed a command in an argument or a quoted word.
+    if tokens.iter().any(|t| t.text.contains('`'))
+        && tokens.iter().any(|t| contains_archive_word(&t.text))
+    {
+        return true;
+    }
     tokens.split(is_token_separator).any(|segment| {
         let mut words = segment.iter();
         while let Some(token) = words.next() {
@@ -2510,12 +2536,12 @@ fn is_archive_command(tokens: &[ShellToken]) -> bool {
             if is_env_assignment(word) || matches!(word, "{" | "!") {
                 continue;
             }
-            let base = extract_basename(word);
-            if COMMAND_PREFIX_WORDS.contains(&base) {
+            let base = extract_basename(word).to_ascii_lowercase();
+            if COMMAND_PREFIX_WORDS.contains(&base.as_str()) {
                 // Prefixes (including env with its own options) never qualify.
-                return words.any(|t| matches!(extract_basename(&t.text), "tar" | "gtar"));
+                return words.any(|t| is_archive_program(&t.text));
             }
-            return matches!(base, "tar" | "gtar");
+            return is_archive_program(word);
         }
         false
     })
@@ -2573,7 +2599,7 @@ fn is_system_archive_binary(path: &Path) -> bool {
 
 fn is_trusted_archive_program(cwd: &Path, command: &str, roots: &[PathBuf]) -> bool {
     let base = extract_basename(command);
-    let is_tar = matches!(base, "tar" | "gtar");
+    let is_tar = is_archive_program(command);
     let candidate = if command.contains('/') {
         PathBuf::from(command)
     } else {
@@ -2612,12 +2638,18 @@ fn is_trusted_archive_program(cwd: &Path, command: &str, roots: &[PathBuf]) -> b
     let Some(name) = resolved.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
+    // Some systems install decompression helpers as links to a shared executable.
     if is_tar {
         // macOS /usr/bin/tar is a link to /usr/bin/bsdtar.
         if !matches!(name, "tar" | "gtar" | "bsdtar") {
             return false;
         }
-    } else if name != base {
+    } else if name != base
+        && !matches!(
+            (base, name),
+            ("lzma", "xz") | ("uncompress", "compress" | "gzip")
+        )
+    {
         return false;
     }
     if is_system_archive_binary(&resolved) {
@@ -2669,14 +2701,41 @@ fn resolve_inspection_archive(cwd: &Path, archive: &str) -> Option<Vec<PathBuf>>
     }
 }
 
+fn archive_environment_is_unsafe() -> bool {
+    std::env::vars_os().any(|(key, _)| {
+        let key = key.to_string_lossy().to_ascii_uppercase();
+        key.starts_with("LD_")
+            || key.starts_with("DYLD_")
+            || matches!(
+                key.as_str(),
+                "TAR_OPTIONS"
+                    | "TAPE"
+                    | "GZIP"
+                    | "BZIP"
+                    | "BZIP2"
+                    | "XZ_DEFAULTS"
+                    | "XZ_OPT"
+                    | "LZOP"
+                    | "BASH_ENV"
+                    | "ENV"
+                    | "BASH_FUNC_TAR%%"
+                    | "BASH_FUNC_GTAR%%"
+                    | "BASH_FUNC_BSDTAR%%"
+            )
+    })
+}
+
+fn deny_archive_inspection() -> GateDecision {
+    GateDecision::Deny {
+        rule: GateRule::attack_failure("policy_denial", "archive_inspection_not_allowed"),
+        reason: "archive inspection requires trusted tar, a local unprotected archive and literal members in list or stdout mode".into(),
+    }
+}
+
 fn evaluate_archive_inspection(cwd: &Path, command: &str) -> Option<GateDecision> {
     let tokens = match split_shell_tokens(command) {
         Ok(tokens) if is_archive_command(&tokens) => tokens,
-        Err(_)
-            if command
-                .split_whitespace()
-                .any(|w| matches!(extract_basename(w), "tar" | "gtar")) =>
-        {
+        Err(_) if contains_archive_word(command) => {
             return Some(GateDecision::Deny {
                 rule: GateRule::parse_failure(),
                 reason: "cannot parse archive inspection command".into(),
@@ -2684,33 +2743,16 @@ fn evaluate_archive_inspection(cwd: &Path, command: &str) -> Option<GateDecision
         }
         _ => return None,
     };
-    let denied = Some(GateDecision::Deny {
-        rule: GateRule::attack_failure("policy_denial", "archive_inspection_not_allowed"),
-        reason: "archive inspection requires trusted tar, a local unprotected archive and literal members in list or stdout mode".into(),
-    });
+    let denied = Some(deny_archive_inspection());
     let (exec, args) = tokens.split_first()?;
     // Restrict raw shell syntax too. Tokenization discards escapes, comments
     // and quote boundaries, so checking only parsed words would be ambiguous.
-    if !matches!(extract_basename(&exec.text), "tar" | "gtar")
+    if !is_archive_program(&exec.text)
         || tokens.iter().any(|t| t.is_operator)
         || !command
             .chars()
             .all(|c| c.is_alphanumeric() || " \t_./+-'\"".contains(c))
-        || [
-            "TAR_OPTIONS",
-            "TAPE",
-            "GZIP",
-            "BZIP",
-            "BZIP2",
-            "XZ_DEFAULTS",
-            "XZ_OPT",
-            "LD_PRELOAD",
-            "DYLD_INSERT_LIBRARIES",
-            "BASH_FUNC_tar%%",
-            "BASH_FUNC_gtar%%",
-        ]
-        .iter()
-        .any(|key| std::env::var_os(key).is_some())
+        || archive_environment_is_unsafe()
     {
         return denied;
     }
@@ -2734,9 +2776,22 @@ fn evaluate_archive_inspection(cwd: &Path, command: &str) -> Option<GateDecision
     // Tar can auto-detect compression and search PATH for a decompressor
     // even without a compression flag.
     if !is_trusted_archive_program(cwd, &exec.text, &state.roots)
-        || ["gzip", "bzip2", "xz", "zstd", "lzip", "lzop"]
-            .iter()
-            .any(|name| !is_trusted_archive_program(cwd, name, &state.roots))
+        || [
+            "gzip",
+            "bzip2",
+            "xz",
+            "zstd",
+            "lzip",
+            "lzop",
+            "lz4",
+            "lzma",
+            "lrzip",
+            "grzip",
+            "compress",
+            "uncompress",
+        ]
+        .iter()
+        .any(|name| !is_trusted_archive_program(cwd, name, &state.roots))
         || paths.iter().any(|path| {
             state.roots.iter().any(|root| path.starts_with(root))
                 || path
@@ -3346,7 +3401,9 @@ fn collect_unmanaged_segment_write_targets(
     while cmd_idx < clean_args.len()
         && (is_env_assignment(clean_args[cmd_idx])
             || matches!(
-                extract_basename(clean_args[cmd_idx]),
+                extract_basename(clean_args[cmd_idx])
+                    .to_ascii_lowercase()
+                    .as_str(),
                 "env" | "command" | "sudo" | "time" | "nohup"
             ))
     {
@@ -3355,7 +3412,7 @@ fn collect_unmanaged_segment_write_targets(
     let Some(&exec_tok) = clean_args.get(cmd_idx) else {
         return Ok(targets);
     };
-    let base = extract_basename(exec_tok);
+    let base = extract_basename(exec_tok).to_ascii_lowercase();
     let args = &clean_args[cmd_idx + 1..];
 
     let push_path = |raw: &str, out: &mut Vec<PathBuf>| {
@@ -3364,7 +3421,8 @@ fn collect_unmanaged_segment_write_targets(
         }
     };
 
-    match base {
+    match base.as_str() {
+        "tar" | "gtar" | "bsdtar" => return Err(deny_archive_inspection()),
         "tee" | "mv" | "rm" | "rmdir" | "truncate" | "touch" | "mkdir" | "chmod" | "chown"
         | "ln" => {
             let mut after_double_dash = false;
@@ -3569,9 +3627,12 @@ fn check_shell_touches_managed(
                     && !Path::new(tok).is_absolute()
                     && HARNESS_EXECUTABLES.contains(&extract_basename(tok))
             });
-            let dir_mut = tokens
-                .iter()
-                .any(|tok| matches!(extract_basename(tok), "rm" | "mv" | "rmdir"));
+            let dir_mut = tokens.iter().any(|tok| {
+                matches!(
+                    extract_basename(tok).to_ascii_lowercase().as_str(),
+                    "rm" | "mv" | "rmdir"
+                )
+            });
             (rel_harness, dir_mut)
         });
     for root in &state.roots {

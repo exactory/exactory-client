@@ -283,9 +283,9 @@ if [ "${#EXPECTED_SHA}" -ne 64 ]; then
 fi
 
 if [ "$SHA_TOOL" = "sha256sum" ]; then
-  ACTUAL_SHA_LINE=$(sha256sum "$ARCHIVE_PATH")
+  ACTUAL_SHA_LINE=$(sha256sum -- "$ARCHIVE_PATH")
 else
-  ACTUAL_SHA_LINE=$(shasum -a 256 "$ARCHIVE_PATH")
+  ACTUAL_SHA_LINE=$(shasum -a 256 -- "$ARCHIVE_PATH")
 fi
 ACTUAL_SHA=$(printf '%s' "${ACTUAL_SHA_LINE%%[[:space:]]*}" | tr 'ABCDEF' 'abcdef')
 
@@ -295,7 +295,7 @@ fi
 
 EXTRACT_DIR="$TMP_DIR/extract"
 mkdir -p -- "$EXTRACT_DIR"
-tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR"
+(CDPATH= cd -- "$TMP_DIR" && tar -xzf "./$ARCHIVE_NAME" -C "./extract")
 
 NESTED_DIR="$EXTRACT_DIR/exactory-${VERSION}-${TARGET}"
 if [ -f "$EXTRACT_DIR/exactory" ] && [ ! -L "$EXTRACT_DIR/exactory" ]; then

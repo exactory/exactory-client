@@ -16,11 +16,12 @@ use crate::fs_atomic::{
     write_atomic_executable_bytes,
 };
 use crate::gates::{
-    CANNOT_CHECK_GUIDANCE_MSG, GateDecision, StopDecision, ToolAction, discover_registries_strict,
-    evaluate_attack_files_gate, evaluate_autopilot_stop, evaluate_decision_log_gate,
-    evaluate_experiment_exec_gate, evaluate_paper_authorship_hook, evaluate_references_edit_hook,
-    evaluate_unit_flow_gate, find_attack_workspace, find_search_tree_root, is_separator,
-    resolve_effective_path, split_shell_words,
+    CANNOT_CHECK_GUIDANCE_MSG, GateDecision, GateRule, StopDecision, ToolAction,
+    discover_registries_strict, evaluate_attack_files_gate_with_plugin_root,
+    evaluate_autopilot_stop, evaluate_decision_log_gate, evaluate_experiment_exec_gate,
+    evaluate_paper_authorship_hook, evaluate_references_edit_hook, evaluate_unit_flow_gate,
+    find_attack_workspace, find_search_tree_root, is_separator, resolve_effective_path,
+    split_shell_words,
 };
 use crate::math_search::{SearchCommandRequest, execute_search_command};
 use crate::validation::{DEFAULT_JSON_MAX_DEPTH, parse_strict_json};
@@ -182,6 +183,7 @@ pub struct HookResponse {
 
 #[derive(Debug, Clone, Copy)]
 enum HookIssue {
+    Gate(GateRule),
     PolicyDenial(&'static str),
     InvalidInput(&'static str),
     ControllerDecision(&'static str),
@@ -243,6 +245,7 @@ fn build_hook_diagnostic(
     exit_code: i32,
 ) -> String {
     let (classification, code) = match issue {
+        HookIssue::Gate(rule) => (rule.classification, rule.code),
         HookIssue::PolicyDenial(code) => ("policy_denial", code),
         HookIssue::InvalidInput(code) => ("invalid_input", code),
         HookIssue::ControllerDecision(code) => ("controller_decision", code),
@@ -271,7 +274,7 @@ fn build_hook_diagnostic(
 #[derive(Debug, Clone)]
 enum SharedHookOutcome {
     Empty,
-    DenyPreTool { reason: String, rule: String },
+    DenyPreTool { reason: String, rule: GateRule },
     BlockStop { reason: String, code: &'static str },
     AdditionalContext { text: String },
 }
@@ -888,56 +891,59 @@ fn check_unit_patch_sequence(
     if targets.len() < 2 {
         return Ok(());
     }
-    let resolved: HashSet<PathBuf> = targets
+    // Use folded keys only for comparisons. Keep the original workspace path
+    // for descriptor-relative reads and include evidence in nested workspaces.
+    let resolved: Vec<_> = targets
         .iter()
         .map(|(path, _)| resolve_effective_path(cwd, Path::new(path)))
         .collect();
+    let key = |p: &Path| p.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let changed: HashSet<_> = resolved.iter().map(|p| key(p)).collect();
+    let conflict = HookIssue::PolicyDenial("combined_unit_changes");
+    let invalid = HookIssue::PolicyDenial("unverifiable_unit_evidence");
     for path in &resolved {
-        if !matches!(
-            path.file_name().and_then(|n| n.to_str()),
-            Some("draft.md" | "evaluation.md")
-        ) {
-            continue;
-        }
         let Some(workspace) = find_attack_workspace(path) else {
             continue;
         };
-        let Some(unit_dir) = path.parent() else {
+        let path = key(path.strip_prefix(&workspace).map_err(|_| invalid)?);
+        let Some((number, name)) = path.strip_prefix("units/").and_then(|p| p.split_once('/'))
+        else {
             continue;
         };
-        let Some(number) = unit_dir.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !number.chars().all(char::is_numeric)
-            || unit_dir.parent() != Some(&workspace.join("units"))
-        {
+        if number.is_empty() || !number.chars().all(char::is_numeric) {
             continue;
         }
-        let conflict = HookIssue::PolicyDenial("combined_unit_changes");
-        if resolved.contains(&unit_dir.join("unit.json")) {
+        let touches = |rel: &str| changed.contains(&key(&workspace.join(rel)));
+        if touches("units/inventory.md") {
             return Err(conflict);
         }
-        let invalid = HookIssue::PolicyDenial("unverifiable_unit_evidence");
+        if !matches!(name, "draft.md" | "evaluation.md") {
+            continue;
+        }
+        if touches(&format!("units/{number}/unit.json")) {
+            return Err(conflict);
+        }
         let num = number.parse().map_err(|_| invalid)?;
-        let mut paths = crate::math_search::unit_evidence::collect_unit_bound_evidence_rel_paths(
+        let mut bound = crate::math_search::unit_evidence::collect_unit_bound_evidence_rel_paths(
             &workspace, num,
         )
         .map_err(|_| invalid)?;
-        if paths.len() == 1 {
-            paths.extend(
+        if bound.len() == 1 {
+            bound.extend(
                 crate::math_search::unit_evidence::collect_legacy_patch_paths(&workspace, num)
                     .map_err(|_| invalid)?,
             );
         }
-        for rel in paths {
-            if resolved.contains(&workspace.join(&rel)) {
+        for rel in bound {
+            if touches(&rel) {
                 return Err(conflict);
             }
+            let rel = rel.to_ascii_lowercase();
             if let Some(step) = rel.strip_suffix("/result.json")
                 && step.starts_with("deterministic/")
                 && ["inspection.log", "verification-receipt.json"]
                     .iter()
-                    .any(|name| resolved.contains(&workspace.join(step).join(name)))
+                    .any(|name| touches(&format!("{step}/{name}")))
             {
                 return Err(conflict);
             }
@@ -1072,31 +1078,53 @@ fn find_harness_invocation(segment: &[String]) -> Option<(usize, String)> {
 }
 
 // Only the PostToolUse activity recorder uses this classification.
-fn is_math_inspection(args: &[String]) -> bool {
-    let mut words = args.iter().map(String::as_str);
-    let mut next_operand = || {
-        while let Some(word) = words.next() {
+fn is_math_inspection(segment: &[String], args_start: usize) -> bool {
+    if segment.iter().any(|tok| tok.contains('>')) {
+        return false;
+    }
+    let mut words = segment[args_start..].iter().map(String::as_str);
+    let mut options = true;
+    let mut operands = Vec::new();
+    while let Some(word) = words.next() {
+        if options {
             match word {
-                "--workspace" | "--workspace-root" | "--attack-root" => {
-                    words.next();
+                "--" => {
+                    options = false;
+                    continue;
                 }
+                "--workspace"
+                | "--workspace-root"
+                | "--attack-root"
+                | "--spec"
+                | "--file"
+                | "--request-id"
+                | "--expected-revision" => {
+                    if words.next() == Some("--") {
+                        options = false;
+                    }
+                    continue;
+                }
+                "--check" => return true,
                 flag if flag.starts_with('-') => continue,
-                _ => return Some(word),
+                _ => {}
             }
         }
-        None
-    };
-    match next_operand() {
-        Some("skill-dir" | "check-problem" | "status" | "budget" | "audit") => true,
-        Some("task") => next_operand() == Some("list"),
-        Some("search") => matches!(
-            next_operand(),
-            Some(
-                "status" | "guard-status" | "next" | "strategy-context" | "review-packet" | "audit"
-            )
-        ),
-        _ => false,
+        // Keep scanning for --check even after finding the subcommand.
+        if operands.len() < 2 {
+            operands.push(word);
+        }
     }
+    matches!(
+        operands.as_slice(),
+        [
+            "skill-dir" | "check-problem" | "status" | "budget" | "audit",
+            ..
+        ] | ["task", "list"]
+            | [
+                "search",
+                "status" | "guard-status" | "next" | "strategy-context" | "review-packet" | "audit"
+            ]
+    )
 }
 
 fn extract_workspace_root_arg(args: &[String]) -> Option<PathBuf> {
@@ -1159,10 +1187,10 @@ fn describe_activity(ev: &NormalizedEvent) -> Option<(PathBuf, String, String, b
                 fallback_segments.push(segment);
                 continue;
             };
-            let seg_args = &segment[args_start..];
-            if is_math_inspection(seg_args) || seg_args.iter().any(|tok| tok == "--check") {
+            if is_math_inspection(segment, args_start) {
                 continue;
             }
+            let seg_args = &segment[args_start..];
             fallback_segments.push(segment);
             let raw_attack_root = extract_attack_root_arg(seg_args);
             let effective_base = match extract_workspace_root_arg(seg_args) {
@@ -1482,10 +1510,7 @@ fn run_math_lifecycle_hook(
 fn map_gate_decision(decision: GateDecision) -> SharedHookOutcome {
     match decision {
         GateDecision::Allow => SharedHookOutcome::Empty,
-        GateDecision::Deny { rule, reason } => SharedHookOutcome::DenyPreTool {
-            rule: rule.name.to_string(),
-            reason,
-        },
+        GateDecision::Deny { rule, reason } => SharedHookOutcome::DenyPreTool { rule, reason },
     }
 }
 
@@ -1503,9 +1528,9 @@ fn dispatch_single_event(
             }
         }
         HookTarget::FlushAdvisories => SharedHookOutcome::Empty,
-        HookTarget::GuardAttackFiles => {
-            map_gate_decision(evaluate_attack_files_gate(&ev.cwd, &to_tool_action(ev)))
-        }
+        HookTarget::GuardAttackFiles => map_gate_decision(
+            evaluate_attack_files_gate_with_plugin_root(&ev.cwd, &to_tool_action(ev), plugin_root),
+        ),
         HookTarget::GuardExperimentExec | HookTarget::EnforceDecisionLog => {
             if ev.tool_name.as_deref() != Some("Bash") {
                 SharedHookOutcome::Empty
@@ -1661,7 +1686,7 @@ impl HookContext {
         {
             let reason = match issue {
                 HookIssue::PolicyDenial(_) => {
-                    "Run check-unit after editing unit.json or evidence, then write the draft or evaluation in a separate patch."
+                    "Edit units/INVENTORY.md separately from unit files. Run check-unit after editing unit.json or evidence, then write the draft or evaluation in a separate patch."
                 }
                 HookIssue::InvalidInput("invalid_registration") => {
                     "The hook event and target are incompatible."
@@ -1767,23 +1792,6 @@ pub fn format_hook_output_error(host: PluginHost, event: HookEvent, target: Hook
     )
 }
 
-fn classify_gate_denial(rule: &str, reason: &str) -> HookIssue {
-    if rule == "guard-shell-parse" || reason.starts_with("fail-closed: cannot parse shell") {
-        HookIssue::InvalidInput("shell_parse_failed")
-    } else if reason.starts_with("cannot check target path:")
-        || reason.starts_with("cannot check command:")
-        || reason.starts_with("cannot check tool '")
-    {
-        HookIssue::ControllerError("registry_discovery_failed")
-    } else if reason.starts_with("cannot verify managed search root")
-        || reason.starts_with("managed search root ")
-    {
-        HookIssue::ControllerError("controller_verification_failed")
-    } else {
-        HookIssue::PolicyDenial("gate_denied")
-    }
-}
-
 #[must_use]
 pub fn execute_plugin_hook(
     host: PluginHost,
@@ -1872,10 +1880,10 @@ pub fn execute_plugin_hook(
         };
         match &outcome {
             SharedHookOutcome::Empty => {}
-            SharedHookOutcome::DenyPreTool { rule, reason } => {
-                let issue = classify_gate_denial(rule, reason);
+            SharedHookOutcome::DenyPreTool { rule, .. } => {
+                let issue = HookIssue::Gate(*rule);
                 let response = format_host_response(host, event, &raw_obj, &outcome);
-                return ctx.diagnose(response, issue, Some(&item.cwd), Some(rule));
+                return ctx.diagnose(response, issue, Some(&item.cwd), Some(rule.name));
             }
             SharedHookOutcome::BlockStop { code, .. } => {
                 let issue = HookIssue::ControllerDecision(code);

@@ -150,8 +150,8 @@ run_hook() {
 }
 run_hook 2>/dev/null 3<&0 || fail_hook process_error stdin_unavailable
 
-# The native adapter owns protocol decisions, including classified errors
-# with exit 1 or 2. Forward its single structured record only once.
+# Forward one native diagnostic unless the process failed to deliver a
+# blocking response for a pre-tool event.
 diagnostic=""
 if [ -s "$work_dir/err" ] && [ "$PROCESS_STATUS" -le 2 ]; then
   diagnostic=$(LC_ALL=C awk '
@@ -171,6 +171,8 @@ if [ -f "$work_dir/timeout" ] || [ "$PROCESS_STATUS" -eq 124 ]; then
   fail_hook process_error timeout
 elif [ "$PROCESS_STATUS" -gt 128 ]; then
   fail_hook process_error signal
+elif [ "$EVENT" = pre-tool-use ] && [ "$PROCESS_STATUS" -eq 1 ]; then
+  fail_hook process_error native_failed
 elif [ "$PROCESS_STATUS" -ne 0 ] && [ -z "$diagnostic" ]; then
   fail_hook process_error native_failed
 fi
