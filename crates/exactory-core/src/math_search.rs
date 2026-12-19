@@ -1,3 +1,8 @@
+pub mod catalogue;
+pub mod computation;
+pub mod planning;
+pub mod reassessment;
+
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
@@ -39,6 +44,12 @@ use crate::store::{
     encode_canonical_json, validate_sha256_hex,
 };
 use crate::validation::{DEFAULT_JSON_MAX_DEPTH, parse_strict_json};
+
+pub mod analytical;
+pub mod budget;
+pub mod lineage;
+pub mod native_audit;
+pub mod unit_evidence;
 
 pub const MOVES_PER_PASS: usize = 8;
 pub const PASS_COUNT: usize = 3;

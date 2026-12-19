@@ -1493,7 +1493,10 @@ fn run_math_lifecycle_hook(
 fn map_gate_decision(decision: GateDecision) -> SharedHookOutcome {
     match decision {
         GateDecision::Allow => SharedHookOutcome::Empty,
-        GateDecision::Deny { rule, reason } => SharedHookOutcome::DenyPreTool { rule, reason },
+        GateDecision::Deny { rule, reason } => SharedHookOutcome::DenyPreTool {
+            rule: rule.name.to_string(),
+            reason,
+        },
     }
 }
 
