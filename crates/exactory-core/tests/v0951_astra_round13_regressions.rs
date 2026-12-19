@@ -792,6 +792,22 @@ async fn round13_p0_1_lean_formal_target_binding_trivial_refusal_and_independent
             err.to_string().contains("evidence_formal_target_mismatch"),
             "{tag}: expected evidence_formal_target_mismatch, got: {err}"
         );
+        let defer_id = format!("defer-{tag}");
+        rev = run(
+            "set-aside",
+            Some(&ck_bad_id),
+            json!({
+                "objective_id": "objective-000001",
+                "session_id": "antigravity:r13-p01",
+                "message_id": defer_id,
+                "instruction": "Set aside the rejected proof with a mutated formal target.",
+                "provenance": {"source": "reported_by_agent"}
+            }),
+            rev,
+            &defer_id,
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
     }
 
     // Mutated assumption_ids and mutated claim_statement are refused immediately at checkpoint!

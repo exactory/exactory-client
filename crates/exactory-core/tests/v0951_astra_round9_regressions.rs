@@ -1345,6 +1345,21 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
             .contains("dependency_policy_mismatch"),
         "expected dependency_policy_mismatch, got: {lean_dep_err}"
     );
+    rev = run(
+        "set-aside",
+        Some(&cid_root_lean),
+        json!({
+            "objective_id": "objective-000001",
+            "session_id": "antigravity:p0b",
+            "message_id": "defer-root-lean",
+            "instruction": "Set aside the rejected Lean proof with a reviewed-only dependency.",
+            "provenance": {"source": "reported_by_agent"}
+        }),
+        rev,
+        "defer-root-lean",
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
 
     // Accept root proof at `certificate` standard depending on analytical `aid_dep_weak`.
     let acc_root_1 = run(

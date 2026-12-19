@@ -941,7 +941,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             &SearchCommandRequest {
                 command: "retreat",
                 target: Some(&nid_rt),
-                spec: json!({"reason": "Prove auxiliary lemma first"}),
+                spec: json!({"criterion_id": "switch methods", "reason": "Prove auxiliary lemma first"}),
                 workspace_root: Some(&ws),
                 expected_revision: Some(rev),
                 request_id: Some("ret-rt-0"),
@@ -1089,7 +1089,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             &SearchCommandRequest {
                 command: "retreat",
                 target: Some(&nid_lem),
-                spec: json!({"reason": "Lemma proved; return to root"}),
+                spec: json!({"criterion_id": "switch methods", "reason": "Lemma proved; return to root"}),
                 workspace_root: Some(&ws),
                 expected_revision: Some(rev),
                 request_id: Some("ret-lem-1"),
@@ -1262,7 +1262,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             &SearchCommandRequest {
                 command: "retreat",
                 target: Some(&nid_rt2),
-                spec: json!({"reason": "Re-test lemma L for counterexample"}),
+                spec: json!({"criterion_id": "switch methods", "reason": "Re-test lemma L for counterexample"}),
                 workspace_root: Some(&ws),
                 expected_revision: Some(rev),
                 request_id: Some("ret-rt2"),

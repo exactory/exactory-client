@@ -1527,6 +1527,21 @@ fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() ->
         "diamond witness must include all 3 routes: {sg}"
     );
 
+    rev = run(
+        "set-aside",
+        Some(&ck_a_ce_id),
+        json!({
+            "objective_id": "objective-000001",
+            "session_id": "antigravity:s1",
+            "message_id": "defer-counterexample",
+            "instruction": "Set aside the withdrawn counterexample to lemma A.",
+            "provenance": {"source": "reported_by_agent"}
+        }),
+        rev,
+        "defer-counterexample",
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
     rev = iso_review(
         "objective-000001",
         "result",

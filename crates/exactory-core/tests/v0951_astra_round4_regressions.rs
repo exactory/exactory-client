@@ -3414,6 +3414,21 @@ fn round4_reg11_p1_e_p1_f_policy_downgrade_contract_tamper_output_digest_and_rec
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
+    rev = run(
+        "set-aside",
+        Some(&ck1_id),
+        json!({
+            "objective_id": "objective-000001",
+            "session_id": "codex:p1ef",
+            "message_id": "defer-proof-1",
+            "instruction": "Set aside the invalidated first proof.",
+            "provenance": {"source": "reported_by_agent"}
+        }),
+        rev,
+        "defer-proof-1",
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
     let (ev2, _) = write_step_evidence(
         &attack_root,
         "n-root",
