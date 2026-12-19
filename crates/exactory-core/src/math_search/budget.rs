@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 
 use serde::Serialize;
@@ -28,27 +29,22 @@ const MAX_DIAGNOSTICS: usize = 32;
 pub(crate) struct JournalSnapshot {
     pub raw: Vec<u8>,
     pub rows: Vec<Value>,
+    // The original digest covers all bytes, including whitespace after the last row.
     pub sha256: String,
+    pub raw_prefix_end_offset: usize,
+    row_spans: Vec<Range<usize>>,
 }
 
 impl JournalSnapshot {
-    // Locate the original record boundary without reserializing any row.
+    // Blank lines belong to the preceding prefix. An append starts at the
+    // next nonblank line, even for a journal containing only whitespace.
     pub(super) fn prefix(&self, count: usize) -> Option<&[u8]> {
-        if count == 0 {
-            return Some(&[]);
-        }
-        let mut rows = 0;
-        let mut offset = 0;
-        for line in self.raw.split_inclusive(|b| *b == b'\n') {
-            offset += line.len();
-            if !line.trim_ascii().is_empty() {
-                rows += 1;
-            }
-            if rows == count {
-                return Some(&self.raw[..offset]);
-            }
-        }
-        None
+        let end = if count == self.rows.len() {
+            self.raw_prefix_end_offset
+        } else {
+            self.row_spans.get(count)?.start
+        };
+        self.raw.get(..end)
     }
 
     pub(super) fn matches_prefix(&self, count: usize, digest: &Value) -> bool {
@@ -58,9 +54,56 @@ impl JournalSnapshot {
                 || (count < self.rows.len()
                     && bytes
                         .strip_suffix(b"\n")
+                        .filter(|before| !before.is_empty() && !before.ends_with(b"\n"))
                         .is_some_and(|before| digest == &compute_sha256_hex(before)))
         })
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct JournalPrefixSpan {
+    pub byte_end: usize,
+    pub sha256: String,
+    pub row_count: usize,
+}
+
+pub(crate) fn compute_journal_prefix_digest(
+    raw: &[u8],
+    row_count: usize,
+) -> CoreResult<JournalPrefixSpan> {
+    let mut count = 0;
+    let mut byte_end = raw.len();
+    for (_, span, _) in journal_lines(raw)? {
+        if count == row_count {
+            byte_end = span.start;
+            break;
+        }
+        count += 1;
+    }
+    if count != row_count {
+        return Err(CoreError::Validation(format!(
+            "journal_integrity: requested {row_count} rows but found {count}"
+        )));
+    }
+    Ok(JournalPrefixSpan {
+        byte_end,
+        sha256: compute_sha256_hex(&raw[..byte_end]),
+        row_count,
+    })
+}
+
+fn journal_lines(raw: &[u8]) -> CoreResult<impl Iterator<Item = (usize, Range<usize>, &str)>> {
+    let text = std::str::from_utf8(raw)
+        .map_err(|e| CoreError::Validation(format!("journal.jsonl invalid UTF-8: {e}")))?;
+    let mut offset = 0;
+    Ok(text
+        .split_inclusive('\n')
+        .enumerate()
+        .filter_map(move |(index, line)| {
+            let start = offset;
+            offset += line.len();
+            (!line.trim().is_empty()).then_some((index + 1, start..offset, line))
+        }))
 }
 
 fn validate_move_number(row: &Value, expected: usize) -> CoreResult<()> {
@@ -75,20 +118,19 @@ fn validate_move_number(row: &Value, expected: usize) -> CoreResult<()> {
 
 pub(crate) fn read_journal_snapshot(attack_dir: &Path) -> CoreResult<JournalSnapshot> {
     let raw = read_confined_regular_file(attack_dir, JOURNAL_PATH)?.unwrap_or_default();
-    let text = std::str::from_utf8(&raw)
-        .map_err(|e| CoreError::Validation(format!("journal.jsonl invalid UTF-8: {e}")))?;
     let mut rows = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
+    let mut row_spans = Vec::new();
+    for (number, span, line) in journal_lines(&raw)? {
         let row = parse_strict_json(line, DEFAULT_JSON_MAX_DEPTH)
-            .map_err(|e| CoreError::Validation(format!("journal.jsonl line {}: {e}", index + 1)))?;
+            .map_err(|e| CoreError::Validation(format!("journal.jsonl line {number}: {e}")))?;
         validate_move_number(&row, rows.len() + 1)?;
         rows.push(row);
+        row_spans.push(span);
     }
     Ok(JournalSnapshot {
         sha256: compute_sha256_hex(&raw),
+        raw_prefix_end_offset: raw.len(),
+        row_spans,
         raw,
         rows,
     })
@@ -135,7 +177,9 @@ pub(crate) fn append_journal_row_preserving_prefix(
     }
     let _lock = lock_attack_directory(attack_dir)?;
     let current = read_confined_regular_file(attack_dir, JOURNAL_PATH)?.unwrap_or_default();
-    if current != snapshot.raw || compute_sha256_hex(&current) != snapshot.sha256 {
+    if current != snapshot.raw
+        || compute_journal_prefix_digest(&current, snapshot.rows.len())?.sha256 != snapshot.sha256
+    {
         return Err(CoreError::Validation(
             "journal_changed: refresh the snapshot before appending".into(),
         ));
@@ -156,6 +200,8 @@ pub(crate) fn append_journal_row_preserving_prefix(
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct DerivedMoveBudget {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
     pub moves_used: usize,
     pub moves_remaining: usize,
     pub current_pass: usize,
@@ -168,6 +214,25 @@ pub(crate) struct DerivedMoveBudget {
 }
 
 impl DerivedMoveBudget {
+    pub(crate) fn with_slug(mut self, slug: &str) -> Self {
+        self.slug = Some(slug.to_owned());
+        self
+    }
+
+    pub(crate) fn to_public_json(&self, slug: &str) -> Value {
+        let mut value = json!(self);
+        value["slug"] = json!(slug);
+        value
+    }
+
+    fn serialize_observed<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let slug = self
+            .slug
+            .as_deref()
+            .ok_or_else(|| serde::ser::Error::custom("missing observed attack slug"))?;
+        self.to_public_json(slug).serialize(serializer)
+    }
+
     pub(super) fn validate_append(&self, new_row: &Value, finished: bool) -> CoreResult<()> {
         if self.next_move.is_none() {
             let code = if finished {
@@ -195,13 +260,22 @@ impl DerivedMoveBudget {
 
 pub(crate) fn extract_latest_failure_reset_from_preconditions_value(val: &Value) -> usize {
     let records = val.get("strategies").unwrap_or(val);
-    let stamp = |v: &Value| usize::try_from(v.get("failed_after_move")?.as_u64()?).ok();
+    let stamp = |v: &Value| {
+        if v.get("verdict").is_some_and(|verdict| verdict != "failed") {
+            return None;
+        }
+        usize::try_from(v.get("failed_after_move")?.as_u64()?).ok()
+    };
     match records {
         Value::Object(map) => map.values().filter_map(stamp).max(),
         Value::Array(list) => list.iter().filter_map(stamp).max(),
         _ => None,
     }
     .unwrap_or_default()
+}
+
+fn future_failure_diagnostic(stamp: u64, moves_used: usize) -> Value {
+    json!({"code":"future_failed_after_move","failed_after_move":stamp,"moves_used":moves_used})
 }
 
 fn has_trigger_path(problem: &Value, feature: &str) -> bool {
@@ -280,6 +354,17 @@ pub(crate) fn derive_move_budget_with_catalogue(
     let mut first_mismatch = None;
     let mut consecutive_failures = 0;
     let mut closed = false;
+    let moves_used = rows.len();
+    let mut diagnostics = Vec::new();
+    let failed_after_move = if failed_after_move > moves_used {
+        diagnostics.push(future_failure_diagnostic(
+            failed_after_move as u64,
+            moves_used,
+        ));
+        0
+    } else {
+        failed_after_move
+    };
 
     for (i, row) in rows.iter().enumerate() {
         validate_move_number(row, i + 1)?;
@@ -309,7 +394,6 @@ pub(crate) fn derive_move_budget_with_catalogue(
         closed |= row["closes"] == true;
     }
 
-    let mut diagnostics = Vec::new();
     if let Some((first_move, recorded_pass)) = first_mismatch {
         diagnostics.push(
             json!({"code":"legacy_pass_mismatch","first_move":first_move,
@@ -320,7 +404,6 @@ pub(crate) fn derive_move_budget_with_catalogue(
         collect_historical_diagnostics(rows, problem, is_known, &mut diagnostics);
     }
 
-    let moves_used = rows.len();
     let cashout_triggers: Vec<String> = [
         ("move_closed", closed),
         ("move_hard_cap", moves_used >= MOVE_HARD_CAP),
@@ -340,6 +423,7 @@ pub(crate) fn derive_move_budget_with_catalogue(
     .collect();
     let cashout_due = !cashout_triggers.is_empty();
     Ok(DerivedMoveBudget {
+        slug: None,
         moves_used,
         moves_remaining: MOVE_HARD_CAP.saturating_sub(moves_used),
         current_pass,
@@ -363,6 +447,52 @@ fn read_optional_json(dir: &Path, rel: &str) -> CoreResult<Option<Value>> {
         .map_err(|e| CoreError::Validation(format!("{rel}: {e}")))
 }
 
+fn read_failure_reset(dir: &Path, moves_used: usize) -> CoreResult<(usize, Vec<Value>)> {
+    let mut warnings = Vec::new();
+    let Some(mut doc) = read_optional_json(dir, "preconditions.json")? else {
+        return Ok((0, warnings));
+    };
+    let invalid =
+        || CoreError::Validation("preconditions.json requires a strategy map or array".into());
+    // Discard future stamps before selecting the latest reset so that a
+    // bad record cannot hide an earlier valid failure. Only the local copy changes.
+    let mut check = |record: &mut Value| -> CoreResult<()> {
+        let fields = record.as_object_mut().ok_or_else(invalid)?;
+        let Some(stamp) = fields.get("failed_after_move").and_then(Value::as_u64) else {
+            return Ok(());
+        };
+        if stamp > moves_used as u64 {
+            if warnings.len() < MAX_DIAGNOSTICS {
+                warnings.push(future_failure_diagnostic(stamp, moves_used));
+            }
+            fields.remove("failed_after_move");
+        } else if fields.get("verdict").is_some_and(|v| v == "no")
+            && fields
+                .get("note")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            // Native fail writes a noted negative verdict and a move stamp.
+            fields.insert("verdict".into(), json!("failed"));
+        }
+        Ok(())
+    };
+    let records = if doc.get("strategies").is_some() {
+        &mut doc["strategies"]
+    } else {
+        &mut doc
+    };
+    match records {
+        Value::Array(list) => list.iter_mut().try_for_each(&mut check)?,
+        Value::Object(map) => map.values_mut().try_for_each(&mut check)?,
+        _ => return Err(invalid()),
+    }
+    Ok((
+        extract_latest_failure_reset_from_preconditions_value(&doc),
+        warnings,
+    ))
+}
+
 pub(super) fn read_local_budget(
     dir: &Path,
     rows: &[Value],
@@ -377,22 +507,7 @@ pub(super) fn read_local_budget(
         .as_ref()
         .and_then(|p| p["claim"].as_str())
         .is_some_and(|s| !s.trim().is_empty());
-    let reset = if let Some(doc) = read_optional_json(dir, "preconditions.json")? {
-        let records = doc.get("strategies").unwrap_or(&doc);
-        let valid = match records {
-            Value::Array(list) => list.iter().all(Value::is_object),
-            Value::Object(map) => map.values().all(Value::is_object),
-            _ => false,
-        };
-        if !valid {
-            return Err(CoreError::Validation(
-                "preconditions.json requires a strategy map or array".into(),
-            ));
-        }
-        extract_latest_failure_reset_from_preconditions_value(&doc)
-    } else {
-        0
-    };
+    let (reset, mut warnings) = read_failure_reset(dir, rows.len())?;
     let openings = read_optional_json(dir, "openings.json")?;
     let zero_openings = if let Some(doc) = &openings {
         doc.get("openings")
@@ -405,14 +520,20 @@ pub(super) fn read_local_budget(
     } else {
         false
     };
-    let budget = derive_move_budget(
+    let mut budget = derive_move_budget(
         rows,
         problem.as_ref(),
         reset,
         zero_openings,
         has_inventory,
         is_finished,
-    )?;
+    )?
+    .with_slug(super::planning::get_attack_slug(dir)?);
+    if !warnings.is_empty() {
+        warnings.append(&mut budget.diagnostics);
+        warnings.truncate(MAX_DIAGNOSTICS);
+        budget.diagnostics = warnings;
+    }
     Ok((budget, openings.is_some(), claim_set))
 }
 
@@ -470,6 +591,7 @@ fn project_move(row: &Value) -> CoreResult<InventoryMove> {
 pub(crate) struct LocalAttackObservation {
     pub slug: String,
     pub stage: &'static str,
+    #[serde(serialize_with = "DerivedMoveBudget::serialize_observed")]
     pub budget: DerivedMoveBudget,
     pub walk: Vec<String>,
     pub moves: Vec<InventoryMove>,
@@ -477,6 +599,9 @@ pub(crate) struct LocalAttackObservation {
     pub closing_moves: Vec<u64>,
     pub costs: BTreeSet<String>,
     pub cost_counts: BTreeMap<String, u64>,
+    pub raw_prefix_end_offset: usize,
+    pub raw_sha256: String,
+    // Existing controllers use this name when reserving a move.
     pub journal_sha256: String,
     pub cashout_action: Option<&'static str>,
     #[serde(skip)]
@@ -585,6 +710,8 @@ pub(crate) fn observe_local_attack(
         closing_moves,
         costs: cost_counts.keys().cloned().collect(),
         cost_counts,
+        raw_prefix_end_offset: snapshot.raw_prefix_end_offset,
+        raw_sha256: snapshot.sha256.clone(),
         journal_sha256: snapshot.sha256,
         cashout_action,
         is_finished: finish.is_some(),
@@ -1052,6 +1179,20 @@ mod tests {
     }
 
     #[test]
+    fn local_budget_carries_the_attack_slug_in_every_projection() -> TestResult {
+        let root = create_attack()?;
+        let dir = root.path().join("sample");
+        let (budget, _, _) = read_local_budget(&dir, &[], false, false)?;
+        assert_eq!(json!(budget)["slug"], "sample");
+        let obs = observe_local_attack(root.path(), "sample")?;
+        assert_eq!(json!(obs)["budget"]["slug"], "sample");
+        let unbound = derive_move_budget(&[], None, 0, false, false, false)?;
+        assert!(json!(unbound).get("slug").is_none());
+        assert_eq!(unbound.to_public_json("sample"), json!(budget));
+        Ok(())
+    }
+
+    #[test]
     fn projects_next_slot_and_both_caps() -> TestResult {
         for (n, pass, slot, next, left) in [
             (0, 1, 0, Some(1), 24),
@@ -1120,6 +1261,63 @@ mod tests {
                 ])
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn journal_prefix_includes_blank_lines_before_and_after_append() -> TestResult {
+        let root = create_attack()?;
+        let dir = root.path().join("sample");
+        for raw in [
+            b"{\"move\":1,\"pass\":1}\n\n\n".as_slice(),
+            b" \r\n{\"move\":1,\"pass\":1}\r\n\t\r\n  ",
+            b"\n\n\t",
+        ] {
+            let path = dir.join(JOURNAL_PATH);
+            fs::write(&path, raw)?;
+            let snapshot = read_journal_snapshot(&dir)?;
+            let count = snapshot.rows.len();
+            let digest = json!(compute_sha256_hex(raw));
+            let span = compute_journal_prefix_digest(raw, count)?;
+            assert_eq!((span.byte_end, span.row_count), (raw.len(), count));
+            assert_eq!(span.sha256, digest);
+            assert!(compute_journal_prefix_digest(raw, count + 1).is_err());
+            assert_eq!(snapshot.prefix(count), Some(raw));
+            assert!(snapshot.matches_prefix(count, &digest));
+            let row = json!({"pass":1,"move":count+1,"failure_signal_fired":false,"closes":false});
+            append_journal_row_preserving_prefix(&dir, &snapshot, &row)?;
+            let after = read_journal_snapshot(&dir)?;
+            assert!(after.raw.starts_with(raw));
+            if raw.ends_with(b"\n") {
+                assert_eq!(compute_journal_prefix_digest(&after.raw, count)?, span);
+                let truncated = compute_sha256_hex(&raw[..raw.len() - 1]);
+                assert!(!after.matches_prefix(count, &json!(truncated)));
+            }
+            assert!(after.matches_prefix(count, &digest));
+            assert!(!after.matches_prefix(count, &json!(compute_sha256_hex(b"changed"))));
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn observation_records_raw_journal_boundaries_and_digest() -> TestResult {
+        let root = create_attack()?;
+        let dir = root.path().join("sample");
+        let first = b"{\"move\":1,\"pass\":1}\r\n";
+        let second = b"  {\"move\":2,\"pass\":1}\n";
+        let raw = [first.as_slice(), b" \n", second, b"\t\n\n"].concat();
+        fs::write(dir.join(JOURNAL_PATH), &raw)?;
+        let snapshot = read_journal_snapshot(&dir)?;
+        assert_eq!(snapshot.row_spans[0], 0..first.len());
+        let start = first.len() + 2;
+        assert_eq!(snapshot.row_spans[1], start..start + second.len());
+        assert_eq!(snapshot.prefix(1), Some(&raw[..start]));
+        assert_eq!(compute_journal_prefix_digest(&raw, 1)?.byte_end, start);
+        let obs = json!(observe_local_attack(root.path(), "sample")?);
+        assert_eq!(obs["raw_prefix_end_offset"], raw.len());
+        assert_eq!(obs["raw_sha256"], compute_sha256_hex(&raw));
+        assert_eq!(obs["journal_sha256"], obs["raw_sha256"]);
         Ok(())
     }
 
@@ -1267,6 +1465,55 @@ mod tests {
         let b = derive_move_budget(&rows[..2], None, 2, false, false, false)?;
         assert_eq!(b.cashout_triggers, ["move_closed"]);
         Ok(())
+    }
+
+    #[test]
+    fn future_reset_warns_without_clearing_failures_or_hiding_a_valid_stamp() -> TestResult {
+        let root = create_attack()?;
+        let dir = root.path().join("sample");
+        let mut rows = make_rows(4);
+        for row in &mut rows {
+            row["failure_signal_fired"] = json!(true);
+        }
+        let direct = derive_move_budget(&rows, None, 99, false, false, false)?;
+        assert_eq!(direct.consecutive_failures, 4);
+        assert!(direct.cashout_due);
+        assert!(
+            direct
+                .diagnostics
+                .iter()
+                .any(|d| d["failed_after_move"] == 99 && d["moves_used"] == 4)
+        );
+        write_journal(&dir, &rows)?;
+        let doc = json!({"strategies":[
+            {"name":"A","verdict":"failed","failed_after_move":1},
+            {"name":"B","verdict":"failed","failed_after_move":99}
+        ]});
+        fs::write(dir.join("preconditions.json"), doc.to_string())?;
+        let budget = observe_local_attack(root.path(), "sample")?.budget;
+        assert_eq!(budget.consecutive_failures, 3);
+        assert!(budget.cashout_due);
+        assert!(
+            budget
+                .diagnostics
+                .iter()
+                .any(|d| d["failed_after_move"] == 99 && d["moves_used"] == 4)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_failure_records_reset_the_window() {
+        for verdict in ["open", "active", "succeeded", "yes", "unknown"] {
+            let doc = json!({
+                "A":{"verdict":"failed","failed_after_move":1},
+                "B":{"verdict":verdict,"failed_after_move":4}
+            });
+            assert_eq!(
+                extract_latest_failure_reset_from_preconditions_value(&doc),
+                1
+            );
+        }
     }
 
     #[test]

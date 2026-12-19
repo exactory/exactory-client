@@ -15,7 +15,9 @@ use super::{
     read_journal_lines, read_strict_json_file, require_obj, require_str, write_canonical_file,
 };
 use crate::error::{CoreError, CoreResult};
-use crate::fs_atomic::{compute_sha256_hex, read_regular_file, write_atomic_bytes};
+use crate::fs_atomic::{
+    compute_sha256_hex, read_confined_regular_file, read_regular_file, write_atomic_bytes,
+};
 use crate::math_preflight::format_canonical_json;
 use crate::store::compute_canonical_digest;
 use crate::validation::{DEFAULT_JSON_MAX_DEPTH, parse_strict_json};
@@ -136,7 +138,11 @@ fn parse_record(name: &str, value: Value, position: usize) -> CoreResult<Precond
 }
 
 pub(crate) fn parse_preconditions_bytes(raw: &[u8]) -> CoreResult<Preconditions> {
-    let Value::Object(mut root) = parse_document(raw, "preconditions.json")? else {
+    parse_preconditions_value(parse_document(raw, "preconditions.json")?)
+}
+
+fn parse_preconditions_value(doc: Value) -> CoreResult<Preconditions> {
+    let Value::Object(mut root) = doc else {
         return Err(CoreError::Validation(
             "preconditions.json must be an object".into(),
         ));
@@ -575,7 +581,7 @@ pub fn validate_ranking_for_attack(attack_dir: &Path) -> CoreResult<Value> {
     Ok(json!({"slug":get_attack_slug(attack_dir)?, "valid":true, "order":names}))
 }
 
-fn get_attack_slug(dir: &Path) -> CoreResult<&str> {
+pub(super) fn get_attack_slug(dir: &Path) -> CoreResult<&str> {
     dir.file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| CoreError::Validation("missing attack slug".into()))
@@ -594,9 +600,50 @@ pub fn record_strategy_failure(
         ));
     }
     let slug = get_attack_slug(attack_dir)?;
+    let terminal = || {
+        CoreError::Validation(format!(
+            "attack_finished_or_inventoried: cannot mark a strategy failed for '{slug}'"
+        ))
+    };
+    for marker in [
+        "units/INVENTORY.md",
+        "STALL_INVENTORY.md",
+        "units/FINISHED.json",
+    ] {
+        if read_confined_regular_file(attack_dir, marker)?.is_some() {
+            return Err(terminal());
+        }
+    }
     let path = attack_dir.join("preconditions.json");
     let raw = read_regular_file(&path)?;
-    let mut preconditions = parse_preconditions_bytes(&raw)?;
+    let doc = parse_document(&raw, "preconditions.json")?;
+    if doc["finished"] == true
+        || doc["terminal"] == true
+        || ["status", "state"].iter().any(|key| {
+            matches!(
+                doc[*key].as_str(),
+                Some(
+                    "finished" | "terminal" | "inventoried" | "cashed-out" | "solved-in-literature"
+                )
+            )
+        })
+    {
+        return Err(terminal());
+    }
+    // Historical failure records can lack the verdict required by the current schema.
+    let records = doc.get("strategies").unwrap_or(&doc);
+    let target = match records {
+        Value::Array(rows) => rows.iter().find(|row| row["name"] == strategy),
+        _ => records.get(strategy),
+    };
+    if target
+        .is_some_and(|row| row["verdict"] == "failed" || row.get("failed_after_move").is_some())
+    {
+        return Err(CoreError::Validation(format!(
+            "strategy_already_failed: '{strategy}' already has a failure record"
+        )));
+    }
+    let mut preconditions = parse_preconditions_value(doc)?;
     let record = preconditions.records.get_mut(strategy).ok_or_else(|| {
         CoreError::Validation(format!(
             "strategy '{strategy}' not found in preconditions.json"
@@ -823,6 +870,92 @@ mod tests {
         incomplete["quadruple"]["stage"] = json!("");
         write_fixture(dir, "problem.json", &incomplete)?;
         check(&scan, "stage")?;
+        Ok(())
+    }
+
+    #[test]
+    fn repeat_failure_cannot_reopen_a_mandatory_stall() -> TestResult {
+        let root = tempdir()?;
+        let dir = root.path().join("demo");
+        fs::create_dir(&dir)?;
+        write_fixture(&dir, "problem.json", &build_problem())?;
+        write_fixture(&dir, "preconditions.json", &build_scan()?)?;
+        let path = dir.join("journal.jsonl");
+        let mut journal = String::new();
+        for n in 1..=4 {
+            journal.push_str(&json!({"move":n, "pass":1, "failure_signal_fired":true}).to_string());
+            journal.push('\n');
+            fs::write(&path, &journal)?;
+            if n == 1 {
+                super::super::fail_strategy(root.path(), "demo", BARRIER, "first failure")?;
+            }
+        }
+        let budget = || super::super::compute_attack_budget(root.path(), "demo");
+        let before = budget()?;
+        assert_eq!(before["consecutive_failures"], 3);
+        assert_eq!(before["cashout_due"], true);
+        let old_scan = fs::read(dir.join("preconditions.json"))?;
+        let old_plan = fs::read(dir.join("openings.json"))?;
+        let result = super::super::fail_strategy(root.path(), "demo", BARRIER, "again");
+        assert!(
+            matches!(result, Err(CoreError::Validation(s)) if s.starts_with("strategy_already_failed:"))
+        );
+        assert_eq!(budget()?, before);
+        assert_eq!(extract_latest_failure_reset_move(&dir)?, 1);
+        assert_eq!(fs::read(dir.join("preconditions.json"))?, old_scan);
+        assert_eq!(fs::read(dir.join("openings.json"))?, old_plan);
+        Ok(())
+    }
+
+    #[test]
+    fn reject_failed_verdict_and_historical_stamp_before_replanning() -> TestResult {
+        let temp = tempdir()?;
+        for doc in [
+            json!({"a":{"verdict":"failed"}}),
+            json!({"strategies":[{"name":"a","failed_after_move":1}]}),
+        ] {
+            write_fixture(temp.path(), "preconditions.json", &doc)?;
+            let result = record_strategy_failure(temp.path(), "a", "again", 4);
+            assert!(
+                matches!(result, Err(CoreError::Validation(s)) if s.starts_with("strategy_already_failed:"))
+            );
+            assert_eq!(
+                read_strict_json_file(&temp.path().join("preconditions.json"))?,
+                doc
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reject_failure_after_inventory_or_finish_without_writes() -> TestResult {
+        let temp = tempdir()?;
+        let dir = temp.path();
+        fs::create_dir(dir.join("units"))?;
+        write_fixture(dir, "problem.json", &build_problem())?;
+        write_fixture(dir, "preconditions.json", &build_scan()?)?;
+        let original = fs::read(dir.join("preconditions.json"))?;
+        for marker in [
+            "STALL_INVENTORY.md",
+            "units/INVENTORY.md",
+            "units/FINISHED.json",
+        ] {
+            fs::write(dir.join(marker), b"{}")?;
+            let result = record_strategy_failure(dir, BARRIER, "too late", 4);
+            assert!(
+                matches!(result, Err(CoreError::Validation(s)) if s.starts_with("attack_finished_or_inventoried:")),
+                "{marker}"
+            );
+            assert_eq!(fs::read(dir.join("preconditions.json"))?, original);
+            assert!(!dir.join("openings.json").exists());
+            fs::remove_file(dir.join(marker))?;
+        }
+        let doc = json!({"status":"finished","strategies":[{"name":"a","verdict":"yes"}]});
+        write_fixture(dir, "preconditions.json", &doc)?;
+        let result = record_strategy_failure(dir, "a", "too late", 4);
+        assert!(
+            matches!(result, Err(CoreError::Validation(s)) if s.starts_with("attack_finished_or_inventoried:"))
+        );
         Ok(())
     }
 
