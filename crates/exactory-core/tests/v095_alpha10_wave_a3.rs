@@ -907,7 +907,8 @@ fn default_google_authoring_provenance() -> Value {
 
 #[test]
 fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audit() -> TestResult {
-    let (ws, out_ref, mut rev) = init_workspace_with_openai_route(None)?;
+    let (ws, out_ref, mut rev) =
+        init_workspace_with_openai_route(Some(PROBLEM_REVIEW_PROTOCOL_V7))?;
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
     rev = record_statement(
@@ -1629,7 +1630,8 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
 #[tokio::test]
 async fn v7_stage_claim_links_writes_default_sidecar_with_null_downgraded_and_sha256() -> TestResult
 {
-    let (ws, _out_ref, mut rev) = init_workspace_with_openai_route(None)?;
+    let (ws, _out_ref, mut rev) =
+        init_workspace_with_openai_route(Some(PROBLEM_REVIEW_PROTOCOL_V7))?;
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
     rev = record_statement(
@@ -1857,7 +1859,7 @@ fn v5_and_v6_workspaces_replay_and_evaluate_unchanged() -> TestResult {
     let (_default_ws, default_rcpt, _) = init_workspace(None)?;
     assert_eq!(
         default_rcpt["result"]["review_protocol"],
-        json!(PROBLEM_REVIEW_PROTOCOL_V7)
+        json!(exactory_core::problem::PROBLEM_REVIEW_PROTOCOL_V8)
     );
 
     let (v5_ws, v5_rcpt, v5_rev) = init_workspace(Some(PROBLEM_REVIEW_PROTOCOL))?;
@@ -1962,7 +1964,7 @@ fn v5_and_v6_workspaces_replay_and_evaluate_unchanged() -> TestResult {
 
 #[test]
 fn v7_export_writes_classical_contrast_without_mutating_statement_md() -> TestResult {
-    let (ws, _, mut rev) = init_workspace(None)?;
+    let (ws, _, mut rev) = init_workspace(Some(PROBLEM_REVIEW_PROTOCOL_V7))?;
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
     rev = record_statement(root, "stmt-1", None, None, rev)?;
@@ -2002,7 +2004,8 @@ fn v7_export_writes_classical_contrast_without_mutating_statement_md() -> TestRe
 #[test]
 fn v7_rubric_accepts_narrow_specialist_and_low_naturalness_while_requiring_scarcity_ground()
 -> TestResult {
-    let (ws, out_ref, mut rev) = init_workspace_with_openai_route(None)?;
+    let (ws, out_ref, mut rev) =
+        init_workspace_with_openai_route(Some(PROBLEM_REVIEW_PROTOCOL_V7))?;
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
     rev = record_statement(root, "stmt-1", None, None, rev)?;
@@ -2143,7 +2146,8 @@ fn v7_rubric_accepts_narrow_specialist_and_low_naturalness_while_requiring_scarc
 
 #[test]
 fn v7_slate_requires_candidate_keyed_value_first_question_for_full_partition() -> TestResult {
-    let (ws, out_ref, mut rev) = init_workspace_with_openai_route(None)?;
+    let (ws, out_ref, mut rev) =
+        init_workspace_with_openai_route(Some(PROBLEM_REVIEW_PROTOCOL_V7))?;
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
     for cid in ["cand-1", "cand-2", "cand-3"] {
@@ -2254,7 +2258,7 @@ fn v7_slate_requires_candidate_keyed_value_first_question_for_full_partition() -
 
 #[test]
 fn v7_value_requires_explicit_forming_call_ids_without_sweeping_all_calls() -> TestResult {
-    let (ws, _, mut rev) = init_workspace(None)?;
+    let (ws, _, mut rev) = init_workspace(Some(PROBLEM_REVIEW_PROTOCOL_V7))?;
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
     rev = record_statement(root, "stmt-1", None, None, rev)?;
@@ -2325,7 +2329,7 @@ fn v7_value_requires_explicit_forming_call_ids_without_sweeping_all_calls() -> T
 #[test]
 fn v7_replacement_enforces_bijection_over_refuted_conjectures_and_expected_statement_forms()
 -> TestResult {
-    let (ws, _, mut rev) = init_workspace(None)?;
+    let (ws, _, mut rev) = init_workspace(Some(PROBLEM_REVIEW_PROTOCOL_V7))?;
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
     rev = record_statement(root, "stmt-1", None, None, rev)?;
@@ -2423,7 +2427,7 @@ fn v7_replacement_enforces_bijection_over_refuted_conjectures_and_expected_state
 
 #[test]
 fn v7_packets_stamp_rubric_contracts_and_refuted_predecessor_ids() -> TestResult {
-    let (ws, _, mut rev) = init_workspace(None)?;
+    let (ws, _, mut rev) = init_workspace(Some(PROBLEM_REVIEW_PROTOCOL_V7))?;
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
     rev = record_statement(root, "stmt-1", None, None, rev)?;
@@ -2559,7 +2563,7 @@ async fn hexagon_query_rejects_51_byte_utf8_filter_before_http_call() -> TestRes
 
 #[tokio::test]
 async fn research_query_archives_raw_bytes_and_records_cli_captured_provenance() -> TestResult {
-    let (ws, _, mut rev) = init_workspace(None)?;
+    let (ws, _, mut rev) = init_workspace(Some(PROBLEM_REVIEW_PROTOCOL_V7))?;
     let root = ws.path();
     let server = MockServer::start().await;
     let works_raw = br#"{"data":[{"id":"https://hexagonmath.org/abs/2604.00010v1","title":"Sharp Bound"},{"hexagon_id":"hexagon:2604.00020v2","title":"Balanced Sequence"}]}"#;
@@ -2673,7 +2677,7 @@ async fn research_query_archives_raw_bytes_and_records_cli_captured_provenance()
 
 #[test]
 fn openness_minimum_v3_requires_mathematics_hexagon_and_reads_v2() -> TestResult {
-    let (ws, _, mut rev) = init_workspace(None)?;
+    let (ws, _, mut rev) = init_workspace(Some(PROBLEM_REVIEW_PROTOCOL_V7))?;
     let root = ws.path();
     rev = record_statement(root, "stmt-1", None, None, rev)?;
     rev = extract_rev(&record_search_with_coverage(
@@ -2778,7 +2782,7 @@ fn openness_minimum_v3_requires_mathematics_hexagon_and_reads_v2() -> TestResult
 
 #[test]
 fn openness_minimum_v3_beta_deferral_sets_tag_and_recheck_obligation() -> TestResult {
-    let (ws, _, mut rev) = init_workspace_with_openai_route(None)?;
+    let (ws, _, mut rev) = init_workspace_with_openai_route(Some(PROBLEM_REVIEW_PROTOCOL_V7))?;
     let root = ws.path();
     rev = record_statement(root, "stmt-1", None, None, rev)?;
     rev = extract_rev(&record_search_with_coverage(
@@ -2920,7 +2924,7 @@ fn openness_minimum_v3_beta_deferral_sets_tag_and_recheck_obligation() -> TestRe
 #[test]
 fn v7_readiness_requires_cross_family_attested_by_default_and_degraded_decision_contract()
 -> TestResult {
-    let (ws, _, mut rev) = init_workspace(None)?;
+    let (ws, _, mut rev) = init_workspace(Some(PROBLEM_REVIEW_PROTOCOL_V7))?;
     let root = ws.path();
     let anthropic_spec = RouteSpec {
         route_id: "route-anthropic",
@@ -3351,7 +3355,8 @@ fn v7_examples_parse_against_typed_contracts() -> TestResult {
     let parsed_origin: Option<OriginMode> = validate_optional_origin_mode(pv7.get("origin_mode"))?;
     assert!(parsed_origin.is_some());
 
-    let (ws, out_ref, mut rev) = init_workspace_with_openai_route(None)?;
+    let (ws, out_ref, mut rev) =
+        init_workspace_with_openai_route(Some(PROBLEM_REVIEW_PROTOCOL_V7))?;
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
     rev = record_statement(

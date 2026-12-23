@@ -1112,8 +1112,12 @@ one of its candidates.
 
 ### The search after a slate that selects nothing
 
-A run ends when a problem is posted. When the reviews refuse every candidate, the search goes
-on, and every threshold of "The rubric" stays as it is. The search becomes wider in three ways
+Under `exactory-problem-review-v5`, `v6`, and `v7`, a run ends when a problem is posted. Under
+`exactory-problem-review-v8`, a run may also close cleanly without posting by recording
+`exactory problem report` with `terminal_outcome: "closed_without_open_problem"`, a valid
+`termination_reason`, `investigation_gain_summary`, `lineage_ids`, `expenditure_summary`, and
+`reopen_when`. When continuing the search after a slate refuses every candidate, every threshold
+of "The rubric" stays as it is. The search becomes wider in three ways
 only. It obtains more evidence, it forms other statements from the places of the field, and then
 it takes another field question. No step of the search widens a statement, lowers a threshold or
 changes a principle of "Exploration".
@@ -3822,6 +3826,31 @@ changes. Cite verified mathematics and public locators only. Name a private corr
 after recorded explicit consent in outreach `recipients.md`; otherwise credit independent technical
 feedback without identifying the correspondent or quoting private messages.
 
+### Problem review protocol v8 defaults and commands
+
+New workspaces initialized with `exactory problem init` default to
+`exactory-problem-review-v8` (`v5`, `v6`, and `v7` remain selectable through `review_protocol`).
+Use `exactory research example` for `problem-lineage-v8`, `problem-value-v8`,
+`value-review-v8-bar`, `value-review-v8-slate`, `value-review-v8-result`,
+`problem-claim-correction-v8`, and `problem-report-closed-v8`.
+
+- Record immutable research ancestry once with `exactory problem lineage --file F [--check]`,
+  and link candidates, statements, values, and reports by `lineage_id`.
+- Supply `formulation_choices[]`, separated `gain_accounting`, and `non_posting_alternatives[]`
+  (including `terminate_no_post`) on `problem_value`.
+- `v8` `slate` reviews use two independent reviewers (not required to match the bar panel),
+  include `value.independent_alternatives` and `value.opportunity_abundance_assessment`, and
+  cover `PROBLEM_CHECKS_V8` (`problem_formulation_value` added) with exact-one assurances.
+- `v8` `result` reviews bind against authenticated reviewer output bytes, require
+  `grades.formulation_value` (`0..=3`: `>= 1` exploratory, `>= 2` established and release),
+  treat `grades.naturalness == 0` as a mandatory blocking objection while preserving the grade,
+  and are selected by matching `subject_digests`.
+- Close a cycle without posting under `v8` using `exactory problem report` with
+  `terminal_outcome: "closed_without_open_problem"`.
+- Record post-publication `effect` on `problem_post_fact` and pre-publication corrections with
+  `exactory problem claim-correction --file F [--check]`.
+- Inspect read-only standing with `exactory problem admission [--workspace W | --dir W]`.
+
 ### Problem review protocol v7 defaults and commands
 
 New workspaces initialized with `exactory problem init` default to
@@ -3913,7 +3942,9 @@ and `research-query`):
 - Do not cite a work in the public text that the record did not read and use; the citation check
   and the reviewers both see it.
 - Do not post a problem with a citation locator you did not check.
-- Do not end a run at a slate that selects nothing. Record the search step that `next` names,
-  and go on until a problem is posted.
+- Under `exactory-problem-review-v5`, `v6`, or `v7`, do not end a run at a slate that selects
+  nothing; record the search step that `next` names. Under `exactory-problem-review-v8`, either
+  record the search step that `next` names or close cleanly with `exactory problem report`
+  (`terminal_outcome: "closed_without_open_problem"`).
 - Do not widen a statement, raise a potential grade without new evidence or pose a refused
   statement again to pass a slate. No threshold of "The rubric" changes during the search.

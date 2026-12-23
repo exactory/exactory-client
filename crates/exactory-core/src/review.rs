@@ -18,6 +18,15 @@ use crate::problem::{
 use crate::problem_v7::{
     PROBLEM_CHECKS_V7, PROBLEM_REVIEW_PROTOCOL_V7, RUBRIC_CONTRACTS_V7, validate_community_size,
 };
+use crate::problem_v8::{
+    PROBLEM_CHECKS_V8, RUBRIC_CONTRACTS_V8, SLATE_BLINDED_V8_CANDIDATE_FIELDS,
+    compute_lineage_digest, compute_v8_slate_subject_digests, compute_v8_subject_digests,
+    find_active_lineage_from_maps, find_active_value_from_maps, has_problem_review_v7_contracts,
+    is_problem_review_v6_or_later_protocol, is_problem_review_v8,
+    validate_v8_formulation_value_grade, validate_v8_independent_alternatives_array,
+    validate_v8_omitted_formulation_choices, validate_v8_opportunity_abundance_assessment,
+    verify_v8_adjudication_output_binding, verify_v8_review_output_binding,
+};
 use crate::settings::ThinkingLevel;
 use crate::store::{
     ArtifactRef, ArtifactStore, OBJECTS_DIR_REL, ResearchStore, StoreEvent, StoreSnapshot, StoreTx,
@@ -44,10 +53,7 @@ pub(crate) fn is_problem_review_v7(protocol: Option<&str>) -> bool {
 }
 
 fn is_problem_review_v6_or_later(protocol: Option<&str>) -> bool {
-    matches!(
-        protocol,
-        Some(PROBLEM_REVIEW_PROTOCOL_V6 | PROBLEM_REVIEW_PROTOCOL_V7)
-    )
+    is_problem_review_v6_or_later_protocol(protocol)
 }
 
 pub(crate) fn validate_v7_naturalness_grade(
@@ -1907,22 +1913,39 @@ pub fn describe_source_no_progress(depth: &str, missing_ids: &[String]) -> Value
     }
 }
 
-pub(crate) fn is_objection_applicable_to_candidate(
+pub(crate) fn is_objection_applicable_to_target(
     objection: &Value,
     target_candidate_id: Option<&str>,
+    objection_lineage_ref: Option<(&str, &str)>,
+    target_lineage_ids: &BTreeSet<(String, String)>,
 ) -> bool {
     let Some(scope) = objection.get("scope").and_then(Value::as_object) else {
         return true;
     };
-    if scope.get("kind").and_then(Value::as_str) == Some("candidate")
-        && let (Some(scoped), Some(target)) = (
+    if scope.get("kind").and_then(Value::as_str) == Some("candidate") {
+        if let Some((origin, lid)) = objection_lineage_ref
+            && target_lineage_ids
+                .iter()
+                .any(|(target_origin, target_lid)| target_origin == origin && target_lid == lid)
+        {
+            return true;
+        }
+        if let (Some(scoped), Some(target)) = (
             scope.get("candidate_id").and_then(Value::as_str),
             target_candidate_id,
-        )
-    {
-        return scoped.trim() == target.trim();
+        ) {
+            return scoped.trim() == target.trim();
+        }
     }
     true
+}
+
+pub(crate) fn is_objection_applicable_to_candidate(
+    objection: &Value,
+    target_candidate_id: Option<&str>,
+) -> bool {
+    let empty: BTreeSet<(String, String)> = BTreeSet::new();
+    is_objection_applicable_to_target(objection, target_candidate_id, None, &empty)
 }
 
 pub(crate) fn collect_refusal_trace_for_assignments(
@@ -2585,6 +2608,7 @@ struct BlindPacketInput<'a> {
     context_events: &'a BTreeMap<String, Value>,
     output_refusals: &'a BTreeMap<String, Value>,
     problem_values: &'a BTreeMap<String, Value>,
+    problem_lineages: &'a BTreeMap<String, Value>,
     form_outcomes: &'a BTreeMap<String, Value>,
     events: &'a [StoreEvent],
     artifacts: Option<&'a ArtifactStore>,
@@ -2803,7 +2827,7 @@ fn stamp_problem_packet_metadata(
             Value::String(FIRST_QUESTION_CONTRACT.into()),
         );
     }
-    if is_problem_review_v7(review_protocol) {
+    if has_problem_review_v7_contracts(review_protocol) {
         let sci_ctx = map
             .entry("scientific_context")
             .or_insert_with(|| Value::Object(Map::new()));
@@ -2811,7 +2835,12 @@ fn stamp_problem_packet_metadata(
             *sci_ctx = Value::Object(Map::new());
         }
         if let Some(sci_map) = sci_ctx.as_object_mut() {
-            sci_map.insert("rubric_contracts".into(), json!(RUBRIC_CONTRACTS_V7));
+            let contracts = if is_problem_review_v8(review_protocol) {
+                RUBRIC_CONTRACTS_V8
+            } else {
+                RUBRIC_CONTRACTS_V7
+            };
+            sci_map.insert("rubric_contracts".into(), json!(contracts));
         }
     }
 }
@@ -2828,6 +2857,7 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
         context_events,
         output_refusals,
         problem_values,
+        problem_lineages,
         form_outcomes,
         events,
         artifacts,
@@ -2956,7 +2986,8 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
         let area_list: Vec<Value> = problem_areas.values().cloned().collect();
         let carry_digest = compute_carry_set_digest(carried_imports)?;
         let review_protocol = meta.get("review_protocol").and_then(Value::as_str);
-        let is_v7 = is_problem_review_v7(review_protocol);
+        let has_v7_contracts = has_problem_review_v7_contracts(review_protocol);
+        let is_v8 = is_problem_review_v8(review_protocol);
         let mut packet = match role {
             "bar" => json!({
                 "protocol": PROBLEM_REVIEW_PROTOCOL,
@@ -2969,7 +3000,7 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
                 "prior_context": ctx_obj.get("prior_context").cloned().unwrap_or(Value::Null),
             }),
             "slate" => {
-                let refuted_ids = if is_v7 {
+                let refuted_ids = if has_v7_contracts {
                     collect_refuted_form_and_conjecture_ids(form_outcomes, events, problem_values)
                 } else {
                     BTreeSet::new()
@@ -2978,7 +3009,7 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
                 let mut packet_refuted: BTreeSet<String> = BTreeSet::new();
                 for cand in candidates.values() {
                     if let Some(mut m) = cand.as_object().cloned() {
-                        let cand_refuted = if is_v7 {
+                        let cand_refuted = if has_v7_contracts {
                             collect_candidate_refuted_predecessor_ids(&m, &refuted_ids)
                         } else {
                             BTreeSet::new()
@@ -2986,7 +3017,12 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
                         for field in SLATE_BLINDED_CANDIDATE_FIELDS {
                             m.remove(*field);
                         }
-                        if !is_v7 {
+                        if is_v8 {
+                            for field in SLATE_BLINDED_V8_CANDIDATE_FIELDS {
+                                m.remove(*field);
+                            }
+                        }
+                        if !has_v7_contracts {
                             m.remove("refuted_predecessor_ids");
                         } else if !cand_refuted.is_empty() {
                             packet_refuted.extend(cand_refuted.iter().cloned());
@@ -3010,6 +3046,23 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
                         "import_set_digest": carry_digest,
                     },
                 });
+                if is_v8 && let Some(map) = pkt.as_object_mut() {
+                    let active_lin =
+                        find_active_lineage_from_maps(events, problem_lineages, None, None)
+                            .map(|(_, rec)| rec);
+                    let lineage_digest = match active_lin {
+                        Some(rec) => Some(compute_lineage_digest(rec)?),
+                        None => None,
+                    };
+                    map.insert(
+                        "subject_digests".into(),
+                        compute_v8_slate_subject_digests(
+                            &candidate_set_digest,
+                            &carry_digest,
+                            lineage_digest.as_deref(),
+                        ),
+                    );
+                }
                 if !packet_refuted.is_empty()
                     && let Some(map) = pkt.as_object_mut()
                 {
@@ -3084,6 +3137,25 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
                     }
                     if let Some(fe) = forming_evidence {
                         map.insert("forming_evidence".into(), fe);
+                    }
+                    if is_v8 {
+                        let active_val =
+                            find_active_value_from_maps(events, problem_values, current_statement);
+                        let active_lin = find_active_lineage_from_maps(
+                            events,
+                            problem_lineages,
+                            current_statement,
+                            active_val,
+                        )
+                        .map(|(_, rec)| rec);
+                        let subject_digests = compute_v8_subject_digests(
+                            current_statement,
+                            active_val,
+                            active_lin,
+                            candidates,
+                            carried_imports,
+                        )?;
+                        map.insert("subject_digests".into(), subject_digests);
                     }
                     if let Some(subject_map) =
                         build_verified_review_subject(role, ctx_obj, artifacts)?
@@ -3612,6 +3684,7 @@ pub fn build_strategy_packet(
         context_events: &snap.list_kind("review_context_event"),
         output_refusals: &snap.list_kind("review_output_refusal"),
         problem_values: &snap.list_kind("problem_value"),
+        problem_lineages: &snap.list_kind("problem_lineage"),
         form_outcomes: &snap.list_kind("form_outcome"),
         events: &snap.events,
         artifacts: Some(&artifacts),
@@ -4022,12 +4095,15 @@ pub fn create_review_assignment(
             let context_events = tx.list_kind("review_context_event");
             let output_refusals = tx.list_kind("review_output_refusal");
             let problem_values = tx.list_kind("problem_value");
+            let problem_lineages = tx.list_kind("problem_lineage");
             let form_outcomes = tx.list_kind("form_outcome");
             let problem_meta = tx.get_record("problem_meta", "workspace");
             let problem_protocol = problem_meta
                 .and_then(|meta| meta.get("review_protocol"))
                 .and_then(Value::as_str);
-            let snapshot_events = if role == "slate" && is_problem_review_v7(problem_protocol) {
+            let snapshot_events = if (role == "slate" && has_problem_review_v7_contracts(problem_protocol))
+                || (matches!(role.as_str(), "slate" | "result") && is_problem_review_v8(problem_protocol))
+            {
                 store.load_snapshot()?.events
             } else {
                 Vec::new()
@@ -4043,6 +4119,7 @@ pub fn create_review_assignment(
                 context_events: &context_events,
                 output_refusals: &output_refusals,
                 problem_values: &problem_values,
+                problem_lineages: &problem_lineages,
                 form_outcomes: &form_outcomes,
                 events: &snapshot_events,
                 artifacts: Some(&artifacts),
@@ -4098,6 +4175,7 @@ pub fn create_review_assignment(
                 }
                 None => None,
             };
+            let mut has_validated_refusal = false;
             if let Some(refusal_val) = context.get("output_refusal").filter(|v| !v.is_null()) {
                 let Some((parent_id, parent)) = &parent_asg else {
                     return Err(format_refusal_mismatch(
@@ -4120,6 +4198,146 @@ pub fn create_review_assignment(
                     refusal_val,
                     &target,
                 )?;
+                has_validated_refusal = true;
+            }
+
+            if is_problem_review_v8(problem_protocol)
+                && matches!(role.as_str(), "bar" | "slate" | "result")
+            {
+                let norm_new_reviewer = normalize_actor_id(&reviewer_id);
+                if let Some((parent_id, parent)) = &parent_asg {
+                    if !has_validated_refusal {
+                        let parent_role_ok =
+                            parent.get("role").and_then(Value::as_str) == Some(role.as_str());
+                        let parent_dossier_ok =
+                            parent.get("dossier_id").and_then(Value::as_str) == dossier_id.as_deref();
+                        let parent_reviewer_ok = parent
+                            .get("reviewer_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|rv| normalize_actor_id(rv) == norm_new_reviewer);
+                        let parent_route_ok =
+                            parent.get("route_id").and_then(Value::as_str) == Some(route_id.as_str());
+                        if !(parent_role_ok
+                            && parent_dossier_ok
+                            && parent_reviewer_ok
+                            && parent_route_ok)
+                        {
+                            return Err(CoreError::Validation(format!(
+                                "review_not_independent: parent_assignment_id '{parent_id}' is neither a validated output_refusal replacement nor a same-slot continuation matching (role, dossier_id, reviewer_id, route_id)"
+                            )));
+                        }
+                    }
+                } else {
+                    let resolve_route_lineage_opt = |rid: &str| -> Option<ModelLineage> {
+                        let route = tx.get_record("review_route", rid)?;
+                        let adapter = route.get("adapter").and_then(Value::as_str)?;
+                        let model = route.get("model").and_then(Value::as_str).unwrap_or("");
+                        let endpoint = route.get("endpoint").and_then(Value::as_str);
+                        Some(resolve_model_lineage(adapter, model, endpoint))
+                    };
+                    let replaced_ids: BTreeSet<String> = assignments
+                        .values()
+                        .filter(|asg| is_refusal_replacement_assignment(asg))
+                        .filter_map(|asg| {
+                            asg.get("context")
+                                .and_then(|c| c.get("parent_assignment_id"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                        .collect();
+                    let verified_routes: Vec<(String, Option<ModelLineage>)> = tx
+                        .records_of_kind("review_route")
+                        .into_iter()
+                        .flat_map(|routes| routes.keys())
+                        .filter(|rid| {
+                            evaluate_route_state_from_maps(
+                                tx.records_of_kind("review_route"),
+                                tx.records_of_kind("review_route_probe"),
+                                tx.records_of_kind("review_context_event"),
+                                rid,
+                            )
+                            .is_ok_and(|st| {
+                                st.get("context_status").and_then(Value::as_str)
+                                    == Some("verified_for_route")
+                                    && st.get("retired").and_then(Value::as_bool) != Some(true)
+                            })
+                        })
+                        .map(|rid| (rid.clone(), resolve_route_lineage_opt(rid)))
+                        .collect();
+                    let new_lineage = resolve_route_lineage_opt(&route_id);
+                    let has_other_verified_route =
+                        verified_routes.iter().any(|(rid, _)| rid != &route_id);
+                    let has_other_verified_lineage = new_lineage
+                        .as_ref()
+                        .is_some_and(|nl| nl.model_family != "unknown")
+                        && verified_routes.iter().any(|(_, lin)| {
+                            lin.as_ref().is_some_and(|l| {
+                                l.model_family != "unknown" && Some(l) != new_lineage.as_ref()
+                            })
+                        });
+                    let new_subject_digests = packet.get("subject_digests");
+                    for (other_id, other_asg) in &assignments {
+                        if replaced_ids.contains(other_id) {
+                            continue;
+                        }
+                        if other_asg.get("role").and_then(Value::as_str) != Some(role.as_str()) {
+                            continue;
+                        }
+                        let same_subject_or_round = if matches!(role.as_str(), "slate" | "result")
+                            && let Some(new_dig) = new_subject_digests
+                        {
+                            let other_dig = other_asg
+                                .get("packet")
+                                .and_then(|pv| serde_json::from_value::<ArtifactRef>(pv.clone()).ok())
+                                .and_then(|aref| artifacts.read_verified(&aref).ok())
+                                .and_then(|bytes| std::str::from_utf8(&bytes).ok().map(str::to_string))
+                                .and_then(|raw| parse_strict_json(&raw, DEFAULT_JSON_MAX_DEPTH).ok())
+                                .and_then(|pkt| pkt.get("subject_digests").cloned());
+                            if let Some(ref od) = other_dig {
+                                od == new_dig
+                            } else {
+                                other_asg.get("dossier_id").and_then(Value::as_str)
+                                    == dossier_id.as_deref()
+                            }
+                        } else {
+                            other_asg.get("dossier_id").and_then(Value::as_str)
+                                == dossier_id.as_deref()
+                        };
+                        if !same_subject_or_round {
+                            continue;
+                        }
+                        let other_rev = normalize_actor_id(
+                            other_asg
+                                .get("reviewer_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                        );
+                        if other_rev == norm_new_reviewer {
+                            return Err(CoreError::Validation(format!(
+                                "review_not_independent: reviewer '{reviewer_id}' already holds an independent slot '{other_id}' for role '{role}' on the active subject/round"
+                            )));
+                        }
+                        let other_route_id = other_asg
+                            .get("route_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if has_other_verified_lineage {
+                            let other_lineage = resolve_route_lineage_opt(other_route_id);
+                            if other_lineage.as_ref().is_some_and(|ol| {
+                                ol.model_family != "unknown" && Some(ol) == new_lineage.as_ref()
+                            }) {
+                                return Err(CoreError::Validation(format!(
+                                    "review_not_independent: route '{route_id}' shares resolved model lineage with slot '{other_id}' (route '{other_route_id}') while a verified route with a distinct lineage is available"
+                                )));
+                            }
+                        } else if has_other_verified_route && other_route_id == route_id {
+                            return Err(CoreError::Validation(format!(
+                                "review_not_independent: route '{route_id}' is already assigned to slot '{other_id}' while another verified non-retired route is available"
+                            )));
+                        }
+                    }
+                }
             }
             let slot_id = match &parent_asg {
                 Some((parent_id, parent)) => parent
@@ -5581,7 +5799,8 @@ fn validate_value_review_contract(
     is_problem: bool,
     review_protocol: Option<&str>,
 ) -> Result<(), (&'static str, String)> {
-    let is_v7 = is_problem && is_problem_review_v7(review_protocol);
+    let has_v7_contracts = is_problem && has_problem_review_v7_contracts(review_protocol);
+    let is_v8 = is_problem && is_problem_review_v8(review_protocol);
     let stage = require_str(obj, "stage").map_err(|e| ("review.shape", e.to_string()))?;
     let _ = require_str(obj, "support").map_err(|e| ("review.support", e.to_string()))?;
     let val = obj.get("value").and_then(Value::as_object).ok_or((
@@ -5614,21 +5833,25 @@ fn validate_value_review_contract(
                     .into(),
             ));
         }
-        if is_v7 {
+        if has_v7_contracts {
             let has_baseline = val
                 .get("area_sparsity_baseline")
                 .and_then(Value::as_str)
                 .is_some_and(|text| !text.trim().is_empty());
             if !has_baseline {
+                let label = if is_v8 { "v8" } else { "v7" };
                 return Err((
                     "review.value",
-                    "v7 bar value_review requires non-empty string value.area_sparsity_baseline"
-                        .into(),
+                    format!(
+                        "{label} bar value_review requires non-empty string value.area_sparsity_baseline"
+                    ),
                 ));
             }
         }
     } else {
-        let allowed_checks = if is_v7 {
+        let allowed_checks = if is_v8 {
+            PROBLEM_CHECKS_V8
+        } else if has_v7_contracts {
             PROBLEM_CHECKS_V7
         } else if is_problem {
             PROBLEM_CHECKS
@@ -5644,17 +5867,38 @@ fn validate_value_review_contract(
         } else {
             &["passed", "failed", "unresolved"]
         };
+        let mut seen_checks = BTreeSet::new();
         for item in assurances {
             let aobj = item.as_object().ok_or((
                 "review.value",
                 "assurance item must be an object".to_string(),
             ))?;
-            let _ = require_enum(aobj, "check", allowed_checks)
+            let check = require_enum(aobj, "check", allowed_checks)
                 .map_err(|e| ("review.value", e.to_string()))?;
             let _ = require_enum(aobj, "status", allowed_statuses)
                 .map_err(|e| ("review.value", e.to_string()))?;
+            if is_v8 && !seen_checks.insert(check) {
+                return Err((
+                    "review.value",
+                    format!("v8 value.assurances contains duplicate check '{check}'"),
+                ));
+            }
         }
-        if is_v7 && stage == "slate" {
+        if is_v8 && seen_checks.len() != allowed_checks.len() {
+            let missing: Vec<&str> = allowed_checks
+                .iter()
+                .copied()
+                .filter(|c| !seen_checks.contains(c))
+                .collect();
+            return Err((
+                "review.value",
+                format!(
+                    "v8 value.assurances must contain exact-one entry for every check (missing: {missing:?})"
+                ),
+            ));
+        }
+        if has_v7_contracts && stage == "slate" {
+            let label = if is_v8 { "v8" } else { "v7" };
             let first_question = val
                 .get("first_question")
                 .and_then(Value::as_object)
@@ -5662,26 +5906,62 @@ fn validate_value_review_contract(
                 .ok_or_else(|| {
                     (
                         "review.value",
-                        "v7 slate value_review requires non-empty object value.first_question keyed by candidate ID"
-                            .to_string(),
+                        format!(
+                            "{label} slate value_review requires non-empty object value.first_question keyed by candidate ID"
+                        ),
                     )
                 })?;
             for (candidate_id, entry) in first_question {
                 if candidate_id.is_empty() || candidate_id.trim() != candidate_id {
                     return Err((
                         "review.value",
-                        "v7 slate value.first_question keys must be non-empty trimmed candidate IDs"
-                            .into(),
+                        format!(
+                            "{label} slate value.first_question keys must be non-empty trimmed candidate IDs"
+                        ),
                     ));
                 }
                 if entry.as_object().is_none_or(Map::is_empty) {
                     return Err((
                         "review.value",
                         format!(
-                            "v7 slate value.first_question['{candidate_id}'] must be a non-empty object"
+                            "{label} slate value.first_question['{candidate_id}'] must be a non-empty object"
                         ),
                     ));
                 }
+            }
+            if is_v8 {
+                let ind_map = val
+                    .get("independent_alternatives")
+                    .and_then(Value::as_object)
+                    .filter(|map| !map.is_empty())
+                    .ok_or_else(|| {
+                        (
+                            "review.value",
+                            "v8 slate value_review requires non-empty object value.independent_alternatives keyed by candidate ID"
+                                .to_string(),
+                        )
+                    })?;
+                let fq_keys: BTreeSet<&str> = first_question.keys().map(String::as_str).collect();
+                let ind_keys: BTreeSet<&str> = ind_map.keys().map(String::as_str).collect();
+                if fq_keys != ind_keys {
+                    return Err((
+                        "review.value",
+                        "v8 slate value.independent_alternatives keys must match value.first_question candidate IDs"
+                            .to_string(),
+                    ));
+                }
+                for (cid, raw_alts) in ind_map {
+                    validate_v8_independent_alternatives_array(
+                        raw_alts,
+                        &format!("value.independent_alternatives['{cid}']"),
+                    )
+                    .map_err(|e| ("review.value", e.to_string()))?;
+                }
+                validate_v8_opportunity_abundance_assessment(
+                    val.get("opportunity_abundance_assessment"),
+                    "value.opportunity_abundance_assessment",
+                )
+                .map_err(|e| ("review.value", e.to_string()))?;
             }
         }
     }
@@ -5755,7 +6035,13 @@ fn validate_value_review_contract(
         let _ = assess_rubric_potential(pot, false).map_err(|e| ("review.value", e.to_string()))?;
     }
     if is_problem && is_problem_review_v6_or_later(review_protocol) && stage == "result" {
-        let protocol_label = if is_v7 { "v7" } else { "v6" };
+        let protocol_label = if is_v8 {
+            "v8"
+        } else if has_v7_contracts {
+            "v7"
+        } else {
+            "v6"
+        };
         let grades = obj.get("grades").filter(|v| !v.is_null()).ok_or_else(|| {
             (
                 "review.value",
@@ -5763,7 +6049,7 @@ fn validate_value_review_contract(
             )
         })?;
         let _ = assess_rubric_grades(grades).map_err(|e| ("review.value", e.to_string()))?;
-        if is_v7 {
+        if has_v7_contracts {
             let grades_obj =
                 require_obj(grades, "grades").map_err(|e| ("review.value", e.to_string()))?;
             let _ = validate_v7_naturalness_grade(grades_obj, "grades")
@@ -5774,16 +6060,63 @@ fn validate_value_review_contract(
                 .ok_or_else(|| {
                     (
                         "review.value",
-                        "v7 result value_review requires value.community_size".to_string(),
+                        format!(
+                            "{protocol_label} result value_review requires value.community_size"
+                        ),
                     )
                 })?;
             let _ = validate_community_size(raw_community_size, "value.community_size")
                 .map_err(|e| ("review.value", e.to_string()))?;
+            if is_v8 {
+                let _ = validate_v8_formulation_value_grade(grades_obj, "grades")
+                    .map_err(|e| ("review.value", e.to_string()))?;
+                let raw_ind_alts = val.get("independent_alternatives").ok_or_else(|| {
+                    (
+                        "review.value",
+                        "v8 result value_review requires value.independent_alternatives"
+                            .to_string(),
+                    )
+                })?;
+                validate_v8_independent_alternatives_array(
+                    raw_ind_alts,
+                    "value.independent_alternatives",
+                )
+                .map_err(|e| ("review.value", e.to_string()))?;
+                validate_v8_opportunity_abundance_assessment(
+                    val.get("opportunity_abundance_assessment"),
+                    "value.opportunity_abundance_assessment",
+                )
+                .map_err(|e| ("review.value", e.to_string()))?;
+                validate_v8_omitted_formulation_choices(
+                    val.get("omitted_formulation_choices"),
+                    "value.omitted_formulation_choices",
+                )
+                .map_err(|e| ("review.value", e.to_string()))?;
+            }
         }
     } else if let Some(grades) = obj.get("grades") {
         let _ = assess_rubric_grades(grades).map_err(|e| ("review.value", e.to_string()))?;
     }
     Ok(())
+}
+
+fn read_and_parse_authenticated_output_json(
+    artifacts: &ArtifactStore,
+    asg_state: &Value,
+) -> Result<Value, String> {
+    let output_val = asg_state
+        .get("output")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| "assignment output artifact ref is missing".to_string())?;
+    let output_ref: ArtifactRef = serde_json::from_value(output_val.clone())
+        .map_err(|e| format!("invalid assignment output artifact ref: {e}"))?;
+    let bytes = artifacts
+        .read_verified(&output_ref)
+        .map_err(|e| format!("failed to read authenticated output artifact: {e}"))?;
+    let raw_text = std::str::from_utf8(&bytes)
+        .map_err(|_| "authenticated output artifact is not valid UTF-8".to_string())?;
+    parse_strict_json(raw_text, DEFAULT_JSON_MAX_DEPTH)
+        .map_err(|e| format!("authenticated output artifact is not valid JSON: {e}"))
 }
 
 pub fn record_value_review(
@@ -5824,6 +6157,27 @@ pub fn record_value_review(
             let review_protocol = problem_meta
                 .and_then(|m| m.get("review_protocol"))
                 .and_then(Value::as_str);
+            let store_artifacts = store.build_artifact_store();
+            if is_problem && is_problem_review_v8(review_protocol) {
+                let parsed_auth =
+                    read_and_parse_authenticated_output_json(&store_artifacts, &asg_state)
+                        .map_err(|detail| {
+                            pending_refusal = Some((
+                                attempt_id.clone(),
+                                "review_output_mismatch",
+                                detail.clone(),
+                            ));
+                            CoreError::Validation(format!("review_output_mismatch: {detail}"))
+                        })?;
+                if let Err(err) = verify_v8_review_output_binding(&parsed_auth, &base_obj) {
+                    pending_refusal = Some((
+                        attempt_id.clone(),
+                        "review_output_mismatch",
+                        err.to_string(),
+                    ));
+                    return Err(err);
+                }
+            }
             if let Err((check, detail)) =
                 validate_value_review_contract(&base_obj, &id, is_problem, review_protocol)
             {
@@ -5861,10 +6215,13 @@ fn validate_adjudication_contract(
 ) -> Result<(), (&'static str, String)> {
     let disp = require_enum(obj, "disposition", ADJUDICATION_DISPOSITIONS)
         .map_err(|e| ("adjudication.shape", e.to_string()))?;
-    if disp == "not_binding" && objection_id.starts_with("rubric:") {
+    if disp == "not_binding"
+        && (objection_id.starts_with("rubric:") || objection_id.starts_with("naturalness_zero:"))
+    {
         return Err((
             "adjudication.shape",
-            "rubric shortfall objections cannot receive disposition 'not_binding'".into(),
+            "rubric shortfall and naturalness_zero objections cannot receive disposition 'not_binding'"
+                .into(),
         ));
     }
     let _ = require_str(obj, "reason").map_err(|e| ("adjudication.shape", e.to_string()))?;
@@ -5936,6 +6293,31 @@ pub fn record_review_adjudication(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let problem_meta = tx.get_record("problem_meta", "workspace");
+            let review_protocol = problem_meta
+                .and_then(|m| m.get("review_protocol"))
+                .and_then(Value::as_str);
+            if problem_meta.is_some() && is_problem_review_v8(review_protocol) {
+                let store_artifacts = store.build_artifact_store();
+                let parsed_auth =
+                    read_and_parse_authenticated_output_json(&store_artifacts, &asg_state)
+                        .map_err(|detail| {
+                            pending_refusal = Some((
+                                attempt_id.clone(),
+                                "review_output_mismatch",
+                                detail.clone(),
+                            ));
+                            CoreError::Validation(format!("review_output_mismatch: {detail}"))
+                        })?;
+                if let Err(err) = verify_v8_adjudication_output_binding(&parsed_auth, &base_obj) {
+                    pending_refusal = Some((
+                        attempt_id.clone(),
+                        "review_output_mismatch",
+                        err.to_string(),
+                    ));
+                    return Err(err);
+                }
+            }
             if let Err((check, detail)) =
                 validate_adjudication_contract(&base_obj, &asg, &objection_id)
             {
@@ -8057,6 +8439,7 @@ mod tests {
             context_events: &empty,
             output_refusals: &empty,
             problem_values: &problem_values,
+            problem_lineages: &empty,
             form_outcomes: &form_outcomes,
             events: &events,
             artifacts: None,
@@ -8135,6 +8518,7 @@ mod tests {
                 context_events: &empty,
                 output_refusals: &empty,
                 problem_values: &problem_values,
+                problem_lineages: &empty,
                 form_outcomes: &form_outcomes,
                 events: &events,
                 artifacts: None,

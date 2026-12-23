@@ -3269,6 +3269,9 @@ pub fn compute_workspace_status(workspace: &Path) -> CoreResult<Value> {
             map.insert("milestone".into(), readiness["milestone"].clone());
             map.insert("terminal".into(), readiness["terminal"].clone());
             map.insert("chains".into(), readiness["chains"].clone());
+            if let Some(cs) = readiness.get("correction_standing") {
+                map.insert("correction_standing".into(), cs.clone());
+            }
         } else if let Some(post) = crate::problem::find_authoritative_problem_post(&snap) {
             let post_summary = crate::problem::summarize_problem_post(post);
             let chains = crate::review::project_review_chains(&snap, Some(post));
@@ -3334,6 +3337,20 @@ fn compute_problem_next_action(
     let already_posted = readiness
         .as_ref()
         .is_none_or(|r| r.get("already_posted").and_then(Value::as_bool) == Some(true));
+    if readiness
+        .as_ref()
+        .and_then(|r| r.get("terminal"))
+        .and_then(Value::as_str)
+        == Some(crate::problem::TERMINAL_OUTCOME_CLOSED_NO_OPEN_PROBLEM)
+    {
+        return json!({
+            "revision": snap.revision,
+            "action": crate::problem::TERMINAL_OUTCOME_CLOSED_NO_OPEN_PROBLEM,
+            "terminal": crate::problem::TERMINAL_OUTCOME_CLOSED_NO_OPEN_PROBLEM,
+            "reason": "workspace is closed without an open problem",
+            "milestone": "closed",
+        });
+    }
     if already_posted && let Some(post) = crate::problem::find_authoritative_problem_post(snap) {
         let post_summary = readiness
             .as_ref()

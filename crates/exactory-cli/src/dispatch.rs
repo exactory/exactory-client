@@ -2491,9 +2491,49 @@ async fn dispatch_problem(
         return Ok(EXIT_CODE_OK);
     }
 
+    if let ProblemCommand::Admission { dir } = action {
+        let ws = resolve_research_root(dir.or(workspace), &ctx.cwd)?;
+        print_json(&exactory_core::problem::project_problem_admission(&ws)?)?;
+        return Ok(EXIT_CODE_OK);
+    }
+
     let ws = resolve_research_root(workspace, &ctx.cwd)?;
     match action {
-        ProblemCommand::Init { .. } | ProblemCommand::StageClaimLinks { .. } => Ok(EXIT_CODE_OK),
+        ProblemCommand::Init { .. }
+        | ProblemCommand::StageClaimLinks { .. }
+        | ProblemCommand::Admission { .. } => Ok(EXIT_CODE_OK),
+        ProblemCommand::Lineage(args) => {
+            if args.check {
+                let payload = read_json_payload_file(&args.file)?;
+                print_json(&exactory_core::problem::preview_problem_lineage(
+                    &ws, &payload,
+                )?)?;
+                Ok(EXIT_CODE_OK)
+            } else {
+                execute_json_mutation(
+                    &ws,
+                    "problem lineage",
+                    args,
+                    exactory_core::problem::record_problem_lineage,
+                )
+            }
+        }
+        ProblemCommand::ClaimCorrection(args) => {
+            if args.check {
+                let payload = read_json_payload_file(&args.file)?;
+                print_json(&exactory_core::problem::preview_problem_claim_correction(
+                    &ws, &payload,
+                )?)?;
+                Ok(EXIT_CODE_OK)
+            } else {
+                execute_json_mutation(
+                    &ws,
+                    "problem claim-correction",
+                    args,
+                    exactory_core::problem::record_problem_claim_correction,
+                )
+            }
+        }
         ProblemCommand::Area(args) => {
             execute_json_mutation(&ws, "problem area", args, add_problem_area)
         }

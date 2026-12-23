@@ -5631,5 +5631,550 @@
     "scarcity_ground.evidence_ids": "Ids of accounts array entries whose 'evidence' is a non-empty list of admissible reading, computation or result refs.",
     "auxiliary_claims[].support_ref (cas_artifact)": "Fields kind, path, sha256, size, media_type only; 'locator' is accepted on reading refs, not on cas_artifact refs.",
     "notes": "Pair 'isolated_same_family' with verification_standing 'single_family_degraded' for audits run by fresh-context same-family subagents. 'cross_family_attested' requires 'independent_route'."
+  },
+  "problem-lineage-v8": {
+    "id": "lineage-1",
+    "origin_standing": "established_ground",
+    "current_standing": "established_ground",
+    "origin_order": "motivation_precedes_formulation",
+    "parents": [],
+    "transition_kind": "initial",
+    "reopened_motivation": null,
+    "self_generated_ancestry": true,
+    "external_relationship": null,
+    "expenditure_events": [
+      {
+        "event_id": "exp-1",
+        "kind": "literature_search",
+        "summary": "Initial screening across arXiv, Hexagon, and OpenAlex.",
+        "amount": 1.0,
+        "unit": "search_batch"
+      }
+    ],
+    "exposure_events": []
+  },
+  "problem-claim-correction-v8": {
+    "id": "claim-corr-1",
+    "statement_id": "statement-1",
+    "effect": "prior_work_found",
+    "fact": "A later screening surfaced an earlier preprint stating the same bound.",
+    "date": "2026-12-23",
+    "source": {
+      "kind": "record",
+      "record_kind": "reading",
+      "id": "full-reading-1",
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "confirmed": false
+  },
+  "problem-report-closed-v8": {
+    "id": "report-closed-1",
+    "terminal_outcome": "closed_without_open_problem",
+    "termination_reason": "resolved",
+    "investigation_gain_summary": "Established that the candidate reduces directly to a known extremal construction.",
+    "lineage_ids": ["lineage-1"],
+    "expenditure_summary": {
+      "search_batches": 1,
+      "review_calls": 2
+    },
+    "reopen_when": "A new obstruction or construction invalidates the reduction."
+  },
+  "problem-value-v8": {
+    "id": "problem-value-v8-1",
+    "statement_id": "statement-1",
+    "lineage_id": "lineage-1",
+    "accounts_version": 2,
+    "open_item": "Exact quadratic bound B(n) <= n^2 over all admissible sequences.",
+    "tie": "Matches the open question recorded in the cited survey.",
+    "change_at_item": "Determines the sharp leading constant across all sequence lengths.",
+    "attempt_entry": "Reduction to balanced sequences checked for small lengths.",
+    "why_unasked": "The survey asks the question directly without settling general n.",
+    "compared_with": "The weaker upper bound B(n) <= 2n^2 noted as a neighbour.",
+    "forming_call_ids": [],
+    "origin_mode": "survey_or_wishlist",
+    "scarcity_ground": {
+      "kind": "sharpens_decisive_threshold",
+      "evidence_ids": [
+        "boundary-constant"
+      ]
+    },
+    "community_size": {
+      "band": "subfield",
+      "basis": "Observed across the extremal-sequence author groups cited in full-reading-1."
+    },
+    "classical_contrast": {
+      "account_id": "boundary-constant",
+      "difference_and_instance": "Replaces the naive constant 1/2 with 1; at n = 2, the balanced sequence gives B(2) = 4 whereas the naive bound gives 2.",
+      "witness_ref": {
+        "kind": "reading",
+        "reading_id": "full-reading-1",
+        "version_id": "arxiv:2501.00001v1",
+        "locator": "Proposition 1.2, p. 2"
+      },
+      "rendered_sentence": "Unlike the naive bound B(n) <= n^2 / 2, which fails at n = 2 on the balanced sequence with B(2) = 4, this problem asks whether B(n) <= n^2 holds for every n."
+    },
+    "auxiliary_claims": [],
+    "accounts": {
+      "answer": {
+        "id": "answer",
+        "status": "none",
+        "text": null,
+        "evidence_ids": []
+      },
+      "answer_evidence": [
+        {
+          "id": "answer-ev-1",
+          "direction": "for",
+          "kind": {
+            "kind": "structural_heuristic",
+            "description": "Small-length enumerations match the quadratic constant."
+          },
+          "fact": "The cited survey checks B(n) <= n^2 for all tested finite lengths.",
+          "scope": "Tested finite lengths only.",
+          "date": "unknown",
+          "evidence": [
+            {
+              "kind": "reading",
+              "version_id": "arxiv:2501.00001v1",
+              "reading_id": "full-reading-1"
+            }
+          ],
+          "evidence_ids": []
+        }
+      ],
+      "boundaries": [
+        {
+          "id": "boundary-constant",
+          "fact": "Balanced constructions attain B(n) = n^2, so no smaller constant holds for all n.",
+          "scope": "All lengths n >= 1.",
+          "date": "unknown",
+          "evidence": [
+            {
+              "kind": "reading",
+              "version_id": "arxiv:2501.00001v1",
+              "reading_id": "full-reading-1"
+            }
+          ],
+          "evidence_ids": []
+        }
+      ],
+      "explanatory_use": [
+        {
+          "id": "use",
+          "fact": "The source proves the bound for the finite constructions that it studies.",
+          "scope": "The finite constructions of the source only.",
+          "date": "unknown",
+          "evidence": [
+            {
+              "kind": "reading",
+              "version_id": "arxiv:2501.00001v1",
+              "reading_id": "full-reading-1"
+            }
+          ],
+          "evidence_ids": [],
+          "answer_argument": null
+        }
+      ],
+      "alternatives": [
+        {
+          "id": "alt-weaker-constant",
+          "role": "weaker",
+          "neighbour": "For every admissible sequence of length $n$, does $B(n) \\leq 2n^2$ hold?",
+          "statement": "For every admissible sequence of length $n$, $B(n) \\leq 2n^2$.",
+          "difference": "Replaces the sharp leading constant 1 with 2."
+        }
+      ],
+      "strength": [
+        {
+          "id": "strength-range",
+          "head": "range_of_instances",
+          "description": "Every admissible sequence of every length $n$.",
+          "alternative_ids": [],
+          "no_alternative_reason": "The statement declares no neighbour on a smaller range of $n$."
+        },
+        {
+          "id": "strength-constants",
+          "head": "constants",
+          "description": "The constant 1 in front of $n^2$.",
+          "alternative_ids": [],
+          "no_alternative_reason": "The statement declares no neighbour with another constant."
+        },
+        {
+          "id": "strength-exponents",
+          "head": "exponents",
+          "description": "The exponent 2 of $n$.",
+          "alternative_ids": [],
+          "no_alternative_reason": "The statement declares no neighbour with another exponent."
+        },
+        {
+          "id": "strength-exactness",
+          "head": "exactness",
+          "description": "An inequality for every $n$, without an error term.",
+          "alternative_ids": [],
+          "no_alternative_reason": "The statement declares no asymptotic neighbour."
+        }
+      ],
+      "relations": [
+        {
+          "id": "relation-next-family",
+          "relation": "implies",
+          "target": "The same bound for the next family of constructions.",
+          "alternative_id": null,
+          "standing": "expected",
+          "scope": "The next family of constructions.",
+          "date": "unknown",
+          "evidence": [],
+          "evidence_ids": [],
+          "earlier_statement": false,
+          "consequence": null
+        }
+      ],
+      "refuted_conjectures": [
+        {
+          "id": "refuted-half-quadratic",
+          "statement": "Earlier naive bound $B(n) \\leq n^2 / 2$ for every admissible sequence of length $n$.",
+          "counterexample": "The balanced construction of length $n \\geq 2$ attains $B(n) = n^2 > n^2 / 2$.",
+          "evidence": [
+            {
+              "kind": "reading",
+              "version_id": "arxiv:2501.00001v1",
+              "reading_id": "full-reading-1"
+            }
+          ],
+          "evidence_ids": []
+        }
+      ],
+      "replacement": [
+        {
+          "id": "replacement-quadratic",
+          "refuted_id": "refuted-half-quadratic",
+          "all_objects": "Applies to every admissible sequence of length $n$, including the balanced counterexamples.",
+          "no_restored_clause": "Retains no restricted subclass carrying $B(n) \\leq n^2 / 2$.",
+          "threshold_ground": "Fixes the leading constant 1 from the exact value of the balanced construction.",
+          "evidence": [
+            {
+              "kind": "reading",
+              "version_id": "arxiv:2501.00001v1",
+              "reading_id": "full-reading-1"
+            }
+          ],
+          "evidence_ids": []
+        }
+      ],
+      "places": [
+        {
+          "id": "place-source",
+          "fact": "The source proves the bound for its finite constructions and states the bound for every admissible sequence as an open question.",
+          "scope": "The question as the source states it, for every admissible sequence.",
+          "role": {
+            "kind": "stated",
+            "description": "The source states the statement as an open question."
+          },
+          "relation_ids": [],
+          "date": "unknown",
+          "evidence": [
+            {
+              "kind": "reading",
+              "version_id": "arxiv:2501.00001v1",
+              "reading_id": "full-reading-1"
+            }
+          ],
+          "evidence_ids": []
+        }
+      ]
+    },
+    "motivation": [
+      {
+        "text": "The source proves the bound for its finite constructions and asks whether it holds for every admissible sequence. The statement is that question.",
+        "evidence": [
+          {
+            "kind": "account",
+            "id": "place-source"
+          },
+          {
+            "kind": "account",
+            "id": "use"
+          }
+        ]
+      }
+    ],
+    "changes_if_resolved": [
+      {
+        "text": "A proof gives the bound for every admissible sequence, which the source states as an open question. A disproof gives an admissible sequence at which the bound fails. After a proof, the same bound for the next family of constructions is expected as the next question and is not yet established.",
+        "evidence": [
+          {
+            "kind": "account",
+            "id": "place-source"
+          },
+          {
+            "kind": "account",
+            "id": "relation-next-family"
+          }
+        ]
+      }
+    ],
+    "current_state": [
+      {
+        "text": "The bound is proved for the finite constructions of the source. The implication for the next family is expected and not established.",
+        "evidence": [
+          {
+            "kind": "account",
+            "id": "use"
+          },
+          {
+            "kind": "account",
+            "id": "relation-next-family"
+          }
+        ]
+      }
+    ],
+    "formulation_choices": [
+      {
+        "choice_id": "choice-constant",
+        "component": "constant_or_exponent",
+        "target_refs": ["statement-1", "boundary-constant"],
+        "description": "Fixes the leading constant to 1 in B(n) <= n^2.",
+        "classification": "forced",
+        "justification": "Balanced constructions attain B(n) = n^2 for all n >= 1.",
+        "change_consequence": "Any smaller constant is refuted by balanced constructions.",
+        "evidence_ids": ["boundary-constant"],
+        "distinguishes_quantity_from_boundary": true
+      },
+      {
+        "choice_id": "choice-joint-hyp",
+        "component": "joint_hypothesis",
+        "target_refs": ["statement-1"],
+        "description": "States the bound over all admissible sequences without restricting parity.",
+        "classification": "substantive_discretionary",
+        "justification": "Keeping both parities avoids masking the balanced family obstruction.",
+        "comparative_alternative_id": "alt-direct-pursuit",
+        "joint_relaxation_reviewed": true
+      }
+    ],
+    "gain_accounting": {
+      "investigation_gain": {
+        "standing": "none",
+        "summary": "No intermediate theorem is claimed prior to full resolution.",
+        "evidence_ids": [],
+        "assumptions": []
+      },
+      "formulation_gain": {
+        "standing": "conditional",
+        "summary": "Isolates the sharp leading constant separately from the weaker factor-2 bound.",
+        "named_alternative_id": "alt-direct-pursuit",
+        "pre_resolution_advantage": "Separates balanced extremal cases from non-sharp upper-bound techniques before proof.",
+        "evidence_ids": [],
+        "assumptions": ["Balanced sequences remain extremal for large n."]
+      },
+      "resolution_gain": {
+        "standing": "forecast",
+        "summary": "A proof settles the exact constant; a disproof identifies a new extremal family.",
+        "evidence_ids": [],
+        "assumptions": []
+      }
+    },
+    "non_posting_alternatives": [
+      {
+        "id": "alt-direct-pursuit",
+        "kind": "direct_pursuit",
+        "description": "Pursue the sharp constant internally without posting an open problem.",
+        "standing": "incomparable",
+        "comparison_rationale": "Internal pursuit avoids publication risk while losing external community input."
+      },
+      {
+        "id": "alt-terminate",
+        "kind": "terminate_no_post",
+        "description": "Close the cycle without posting if pre-resolution formulation gain is insufficient.",
+        "standing": "inferior",
+        "comparison_rationale": "Retained as the mandatory baseline option."
+      }
+    ]
+  },
+  "value-review-v8-bar": {
+    "id": "problem-bar-v8-first",
+    "stage": "bar",
+    "dossier_id": "dossier-v8-bar",
+    "assignment_id": "assignment-bar-v8-first",
+    "bar_ids": [],
+    "support": "Bar calibrated from the delivered area literature.",
+    "value": {
+      "status": "sufficient",
+      "consequence": "Establish the field evaluation bar prior to candidate comparison.",
+      "bar_ids": [],
+      "objective_adequacy": "not_assessed",
+      "method_adequacy": "not_assessed",
+      "area_sparsity_baseline": "In extremal sequence problems under math.CO, hard sharp-constant questions arise steadily; level 2 requires settling a cited obstruction or separating competing extremal mechanisms.",
+      "reason": "Levels 2 and 3 of B1, B2, formulation_value, and priority are anchored to the delivered area context.",
+      "evidence": [
+        {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "size": 64,
+          "path": "research/sources/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "media_type": "text/plain"
+        }
+      ],
+      "work_items": [],
+      "objection_findings": [],
+      "assurances": []
+    },
+    "objections": [],
+    "limitations": [
+      "Synthetic scientific judgments test software contracts only."
+    ],
+    "source_requests": []
+  },
+  "value-review-v8-slate": {
+    "id": "problem-slate-v8-first",
+    "stage": "slate",
+    "dossier_id": "dossier-v8-slate",
+    "assignment_id": "assignment-slate-v8-first",
+    "bar_ids": [
+      "problem-bar-v8-first",
+      "problem-bar-v8-second"
+    ],
+    "support": "Slate candidates evaluated independently against delivered sources and bar records.",
+    "value": {
+      "status": "sufficient",
+      "consequence": "Authorize statement drafting and openness review for problem-candidate-1.",
+      "bar_ids": [
+        "problem-bar-v8-first",
+        "problem-bar-v8-second"
+      ],
+      "objective_adequacy": "adequate",
+      "method_adequacy": "not_assessed",
+      "first_question": {
+        "problem-candidate-1": {
+          "field_has_question": false,
+          "within_specialist_routine": false,
+          "status": "clear",
+          "reason": "No delivered source settles or renders routine the general-n constant 1 bound."
+        }
+      },
+      "independent_alternatives": {
+        "problem-candidate-1": [
+          {
+            "kind": "direct_pursuit",
+            "description": "Attempt the sharp constant directly in a solver run.",
+            "standing": "incomparable"
+          },
+          {
+            "kind": "terminate_no_post",
+            "description": "Close without posting.",
+            "standing": "inferior"
+          }
+        ]
+      },
+      "opportunity_abundance_assessment": "Competing open sharp-constant questions are moderately plentiful in this area, so posting requires concrete pre-resolution formulation gain.",
+      "reason": "problem-candidate-1 meets both bars and clears independent first-question and alternative review.",
+      "evidence": [
+        {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "size": 64,
+          "path": "research/sources/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "media_type": "text/plain"
+        }
+      ],
+      "work_items": [],
+      "objection_findings": [],
+      "assurances": [
+        { "check": "problem_statement", "status": "not_assessed" },
+        { "check": "problem_openness", "status": "not_assessed" },
+        { "check": "problem_value", "status": "not_assessed" },
+        { "check": "problem_citations", "status": "not_assessed" },
+        { "check": "stop", "status": "not_assessed" },
+        { "check": "problem_auxiliary_claims", "status": "not_assessed" },
+        { "check": "problem_formulation_value", "status": "not_assessed" }
+      ]
+    },
+    "objections": [],
+    "limitations": [
+      "Synthetic scientific judgments test software contracts only."
+    ],
+    "source_requests": []
+  },
+  "value-review-v8-result": {
+    "id": "problem-result-v8-first",
+    "stage": "result",
+    "dossier_id": "dossier-v8-result",
+    "assignment_id": "assignment-result-v8-first",
+    "bar_ids": [
+      "problem-bar-v8-first",
+      "problem-bar-v8-second"
+    ],
+    "support": "Statement, openness record, formulation choices, gain accounting, and value account satisfy the delivered v8 bars.",
+    "grades": {
+      "admission": {
+        "A1": "pass",
+        "A2": "pass",
+        "A3": "pass",
+        "A4": "pass",
+        "A5": "pass",
+        "A6": "pass",
+        "A7": "pass"
+      },
+      "significance": {
+        "B1": 2,
+        "B2": 0
+      },
+      "priority": 2,
+      "attempt": "pass",
+      "accessibility": "E-F",
+      "calibration": "pass",
+      "naturalness": 2,
+      "formulation_value": 2
+    },
+    "value": {
+      "status": "sufficient",
+      "consequence": "Supports established admission of the problem statement.",
+      "bar_ids": [
+        "problem-bar-v8-first",
+        "problem-bar-v8-second"
+      ],
+      "objective_adequacy": "adequate",
+      "method_adequacy": "adequate",
+      "community_size": {
+        "band": "subfield",
+        "basis": "Observed across the extremal-sequence author groups cited in full-reading-1."
+      },
+      "independent_alternatives": [
+        {
+          "kind": "cleaner_formulation",
+          "description": "Isolate the balanced-sequence extremal inequality directly.",
+          "standing": "inferior"
+        },
+        {
+          "kind": "terminate_no_post",
+          "description": "Close without posting.",
+          "standing": "inferior"
+        }
+      ],
+      "opportunity_abundance_assessment": "Competing questions remain available, and this formulation offers an independently supported sharp-constant separation.",
+      "omitted_formulation_choices": [],
+      "reason": "All admission items pass, B1, priority, and formulation_value reach level 2, and all seven v8 checks pass.",
+      "evidence": [
+        {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "size": 64,
+          "path": "research/sources/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "media_type": "text/plain"
+        }
+      ],
+      "work_items": [],
+      "objection_findings": [],
+      "assurances": [
+        { "check": "problem_statement", "status": "passed" },
+        { "check": "problem_openness", "status": "passed" },
+        { "check": "problem_value", "status": "passed" },
+        { "check": "problem_citations", "status": "passed" },
+        { "check": "stop", "status": "passed" },
+        { "check": "problem_auxiliary_claims", "status": "passed" },
+        { "check": "problem_formulation_value", "status": "passed" }
+      ]
+    },
+    "objections": [],
+    "limitations": [
+      "Synthetic scientific judgments test software contracts only."
+    ],
+    "source_requests": []
   }
 }
