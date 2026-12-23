@@ -169,6 +169,20 @@ pub const SCHOLARLY_SOURCES: &[ScholarlySourceSpec] = &[
         max_filter_value_bytes: None,
         license_policy_note: "Metadata is retrieved via PubMed; direct full-text import under the pubmed prefix is disabled.",
     },
+    ScholarlySourceSpec {
+        source_id: "iacr",
+        id_prefix: "iacr:",
+        has_version_suffix: false,
+        is_empty_200_atom_feed: false,
+        allows_fulltext_import: false,
+        allows_automated_fulltext_fetch: false,
+        allows_live_query: false,
+        is_persistent_locator: true,
+        abs_base_url: Some("https://eprint.iacr.org/"),
+        default_pace_ms: 0,
+        max_filter_value_bytes: None,
+        license_policy_note: "Metadata-only IACR Cryptology ePrint Archive locator; live querying and direct full-text import under the iacr prefix are disabled.",
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,6 +278,18 @@ impl AtomEntryBuilder {
             links: self.links,
         }
     }
+}
+
+#[must_use]
+pub fn is_valid_iacr_bare_id(bare_id: &str) -> bool {
+    let trimmed = bare_id.trim();
+    let Some((year, num)) = trimmed.split_once('/') else {
+        return false;
+    };
+    year.len() == 4
+        && year.bytes().all(|b| b.is_ascii_digit())
+        && num.len() >= 3
+        && num.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[must_use]
@@ -1690,13 +1716,29 @@ mod tests {
     }
 
     #[test]
-    fn scholarly_sources_excludes_pubmed_from_fulltext_import() -> CoreResult<()> {
-        assert_eq!(SCHOLARLY_SOURCES.len(), 7);
+    fn scholarly_sources_excludes_pubmed_and_iacr_from_fulltext_import() -> CoreResult<()> {
+        assert_eq!(SCHOLARLY_SOURCES.len(), 8);
         let pubmed = require_scholarly_source("pubmed")?;
         assert!(!pubmed.allows_fulltext_import);
         assert_eq!(
             pubmed.abs_base_url,
             Some("https://pubmed.ncbi.nlm.nih.gov/")
+        );
+        let iacr = require_scholarly_source("iacr")?;
+        assert!(!iacr.allows_fulltext_import);
+        assert!(!iacr.allows_live_query);
+        assert!(!iacr.allows_automated_fulltext_fetch);
+        assert!(iacr.is_persistent_locator);
+        assert_eq!(iacr.abs_base_url, Some("https://eprint.iacr.org/"));
+        assert!(is_valid_iacr_bare_id("2024/123"));
+        assert!(is_valid_iacr_bare_id("2025/1234"));
+        assert!(!is_valid_iacr_bare_id("24/123"));
+        assert!(!is_valid_iacr_bare_id("2024/12"));
+        assert!(!is_valid_iacr_bare_id("2024/12a4"));
+        assert!(!is_valid_iacr_bare_id("2024/1234/v1"));
+        assert_eq!(
+            extract_source_url_bare_id("https://eprint.iacr.org/2024/1234", iacr, false, false),
+            Some("2024/1234".into())
         );
         for source_id in [
             "arxiv", "hexagon", "crossref", "datacite", "doi", "openalex",

@@ -25,12 +25,20 @@ pub struct DomainOpennessProfile {
     pub deferrable_beta_sources: &'static [&'static str],
 }
 
-pub const DOMAIN_OPENNESS_PROFILES: &[DomainOpennessProfile] = &[DomainOpennessProfile {
-    profile_id: "mathematics",
-    required_sources: &["arxiv", "hexagon"],
-    required_any_of_sources: &["openalex", "zbmath"],
-    deferrable_beta_sources: &["hexagon"],
-}];
+pub const DOMAIN_OPENNESS_PROFILES: &[DomainOpennessProfile] = &[
+    DomainOpennessProfile {
+        profile_id: "mathematics",
+        required_sources: &["arxiv", "hexagon"],
+        required_any_of_sources: &["openalex", "zbmath"],
+        deferrable_beta_sources: &["hexagon"],
+    },
+    DomainOpennessProfile {
+        profile_id: "cryptography",
+        required_sources: &["arxiv", "hexagon", "iacr"],
+        required_any_of_sources: &["openalex", "zbmath"],
+        deferrable_beta_sources: &["hexagon"],
+    },
+];
 pub const BETA_VENUE_DEFERRAL_REASON_KIND: &str = "beta_venue_unavailable";
 pub const BETA_VENUE_DEFERRED_TAG: &str = "beta_venue_deferred";
 pub const BETA_VENUE_RECHECK_OBLIGATION: &str = "openness_beta_venue_recheck_required";

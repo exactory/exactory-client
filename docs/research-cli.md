@@ -8398,6 +8398,45 @@ top-level `grades` on each active v6 `result` review: missing top-level `grades`
 returns `problem_rubric_review_required`, and invalid top-level `grades` that
 fail `assess_rubric_grades` return `problem_rubric_regrade_required`.
 
+### Problem review protocol v8
+
+Since `0.96.0`, new workspaces created with `exactory problem init` default to
+`exactory-problem-review-v8`; earlier protocols `v5`, `v6`, and `v7` remain
+selectable by passing `review_protocol`, and stored workspaces continue to
+replay and evaluate under their recorded protocol. Key `v8` additions:
+
+- `exactory problem lineage --file F [--check]`: records an immutable
+  `problem_lineage` DAG node (`id` or `lineage_id`, `origin_standing`,
+  `current_standing`, `origin_order`, `parents`, `transition_kind`,
+  `reopened_motivation`, `self_generated_ancestry`, `external_relationship`,
+  `expenditure_events`, `exposure_events`, optional `reopen_from_report_id`).
+  Candidates, statements, values, and reports reference it by `lineage_id`.
+- `problem_value` requires `formulation_choices[]`, `gain_accounting`
+  (distinct from `accounts.gain`), and `non_posting_alternatives[]` (including
+  `terminate_no_post` plus a substantive alternative or
+  `absence_of_substantive_alternative_reason`).
+- `v8` `slate` and `result` reviews enforce exact-one assurances across
+  `PROBLEM_CHECKS_V8` (adding `problem_formulation_value`), independent
+  `value.independent_alternatives`, and `value.opportunity_abundance_assessment`.
+  `result` reviews also require `grades.formulation_value` (`0..=3`) and
+  `value.omitted_formulation_choices`, bind substantive fields against the
+  authenticated output artifact (`review_output_mismatch`), and are selected by
+  matching packet `subject_digests`.
+- `exactory problem claim-correction --file F [--check]`: records a
+  pre-publication correction or suspension on a statement. `v8`
+  `problem_post_fact` records require `effect` (`calibration_note`,
+  `factual_correction`, `prior_work_found`, `counterexample_found`, `solved`).
+- `exactory problem report` accepts `terminal_outcome:
+  "closed_without_open_problem"` with `termination_reason`,
+  `investigation_gain_summary`, `lineage_ids`, `expenditure_summary`, and
+  `reopen_when`.
+- `exactory problem admission [--workspace W | --dir W]`: read-only projection
+  emitting `exactory-problem-admission-projection-v1` JSON without mutating the
+  store.
+- Metadata-only `iacr` (`https://eprint.iacr.org/`) is registered with live
+  querying and full-text import disabled, paired with the optional
+  `"cryptography"` openness profile.
+
 ### Problem review protocol v7
 
 New workspaces created with `exactory problem init` default to

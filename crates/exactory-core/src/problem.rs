@@ -39,16 +39,40 @@ use crate::problem_v7::{
     validate_auxiliary_claims_in_verifier_dir, validate_classical_contrast,
     validate_community_size, validate_optional_origin_mode, validate_scarcity_ground_with_known,
 };
+pub use crate::problem_v8::{
+    ADMISSION_PROJECTION_SCHEMA_V1, POST_FACT_EFFECTS, PROBLEM_CHECKS_V8,
+    PROBLEM_CLAIM_CORRECTION_PROTOCOL_V1, PROBLEM_LINEAGE_PROTOCOL_V1, PROBLEM_REVIEW_PROTOCOL_V8,
+    RUBRIC_CONTRACTS_V8, TERMINAL_OUTCOME_CLOSED_NO_OPEN_PROBLEM, TERMINATION_REASONS,
+    build_problem_admission_projection, has_problem_review_v7_contracts, is_problem_review_v8,
+    is_supported_problem_review_protocol, preview_problem_claim_correction,
+    preview_problem_lineage, project_problem_admission, record_problem_claim_correction,
+    record_problem_lineage,
+};
+use crate::problem_v8::{
+    AdmissionProjectionInput, CorrectionStandingStatus, ObjectionKind, OriginStanding,
+    UnresolvedObjectionItem, ValidatedV8ValueFields, build_admission_projection_value,
+    collect_target_lineage_ids, compute_correction_standing, compute_lineage_digest,
+    compute_v8_slate_subject_digests, compute_v8_subject_digests_from_snapshot,
+    derive_openness_standing, find_active_closed_report, find_active_lineage,
+    find_active_lineage_from_maps, find_latest_event_record,
+    is_problem_review_v6_or_later_protocol, resolve_active_lineage_current_standing,
+    resolve_objection_lineage_id, validate_correction_confirmation_ref,
+    validate_optional_lineage_ref, validate_v8_formulation_value_grade,
+    validate_v8_independent_alternatives_array, validate_v8_opportunity_abundance_assessment,
+    validate_v8_value_fields,
+};
 use crate::review::{
     IndependenceStanding, ModelLineage, PROBLEM_REVIEW_PROTOCOL, PROBLEM_REVIEW_PROTOCOL_V6,
     PanelIndependence, assess_assignment_state, assess_assignment_state_tx, assess_route_state,
     classify_stored_route_probe, collect_panel_independence_for_reviews, compute_carry_set_digest,
     format_authoring_provenance_value, is_capacity_probe, is_objection_applicable_to_candidate,
-    is_problem_review_v7, merge_authoring_provenance_lineages, normalize_actor_id,
-    project_review_chains, put_immutable_record, resolve_model_lineage,
+    is_objection_applicable_to_target, is_problem_review_v7, merge_authoring_provenance_lineages,
+    normalize_actor_id, project_review_chains, put_immutable_record, resolve_model_lineage,
     validate_authoring_provenance, validate_evidence_entries, validate_v7_naturalness_grade,
 };
-use crate::sources::{SCHOLARLY_SOURCES, format_persistent_abs_url, strip_version_suffix};
+use crate::sources::{
+    SCHOLARLY_SOURCES, format_persistent_abs_url, is_valid_iacr_bare_id, strip_version_suffix,
+};
 use crate::store::{
     ArtifactRef, ArtifactStore, ResearchStore, StoreEvent, StoreSnapshot, StoreTx,
     compute_canonical_digest, encode_canonical_json, validate_sha256_hex,
@@ -241,12 +265,16 @@ fn is_meta_problem_review_v7(meta: &Value) -> bool {
     is_problem_review_v7(extract_review_protocol(meta))
 }
 
-pub(crate) fn is_problem_review_v6(meta: &Value) -> bool {
-    extract_review_protocol(meta) == Some(PROBLEM_REVIEW_PROTOCOL_V6)
+pub(crate) fn is_meta_problem_review_v8(meta: &Value) -> bool {
+    is_problem_review_v8(extract_review_protocol(meta))
+}
+
+fn has_meta_v7_contracts(meta: &Value) -> bool {
+    has_problem_review_v7_contracts(extract_review_protocol(meta))
 }
 
 pub(crate) fn is_problem_review_v6_or_later(meta: &Value) -> bool {
-    is_problem_review_v6(meta) || is_meta_problem_review_v7(meta)
+    is_problem_review_v6_or_later_protocol(extract_review_protocol(meta))
 }
 
 fn strip_native_attempt_summary_fields(record: &mut Map<String, Value>) {
@@ -345,7 +373,7 @@ fn validate_admissible_evidence_entry(
     Ok(())
 }
 
-fn validate_problem_evidence_entries(entries: &[Value]) -> CoreResult<()> {
+pub(crate) fn validate_problem_evidence_entries(entries: &[Value]) -> CoreResult<()> {
     for (idx, item) in entries.iter().enumerate() {
         let obj = require_obj(item, &format!("evidence[{idx}]"))?;
         if let Some(kind) = obj.get("kind").and_then(Value::as_str)
@@ -1038,17 +1066,14 @@ pub fn init_problem_workspace(
                 .as_str()
                 .map(str::trim)
                 .ok_or_else(|| CoreError::Validation("review_protocol must be a string".into()))?;
-            if proto != PROBLEM_REVIEW_PROTOCOL
-                && proto != PROBLEM_REVIEW_PROTOCOL_V6
-                && proto != PROBLEM_REVIEW_PROTOCOL_V7
-            {
+            if !is_supported_problem_review_protocol(proto) {
                 return Err(CoreError::Validation(format!(
-                    "invalid review_protocol '{proto}' (expected {PROBLEM_REVIEW_PROTOCOL}, {PROBLEM_REVIEW_PROTOCOL_V6}, or {PROBLEM_REVIEW_PROTOCOL_V7})"
+                    "invalid review_protocol '{proto}' (expected {PROBLEM_REVIEW_PROTOCOL}, {PROBLEM_REVIEW_PROTOCOL_V6}, {PROBLEM_REVIEW_PROTOCOL_V7}, or {PROBLEM_REVIEW_PROTOCOL_V8})"
                 )));
             }
             proto.to_string()
         }
-        None => PROBLEM_REVIEW_PROTOCOL_V7.to_string(),
+        None => PROBLEM_REVIEW_PROTOCOL_V8.to_string(),
     };
 
     let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -1431,6 +1456,24 @@ pub fn record_problem_candidate(
                             "problem_v6_field_missing: candidate requires non-empty '{field}' under {proto}"
                         )));
                     }
+                }
+            }
+            if obj.get("lineage_id").is_some_and(|v| !v.is_null()) {
+                let lid = obj
+                    .get("lineage_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(
+                            "problem_v8_lineage_invalid: field 'lineage_id' must be a non-empty string"
+                                .into(),
+                        )
+                    })?;
+                if tx.get_record("problem_lineage", lid).is_none() {
+                    return Err(CoreError::Validation(format!(
+                        "problem_v8_lineage_missing: unknown problem_lineage '{lid}'"
+                    )));
                 }
             }
             if let Some(fc_id) = source
@@ -1878,6 +1921,130 @@ fn validate_v7_slate_first_questions(
     Ok(())
 }
 
+fn validate_v8_slate_first_questions(
+    src: &RecordSource<'_>,
+    meta: &Value,
+    review_ids: &[String],
+    partition: &BTreeSet<String>,
+    selected: &[String],
+) -> CoreResult<()> {
+    let slate_reviewers = collect_normalized_reviewers(src, review_ids);
+    if slate_reviewers.len() != 2 {
+        return Err(CoreError::Validation(
+            "problem_slate_first_question_unreviewed: v8 slate reviews require 2 distinct independent reviewers"
+                .into(),
+        ));
+    }
+    let partition_keys: BTreeSet<&str> = partition.iter().map(String::as_str).collect();
+    let selected_set: BTreeSet<&str> = selected.iter().map(String::as_str).collect();
+    let mut routine_by_candidate: BTreeMap<String, RoutineRefusalEntry> = BTreeMap::new();
+    for rid in review_ids {
+        let rv = src.get_record("value_review", rid).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "problem_slate_first_question_unreviewed: unknown slate value_review '{rid}'"
+            ))
+        })?;
+        let val = rv.get("value").and_then(Value::as_object).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "problem_slate_first_question_unreviewed: slate value_review '{rid}' missing object 'value'"
+            ))
+        })?;
+        let fq_map = val
+            .get("first_question")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "problem_slate_first_question_partition_mismatch: slate value_review '{rid}' missing object 'value.first_question'"
+                ))
+            })?;
+        let fq_keys: BTreeSet<&str> = fq_map.keys().map(String::as_str).collect();
+        if fq_keys != partition_keys {
+            let missing: Vec<&str> = partition_keys.difference(&fq_keys).copied().collect();
+            let extra: Vec<&str> = fq_keys.difference(&partition_keys).copied().collect();
+            return Err(CoreError::Validation(format!(
+                "problem_slate_first_question_partition_mismatch: slate value_review '{rid}' value.first_question keys do not match slate partition (missing: {missing:?}, extra: {extra:?})"
+            )));
+        }
+        let ind_map = val
+            .get("independent_alternatives")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "problem_slate_alternatives_missing: slate value_review '{rid}' missing object 'value.independent_alternatives'"
+                ))
+            })?;
+        let ind_keys: BTreeSet<&str> = ind_map.keys().map(String::as_str).collect();
+        if ind_keys != partition_keys {
+            return Err(CoreError::Validation(format!(
+                "problem_slate_alternatives_partition_mismatch: slate value_review '{rid}' value.independent_alternatives keys do not match slate partition"
+            )));
+        }
+        for (cid, raw_alts) in ind_map {
+            validate_v8_independent_alternatives_array(
+                raw_alts,
+                &format!("slate value_review '{rid}' value.independent_alternatives['{cid}']"),
+            )?;
+        }
+        validate_v8_opportunity_abundance_assessment(
+            val.get("opportunity_abundance_assessment"),
+            &format!("slate value_review '{rid}' value.opportunity_abundance_assessment"),
+        )?;
+        for (cid, raw_entry) in fq_map {
+            let entry = raw_entry
+                .as_object()
+                .filter(|m| !m.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "problem_slate_first_question_unreviewed: slate value_review '{rid}' value.first_question['{cid}'] must be a non-empty object"
+                    ))
+                })?;
+            let is_selected = selected_set.contains(cid.as_str());
+            match classify_first_question_entry(entry) {
+                FirstQuestionVerdict::FieldHasQuestion if is_selected => {
+                    return Err(CoreError::Validation(format!(
+                        "problem_slate_field_has_question: slate value_review '{rid}' reports the field already has the first question for candidate '{cid}'"
+                    )));
+                }
+                FirstQuestionVerdict::WithinSpecialistRoutine if is_selected => {
+                    let (count, refusing_objs) =
+                        routine_by_candidate.entry(cid.clone()).or_default();
+                    *count += 1;
+                    collect_refusing_first_question_objections(
+                        rv,
+                        rid,
+                        entry,
+                        Some(cid.as_str()),
+                        refusing_objs,
+                    );
+                }
+                FirstQuestionVerdict::FieldHasQuestion
+                | FirstQuestionVerdict::WithinSpecialistRoutine
+                | FirstQuestionVerdict::Clear => {}
+                FirstQuestionVerdict::Unclear => {
+                    return Err(CoreError::Validation(format!(
+                        "problem_slate_first_question_unreviewed: slate value_review '{rid}' value.first_question['{cid}'] lacks explicit clearance or refusal"
+                    )));
+                }
+            }
+        }
+    }
+    for (cid, (routine_refusals, refusing_objs)) in &routine_by_candidate {
+        if *routine_refusals >= 2 {
+            return Err(CoreError::Validation(format!(
+                "problem_slate_field_has_question: both v8 slate reviews refused the first question for candidate '{cid}' as within_specialist_routine"
+            )));
+        }
+        if *routine_refusals == 1
+            && !has_clearing_first_question_adjudication(src, meta, &slate_reviewers, refusing_objs)
+        {
+            return Err(CoreError::Validation(format!(
+                "problem_slate_field_has_question: disagreed within_specialist_routine refusal for candidate '{cid}' requires a clearing independent review_adjudication"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn load_packet_from_assignment(asg: &Value, artifacts: &ArtifactStore) -> CoreResult<Value> {
     let packet_ref: ArtifactRef =
         serde_json::from_value(asg.get("packet").cloned().ok_or_else(|| {
@@ -1890,14 +2057,28 @@ fn load_packet_from_assignment(asg: &Value, artifacts: &ArtifactStore) -> CoreRe
     parse_strict_json(raw, DEFAULT_JSON_MAX_DEPTH)
 }
 
+struct SlateBindingContext<'a> {
+    review_ids: &'a [String],
+    bar_ids: &'a [String],
+    cand_digest: &'a str,
+    carry_digest: &'a str,
+    is_v8: bool,
+    lineage_digest: Option<&'a str>,
+}
+
 fn verify_slate_review_bindings(
     src: &RecordSource<'_>,
     artifacts: &ArtifactStore,
-    review_ids: &[String],
-    bar_ids: &[String],
-    cand_digest: &str,
-    carry_digest: &str,
+    ctx: &SlateBindingContext<'_>,
 ) -> CoreResult<()> {
+    let SlateBindingContext {
+        review_ids,
+        bar_ids,
+        cand_digest,
+        carry_digest,
+        is_v8,
+        lineage_digest,
+    } = *ctx;
     let mut expected_bars_sorted: Vec<&str> = bar_ids.iter().map(String::as_str).collect();
     expected_bars_sorted.sort_unstable();
     expected_bars_sorted.dedup();
@@ -1955,6 +2136,15 @@ fn verify_slate_review_bindings(
                 {
                     return Err(CoreError::Validation(format!(
                         "problem_slate_stale: slate value_review '{rid}' packet import_set_digest does not match current carried objections"
+                    )));
+                }
+            }
+            if is_v8 {
+                let expected_digests =
+                    compute_v8_slate_subject_digests(cand_digest, carry_digest, lineage_digest);
+                if pkt_obj.get("subject_digests") != Some(&expected_digests) {
+                    return Err(CoreError::Validation(format!(
+                        "problem_slate_stale: slate value_review '{rid}' packet subject_digests does not match current candidate set, carried objections, and lineage"
                     )));
                 }
             }
@@ -2024,6 +2214,7 @@ pub fn record_problem_slate(
 
     let base_rec = obj.clone();
     let store = ResearchStore::open(workspace, false)?;
+    let pre_events = store.load_snapshot()?.events;
     let artifacts = store.build_artifact_store();
     store.mutate(
         "problem.slate",
@@ -2035,6 +2226,7 @@ pub fn record_problem_slate(
             let meta = require_problem_meta_in_source(&src)?.clone();
             let is_v6_or_later = is_problem_review_v6_or_later(&meta);
             let is_v7 = is_meta_problem_review_v7(&meta);
+            let is_v8 = is_meta_problem_review_v8(&meta);
             let current = find_current_candidates_in_source(&src);
             let mut seen = BTreeSet::new();
             for cid in selected
@@ -2105,15 +2297,30 @@ pub fn record_problem_slate(
             candidate_ids.sort();
             let cand_digest = compute_candidate_set_digest(&current)?;
             let carry_digest = compute_carry_set_digest(&carried)?;
+            let lineages = src.list_kind("problem_lineage");
+            let lineage_digest = if is_v8 {
+                match find_active_lineage_from_maps(&pre_events, &lineages, None, None) {
+                    Some((_, rec)) => Some(compute_lineage_digest(rec)?),
+                    None => None,
+                }
+            } else {
+                None
+            };
             verify_slate_review_bindings(
                 &src,
                 &artifacts,
-                &review_ids,
-                &bar_ids,
-                &cand_digest,
-                &carry_digest,
+                &SlateBindingContext {
+                    review_ids: &review_ids,
+                    bar_ids: &bar_ids,
+                    cand_digest: &cand_digest,
+                    carry_digest: &carry_digest,
+                    is_v8,
+                    lineage_digest: lineage_digest.as_deref(),
+                },
             )?;
-            if is_v7 {
+            if is_v8 {
+                validate_v8_slate_first_questions(&src, &meta, &review_ids, &seen, &selected)?;
+            } else if is_v7 {
                 validate_v7_slate_first_questions(
                     &src,
                     &meta,
@@ -2168,7 +2375,8 @@ pub fn carry_problem_objections(
 
     let dest_store = ResearchStore::open(workspace, false)?;
     let dest_snap = dest_store.load_snapshot()?;
-    let dest_origin = require_problem_meta(&dest_snap)?
+    let dest_meta = require_problem_meta(&dest_snap)?;
+    let dest_origin = dest_meta
         .get("slug")
         .and_then(Value::as_str)
         .unwrap_or("destination")
@@ -2182,21 +2390,49 @@ pub fn carry_problem_objections(
             src_snap.revision
         )));
     }
-    let src_origin = src_snap
-        .get_record("problem_meta", "workspace")
+    let src_meta = src_snap.get_record("problem_meta", "workspace");
+    let src_origin = src_meta
         .and_then(|m| m.get("slug"))
         .and_then(Value::as_str)
         .unwrap_or("source")
         .to_string();
+    let is_v8_carry =
+        is_meta_problem_review_v8(dest_meta) || src_meta.is_some_and(is_meta_problem_review_v8);
 
     let mut imported_ids = Vec::new();
     let mut member_keys = Vec::new();
+    let mut seen_member_keys = BTreeSet::new();
     let mut entries = Vec::new();
+    let src_adjs = src_snap.list_kind("review_adjudication");
+    let is_cleared_in_src = |oid: &str, origin_rev: Option<&str>| -> bool {
+        let is_non_waivable = oid.starts_with("rubric:") || oid.starts_with("naturalness_zero:");
+        src_adjs.values().any(|a| {
+            if a.get("objection_id").and_then(Value::as_str) != Some(oid) {
+                return false;
+            }
+            if let Some(orig) = a.get("origin_review_id").and_then(Value::as_str)
+                && origin_rev.is_some()
+                && Some(orig) != origin_rev
+            {
+                return false;
+            }
+            let asg_id = a.get("assignment_id").and_then(Value::as_str).unwrap_or("");
+            let ready = assess_assignment_state(&src_snap, asg_id)
+                .ok()
+                .and_then(|s| s.get("ready").and_then(Value::as_bool))
+                == Some(true);
+            let disp = a.get("disposition").and_then(Value::as_str).unwrap_or("");
+            ready && (disp == "not_upheld" || (!is_non_waivable && disp == "not_binding"))
+        })
+    };
     for (vr_id, vr) in src_snap.list_kind("value_review") {
-        if !matches!(
-            vr.get("stage").and_then(Value::as_str),
-            Some("bar" | "slate")
-        ) {
+        let stage = vr.get("stage").and_then(Value::as_str);
+        let stage_ok = if is_v8_carry {
+            matches!(stage, Some("bar" | "slate" | "result"))
+        } else {
+            matches!(stage, Some("bar" | "slate"))
+        };
+        if !stage_ok {
             continue;
         }
         let Some(objs) = vr.get("objections").and_then(Value::as_array) else {
@@ -2212,9 +2448,10 @@ pub fn carry_problem_objections(
                 format!("{oid}@origin:{src_origin}")
             };
             let mkey = compute_canonical_digest(&json!([src_origin, oid, src_origin, vr_id, 1]))?;
-            imported_ids.push(qualified.clone());
-            member_keys.push(mkey.clone());
-            entries.push(json!({
+            if !seen_member_keys.insert(mkey.clone()) {
+                continue;
+            }
+            let mut entry = json!({
                 "id": qualified,
                 "origin": src_origin,
                 "origin_id": oid,
@@ -2222,7 +2459,171 @@ pub fn carry_problem_objections(
                 "member_key": mkey,
                 "scope": o.get("scope").cloned().unwrap_or(Value::Null),
                 "summary": o.get("summary").cloned().unwrap_or(Value::Null),
-            }));
+            });
+            if is_v8_carry
+                && let Some(lid) = resolve_objection_lineage_id(&src_snap, o)
+                && let Some(map) = entry.as_object_mut()
+            {
+                map.insert("lineage_id".into(), Value::String(lid));
+            }
+            imported_ids.push(qualified);
+            member_keys.push(mkey);
+            entries.push(entry);
+        }
+    }
+    if is_v8_carry {
+        let src_artifacts = src_store.build_artifact_store();
+        let src_is_v8 = src_meta.is_some_and(is_meta_problem_review_v8);
+        let src_min_fv = match resolve_active_lineage_current_standing(&src_snap) {
+            Some(OriginStanding::ExploratoryNovelConcept) => 1,
+            _ => 2,
+        };
+        let src_stmt = find_current_statement(&src_snap);
+        let src_stmt_id = src_stmt
+            .as_ref()
+            .and_then(|s| s.get("id").and_then(Value::as_str))
+            .map(str::to_string);
+        let src_lineage_id = find_active_lineage(&src_snap)
+            .map(|(lid, _)| lid.to_string())
+            .or_else(|| {
+                src_stmt.as_ref().and_then(|s| {
+                    s.get("lineage_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+            });
+        let src_vrs = src_snap.list_kind("value_review");
+        let src_active_results = select_stage_reviews_for_workspace(
+            &src_snap,
+            Some(&src_artifacts),
+            &src_vrs,
+            "result",
+            2,
+        );
+        for (vr_id, vr) in src_active_results {
+            let Some(grades_val) = vr.get("grades").filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let mut synthesized: Vec<(String, &'static str)> = Vec::new();
+            if src_is_v8 && grades_val.get("naturalness").and_then(Value::as_u64) == Some(0) {
+                synthesized.push((
+                    format!("naturalness_zero:{vr_id}"),
+                    "naturalness grade is 0 in source result review",
+                ));
+            }
+            if let Ok(mut shortfalls) = assess_rubric_grades(grades_val) {
+                if src_is_v8
+                    && let Some(grades_obj) = grades_val.as_object()
+                    && let Ok(fv) = validate_v8_formulation_value_grade(grades_obj, "grades")
+                    && fv < src_min_fv
+                    && !shortfalls.iter().any(|s| s == "formulation_value")
+                {
+                    shortfalls.push("formulation_value".into());
+                }
+                for item in shortfalls {
+                    synthesized.push((
+                        format!("rubric:{vr_id}:{item}"),
+                        "rubric shortfall carried from source result review",
+                    ));
+                }
+            }
+            for (oid, summary) in synthesized {
+                if is_cleared_in_src(&oid, Some(vr_id)) {
+                    continue;
+                }
+                let qualified = if src_origin == dest_origin {
+                    oid.clone()
+                } else {
+                    format!("{oid}@origin:{src_origin}")
+                };
+                let mkey =
+                    compute_canonical_digest(&json!([src_origin, oid, src_origin, vr_id, 1]))?;
+                if !seen_member_keys.insert(mkey.clone()) {
+                    continue;
+                }
+                let scope = match &src_stmt_id {
+                    Some(sid) => json!({ "kind": "statement", "statement_id": sid }),
+                    None => Value::Null,
+                };
+                let mut entry = json!({
+                    "id": qualified,
+                    "origin": src_origin,
+                    "origin_id": oid,
+                    "review_id": vr_id,
+                    "member_key": mkey,
+                    "scope": scope,
+                    "summary": summary,
+                });
+                if let (Some(lid), Some(map)) = (&src_lineage_id, entry.as_object_mut()) {
+                    map.insert("lineage_id".into(), Value::String(lid.clone()));
+                }
+                imported_ids.push(qualified);
+                member_keys.push(mkey);
+                entries.push(entry);
+            }
+        }
+        for carry in src_snap.list_kind("problem_objection_carry").values() {
+            let Some(prev_entries) = carry.get("entries").and_then(Value::as_array) else {
+                continue;
+            };
+            for prev_entry in prev_entries {
+                let Some(oid) = prev_entry.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let origin_rev = prev_entry.get("review_id").and_then(Value::as_str);
+                if is_cleared_in_src(oid, origin_rev) {
+                    continue;
+                }
+                let origin = prev_entry
+                    .get("origin")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&src_origin)
+                    .to_string();
+                let origin_id = prev_entry
+                    .get("origin_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(oid)
+                    .to_string();
+                let mkey = match prev_entry
+                    .get("member_key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(k) => k.to_string(),
+                    None => compute_canonical_digest(&json!([
+                        origin,
+                        origin_id,
+                        origin,
+                        origin_rev.unwrap_or(""),
+                        1
+                    ]))?,
+                };
+                if !seen_member_keys.insert(mkey.clone()) {
+                    continue;
+                }
+                let mut entry = json!({
+                    "id": oid,
+                    "origin": origin,
+                    "origin_id": origin_id,
+                    "review_id": prev_entry.get("review_id").cloned().unwrap_or(Value::Null),
+                    "member_key": mkey,
+                    "scope": prev_entry.get("scope").cloned().unwrap_or(Value::Null),
+                    "summary": prev_entry.get("summary").cloned().unwrap_or(Value::Null),
+                });
+                if let Some(lid) = prev_entry
+                    .get("lineage_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| resolve_objection_lineage_id(&src_snap, prev_entry))
+                    && let Some(map) = entry.as_object_mut()
+                {
+                    map.insert("lineage_id".into(), Value::String(lid));
+                }
+                imported_ids.push(oid.to_string());
+                member_keys.push(mkey);
+                entries.push(entry);
+            }
         }
     }
 
@@ -2338,6 +2739,16 @@ pub fn record_problem_statement(
         |tx| {
             if tx.get_record("problem_meta", "workspace").is_none() {
                 return Err(CoreError::Validation("problem_not_initialized".into()));
+            }
+            if let Some(lid) = stored
+                .get("lineage_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                && tx.get_record("problem_lineage", lid).is_none()
+            {
+                return Err(CoreError::Validation(format!(
+                    "problem_v8_lineage_missing: unknown problem_lineage '{lid}'"
+                )));
             }
             put_immutable_record(tx, "problem_statement", &id, stored.clone())?;
             tx.put_record("problem_selection", "current", json!({"statement_id": id}))?;
@@ -4483,7 +4894,12 @@ fn validate_problem_value_payload(
     artifacts: &ArtifactStore,
     payload: &Value,
     verifier_dir_opt: Option<&Path>,
-) -> CoreResult<(String, Value, Option<ValidatedV7ValueFields>)> {
+) -> CoreResult<(
+    String,
+    Value,
+    Option<ValidatedV7ValueFields>,
+    Option<ValidatedV8ValueFields>,
+)> {
     let src = RecordSource::Snapshot(snap);
     let obj = require_obj(payload, "problem value payload")?;
     let id = require_str(obj, "id")?.to_string();
@@ -4494,7 +4910,8 @@ fn validate_problem_value_payload(
         "accounts",
     )?;
     let meta = src.get_record("problem_meta", "workspace");
-    let is_v7 = meta.is_some_and(is_meta_problem_review_v7);
+    let has_v7_contracts = meta.is_some_and(has_meta_v7_contracts);
+    let is_v8 = meta.is_some_and(is_meta_problem_review_v8);
     if let Some(meta) = meta
         && is_problem_review_v6_or_later(meta)
     {
@@ -4526,7 +4943,7 @@ fn validate_problem_value_payload(
         })
         .unwrap_or_default();
     let mut errors = Vec::new();
-    if is_v7
+    if has_v7_contracts
         && accounts
             .get("refuted_conjectures")
             .is_some_and(Value::is_array)
@@ -4534,7 +4951,7 @@ fn validate_problem_value_payload(
     {
         errors.push(err.to_string());
     }
-    let validated_accounts = match validate_accounts_v2(accounts, &neighbours, is_v7) {
+    let validated_accounts = match validate_accounts_v2(accounts, &neighbours, has_v7_contracts) {
         Ok(acc) => acc,
         Err(err) => {
             errors.push(err.to_string());
@@ -4557,12 +4974,30 @@ fn validate_problem_value_payload(
             errors.push(err.to_string());
         }
     }
-    let v7_fields = if is_v7 {
+    let v7_fields = if has_v7_contracts {
         match validate_v7_value_fields(snap, artifacts, obj, &validated_accounts, verifier_dir_opt)
         {
             Ok(fields) => Some(fields),
             Err(mut v7_errs) => {
                 errors.append(&mut v7_errs);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let v8_fields = if is_v8 {
+        match validate_v8_value_fields(
+            snap,
+            obj,
+            &stmt,
+            accounts,
+            &validated_accounts.all_ids,
+            &validated_accounts.admissible_entry_ids,
+        ) {
+            Ok(fields) => Some(fields),
+            Err(mut v8_errs) => {
+                errors.append(&mut v8_errs);
                 None
             }
         }
@@ -4582,7 +5017,7 @@ fn validate_problem_value_payload(
     let Some(forming_evidence) = forming_evidence else {
         return Err(CoreError::Validation("invalid forming evidence".into()));
     };
-    Ok((id, forming_evidence, v7_fields))
+    Ok((id, forming_evidence, v7_fields, v8_fields))
 }
 
 pub fn preview_problem_value(workspace: &Path, payload: &Value) -> CoreResult<Value> {
@@ -4597,7 +5032,7 @@ pub fn preview_problem_value_in_verifier_dir(
     let store = ResearchStore::open(workspace, false)?;
     let snap = store.load_snapshot()?;
     let artifacts = store.build_artifact_store();
-    let (_id, forming_evidence, _v7_fields) =
+    let (_id, forming_evidence, _v7_fields, _v8_fields) =
         validate_problem_value_payload(&snap, &artifacts, payload, verifier_dir)?;
     Ok(json!({
         "valid": true,
@@ -4633,7 +5068,7 @@ pub fn record_problem_value_in_verifier_dir(
         request_id,
         |tx| {
             let snap = store.load_snapshot()?;
-            let (id, forming_evidence, v7_fields) =
+            let (id, forming_evidence, v7_fields, v8_fields) =
                 validate_problem_value_payload(&snap, &artifacts, &payload_for_tx, verifier_dir)?;
             let mut rec = payload_for_tx.as_object().cloned().unwrap_or_default();
             rec.insert("accounts_version".into(), json!(2));
@@ -4646,6 +5081,20 @@ pub fn record_problem_value_in_verifier_dir(
                     rec.insert("origin_mode".into(), origin_mode);
                 }
                 rec.insert("forming_call_ids".into(), v7.forming_call_ids);
+            }
+            if let Some(v8) = v8_fields {
+                rec.insert("formulation_choices".into(), v8.formulation_choices);
+                rec.insert("gain_accounting".into(), v8.gain_accounting);
+                rec.insert(
+                    "non_posting_alternatives".into(),
+                    v8.non_posting_alternatives,
+                );
+                if let Some(reason) = v8.absence_of_substantive_alternative_reason {
+                    rec.insert("absence_of_substantive_alternative_reason".into(), reason);
+                }
+                if let Some(lid) = v8.lineage_id {
+                    rec.insert("lineage_id".into(), lid);
+                }
             }
             if forming_evidence
                 .get("evidence_count")
@@ -4711,12 +5160,22 @@ pub fn record_problem_assessment(
 
     let store = ResearchStore::open(workspace, false)?;
     let snap = store.load_snapshot()?;
-    if snap
-        .get_record("problem_meta", "workspace")
-        .is_some_and(is_meta_problem_review_v7)
+    let mut shortfalls = shortfalls;
+    if let Some(meta) = snap.get_record("problem_meta", "workspace")
+        && has_meta_v7_contracts(meta)
     {
         let grades_obj = require_obj(grades, "grades")?;
         let _ = validate_v7_naturalness_grade(grades_obj, "grades")?;
+        if is_meta_problem_review_v8(meta) {
+            let fv = validate_v8_formulation_value_grade(grades_obj, "grades")?;
+            let min_fv = match resolve_active_lineage_current_standing(&snap) {
+                Some(OriginStanding::ExploratoryNovelConcept) => 1,
+                _ => 2,
+            };
+            if fv < min_fv && !shortfalls.iter().any(|s| s == "formulation_value") {
+                shortfalls.push("formulation_value".into());
+            }
+        }
     }
     let stmt = find_current_statement(&snap)
         .ok_or_else(|| CoreError::Validation("problem_statement_missing".into()))?;
@@ -4770,11 +5229,132 @@ fn select_active_stage_reviews<'a>(
     matching.split_off(start_idx)
 }
 
-fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
+fn select_active_v8_stage_reviews<'a>(
+    snap: &'a StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+    vrs: &'a BTreeMap<String, Value>,
+    stage: &str,
+    required_count: usize,
+) -> Vec<(&'a str, &'a Value)> {
+    let mut first_seen: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for (event_idx, event) in snap.events.iter().enumerate() {
+        for (change_idx, change) in event.changes.iter().enumerate() {
+            if change.kind == "value_review" {
+                first_seen
+                    .entry(change.key.as_str())
+                    .or_insert((event_idx, change_idx));
+            }
+        }
+    }
+    let expected_digests = if stage == "result" {
+        compute_v8_subject_digests_from_snapshot(snap).ok()
+    } else if stage == "slate" {
+        let candidates = find_current_candidates(snap);
+        let carried = snap.list_kind("problem_objection_carry");
+        let cand_dig = compute_candidate_set_digest(&candidates).ok();
+        let carry_dig = compute_carry_set_digest(&carried).ok();
+        let lin_dig = find_active_lineage_from_maps(
+            &snap.events,
+            &snap.list_kind("problem_lineage"),
+            None,
+            None,
+        )
+        .and_then(|(_, rec)| compute_lineage_digest(rec).ok());
+        match (cand_dig, carry_dig) {
+            (Some(cd), Some(crd)) => Some(compute_v8_slate_subject_digests(
+                &cd,
+                &crd,
+                lin_dig.as_deref(),
+            )),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mut by_slot: BTreeMap<String, ((usize, usize), &'a str, &'a Value)> = BTreeMap::new();
+    for (id, rv) in vrs {
+        if rv.get("stage").and_then(Value::as_str) != Some(stage) {
+            continue;
+        }
+        let asg_id = rv
+            .get("assignment_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let asg = snap.get_record("review_assignment", asg_id);
+        if matches!(stage, "result" | "slate") {
+            let Some(ref expected) = expected_digests else {
+                continue;
+            };
+            let Some(asg_rec) = asg else {
+                continue;
+            };
+            let Some(art_store) = artifacts else {
+                continue;
+            };
+            let Ok(pkt) = load_packet_from_assignment(asg_rec, art_store) else {
+                continue;
+            };
+            if pkt.get("subject_digests") != Some(expected) {
+                continue;
+            }
+        }
+        let slot = asg
+            .and_then(|rec| rec.get("slot_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(asg_id)
+            .to_string();
+        let pos = first_seen.get(id.as_str()).copied().unwrap_or((0, 0));
+        match by_slot.get(&slot) {
+            Some((prev_pos, prev_id, _)) if (pos, id.as_str()) <= (*prev_pos, *prev_id) => {}
+            _ => {
+                by_slot.insert(slot, (pos, id.as_str(), rv));
+            }
+        }
+    }
+    let mut matching: Vec<((usize, usize), &'a str, &'a Value)> = by_slot.into_values().collect();
+    matching.sort_by_key(|(pos, id, _)| (*pos, *id));
+    let start_idx = matching.len().saturating_sub(required_count);
+    matching
+        .split_off(start_idx)
+        .into_iter()
+        .map(|(_, id, rv)| (id, rv))
+        .collect()
+}
+
+fn select_stage_reviews_for_workspace<'a>(
+    snap: &'a StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+    vrs: &'a BTreeMap<String, Value>,
+    stage: &str,
+    required_count: usize,
+) -> Vec<(&'a str, &'a Value)> {
+    if snap
+        .get_record("problem_meta", "workspace")
+        .is_some_and(is_meta_problem_review_v8)
+    {
+        select_active_v8_stage_reviews(snap, artifacts, vrs, stage, required_count)
+    } else {
+        select_active_stage_reviews(snap, vrs, stage, required_count)
+    }
+}
+
+struct ProblemReviewEvaluation {
+    obligations: Vec<Value>,
+    active_result_ids: Vec<String>,
+    unresolved_objections: Vec<UnresolvedObjectionItem>,
+}
+
+fn evaluate_problem_reviews_detailed(
+    snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+) -> ProblemReviewEvaluation {
     let mut obligations = Vec::new();
+    let mut unresolved_items = Vec::new();
     let meta = snap.get_record("problem_meta", "workspace");
     let is_v6_or_later = meta.is_some_and(is_problem_review_v6_or_later);
     let is_v7 = meta.is_some_and(is_meta_problem_review_v7);
+    let is_v8 = meta.is_some_and(is_meta_problem_review_v8);
     if is_v6_or_later
         && find_latest_openness(snap)
             .and_then(|rec| rec.get("first_question_withdrawn"))
@@ -4785,7 +5365,7 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
     }
 
     let vrs = snap.list_kind("value_review");
-    let active_bars = select_active_stage_reviews(snap, &vrs, "bar", 2);
+    let active_bars = select_stage_reviews_for_workspace(snap, artifacts, &vrs, "bar", 2);
     let active_bar_ids = collect_stage_review_ids(&active_bars);
     let snap_src = RecordSource::Snapshot(snap);
     if active_bar_ids.len() < 2
@@ -4802,7 +5382,7 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
         obligations.push(json!({"code": "problem_bar_pending"}));
     }
 
-    let active_results = select_active_stage_reviews(snap, &vrs, "result", 2);
+    let active_results = select_stage_reviews_for_workspace(snap, artifacts, &vrs, "result", 2);
     let active_result_ids = collect_stage_review_ids(&active_results);
     if active_result_ids.len() < 2
         || verify_independent_review_ids_in_source(
@@ -4816,7 +5396,11 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
         .is_err()
     {
         obligations.push(json!({"code": "problem_result_pending"}));
-        return obligations;
+        return ProblemReviewEvaluation {
+            obligations,
+            active_result_ids,
+            unresolved_objections: unresolved_items,
+        };
     }
 
     let target_candidate_id = find_current_statement(snap).and_then(|s| {
@@ -4824,6 +5408,15 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
             .and_then(Value::as_str)
             .map(str::to_string)
     });
+    let target_lineage_ids = if is_v8 {
+        collect_target_lineage_ids(snap)
+    } else {
+        BTreeSet::new()
+    };
+    let min_fv = match resolve_active_lineage_current_standing(snap) {
+        Some(OriginStanding::ExploratoryNovelConcept) => 1,
+        _ => 2,
+    };
     #[derive(PartialEq, Eq, PartialOrd, Ord)]
     enum ObjectionKey {
         Local(String, String),
@@ -4832,7 +5425,8 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
         CarriedImport(String),
     }
 
-    let mut all_objections: BTreeMap<ObjectionKey, (String, Option<String>)> = BTreeMap::new();
+    let mut all_objections: BTreeMap<ObjectionKey, (String, Option<String>, ObjectionKind)> =
+        BTreeMap::new();
     for &(rid, rv) in &active_results {
         if rv["value"].get("status").and_then(Value::as_str) != Some("sufficient") {
             obligations
@@ -4848,7 +5442,9 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
                     .collect()
             })
             .unwrap_or_default();
-        let required_checks = if is_v7 {
+        let required_checks = if is_v8 {
+            PROBLEM_CHECKS_V8
+        } else if is_v7 {
             PROBLEM_CHECKS_V7
         } else {
             PROBLEM_CHECKS
@@ -4873,7 +5469,33 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
                         }));
                         None
                     }
-                    Ok(shortfalls) => Some(shortfalls),
+                    Ok(mut shortfalls) => {
+                        if is_v8 && let Some(grades_obj) = grades.as_object() {
+                            if let Ok(fv) =
+                                validate_v8_formulation_value_grade(grades_obj, "grades")
+                            {
+                                if fv < min_fv
+                                    && !shortfalls.iter().any(|s| s == "formulation_value")
+                                {
+                                    shortfalls.push("formulation_value".into());
+                                }
+                            } else {
+                                obligations.push(json!({
+                                    "code": "problem_rubric_regrade_required",
+                                    "review_id": rid,
+                                }));
+                            }
+                            if grades_obj.get("naturalness").and_then(Value::as_u64) == Some(0) {
+                                let nid = format!("naturalness_zero:{rid}");
+                                all_objections
+                                    .entry(ObjectionKey::Local(rid.to_string(), nid.clone()))
+                                    .or_insert_with(|| {
+                                        (nid, Some(rid.to_string()), ObjectionKind::NaturalnessZero)
+                                    });
+                            }
+                        }
+                        Some(shortfalls)
+                    }
                 },
             }
         } else {
@@ -4885,22 +5507,46 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
                 let oid = format!("rubric:{rid}:{item}");
                 all_objections
                     .entry(ObjectionKey::Local(rid.to_string(), oid.clone()))
-                    .or_insert_with(|| (oid, Some(rid.to_string())));
+                    .or_insert_with(|| (oid, Some(rid.to_string()), ObjectionKind::Rubric));
             }
         }
     }
 
+    let ws_slug = snap
+        .get_record("problem_meta", "workspace")
+        .and_then(|m| m.get("slug"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     for (rid, rv) in &vrs {
         if let Some(objs) = rv.get("objections").and_then(Value::as_array) {
             for o in objs {
-                if !is_objection_applicable_to_candidate(o, target_candidate_id.as_deref()) {
+                let applicable = if is_v8 {
+                    let obj_lid = resolve_objection_lineage_id(snap, o);
+                    let obj_ref = obj_lid.as_deref().map(|lid| (ws_slug, lid));
+                    is_objection_applicable_to_target(
+                        o,
+                        target_candidate_id.as_deref(),
+                        obj_ref,
+                        &target_lineage_ids,
+                    )
+                } else {
+                    is_objection_applicable_to_candidate(o, target_candidate_id.as_deref())
+                };
+                if !applicable {
                     continue;
                 }
                 if let Some(oid) = o.get("id").and_then(Value::as_str) {
                     let origin = rid.clone();
+                    let kind = if oid.starts_with("naturalness_zero:") {
+                        ObjectionKind::NaturalnessZero
+                    } else if oid.starts_with("rubric:") {
+                        ObjectionKind::Rubric
+                    } else {
+                        ObjectionKind::Substantive
+                    };
                     all_objections
                         .entry(ObjectionKey::Local(origin.clone(), oid.to_string()))
-                        .or_insert_with(|| (oid.to_string(), Some(origin)));
+                        .or_insert_with(|| (oid.to_string(), Some(origin), kind));
                 }
             }
         }
@@ -4912,7 +5558,23 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
             .filter(|arr| !arr.is_empty())
         {
             for entry in entries {
-                if !is_objection_applicable_to_candidate(entry, target_candidate_id.as_deref()) {
+                let applicable = if is_v8 {
+                    let entry_origin = entry
+                        .get("origin")
+                        .and_then(Value::as_str)
+                        .unwrap_or(ws_slug);
+                    let obj_lid = resolve_objection_lineage_id(snap, entry);
+                    let obj_ref = obj_lid.as_deref().map(|lid| (entry_origin, lid));
+                    is_objection_applicable_to_target(
+                        entry,
+                        target_candidate_id.as_deref(),
+                        obj_ref,
+                        &target_lineage_ids,
+                    )
+                } else {
+                    is_objection_applicable_to_candidate(entry, target_candidate_id.as_deref())
+                };
+                if !applicable {
                     continue;
                 }
                 if let Some(oid) = entry.get("id").and_then(Value::as_str) {
@@ -4931,22 +5593,23 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
                     };
                     all_objections
                         .entry(dedup_key)
-                        .or_insert_with(|| (oid.to_string(), origin));
+                        .or_insert_with(|| (oid.to_string(), origin, ObjectionKind::Carried));
                 }
             }
         } else if let Some(ids) = carry.get("imported_ids").and_then(Value::as_array) {
             for oid in ids.iter().filter_map(Value::as_str) {
                 all_objections
                     .entry(ObjectionKey::CarriedImport(oid.to_string()))
-                    .or_insert_with(|| (oid.to_string(), None));
+                    .or_insert_with(|| (oid.to_string(), None, ObjectionKind::Carried));
             }
         }
     }
 
-    let collected: Vec<(String, Option<String>)> = all_objections.into_values().collect();
+    let collected: Vec<(String, Option<String>, ObjectionKind)> =
+        all_objections.into_values().collect();
     let mut origins_by_oid: BTreeMap<&str, BTreeSet<Option<&str>>> = BTreeMap::new();
     let mut counts_by_oid: BTreeMap<&str, usize> = BTreeMap::new();
-    for (oid, origin) in &collected {
+    for (oid, origin, _) in &collected {
         origins_by_oid
             .entry(oid.as_str())
             .or_default()
@@ -4966,8 +5629,10 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
     };
 
     let adjs = snap.list_kind("review_adjudication");
-    for (oid, origin_review_id) in &collected {
+    for (oid, origin_review_id, kind) in &collected {
         let is_rubric = oid.starts_with("rubric:");
+        let is_nat_zero =
+            *kind == ObjectionKind::NaturalnessZero || oid.starts_with("naturalness_zero:");
         let requires_explicit_origin = origins_by_oid
             .get(oid.as_str())
             .is_some_and(|origins| origins.len() > 1)
@@ -4991,9 +5656,10 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
                 .and_then(|s| s.get("ready").and_then(Value::as_bool))
                 == Some(true);
             let disp = a.get("disposition").and_then(Value::as_str).unwrap_or("");
-            ready && (disp == "not_upheld" || (!is_rubric && disp == "not_binding"))
+            ready && (disp == "not_upheld" || (!is_rubric && !is_nat_zero && disp == "not_binding"))
         });
         let cleared_by_results = !is_rubric
+            && !is_nat_zero
             && active_results.len() == 2
             && active_results.iter().all(|(_, rv)| {
                 let marked_resolved = rv["value"]
@@ -5028,9 +5694,18 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
                 map.insert("origin_review_id".into(), Value::String(orig.clone()));
             }
             obligations.push(item);
+            unresolved_items.push(UnresolvedObjectionItem {
+                id: oid.clone(),
+                origin_review_id: origin_review_id.clone(),
+                kind: *kind,
+            });
         }
     }
-    obligations
+    ProblemReviewEvaluation {
+        obligations,
+        active_result_ids,
+        unresolved_objections: unresolved_items,
+    }
 }
 
 fn evaluate_minimum_obligations(
@@ -5044,10 +5719,8 @@ fn evaluate_minimum_obligations(
     expected_keys.sort();
     let carry_digest =
         compute_carry_set_digest(&snap.list_kind("problem_objection_carry")).unwrap_or_default();
-    let current_slate = snap
-        .list_kind("problem_slate")
-        .into_values()
-        .last()
+    let current_slate = find_latest_event_record(snap, "problem_slate", |_| true)
+        .map(|(_, sl)| sl)
         .filter(|sl| {
             sl.get("candidate_ids") == Some(&json!(expected_keys))
                 && sl
@@ -5280,10 +5953,10 @@ fn evaluate_minimum_obligations(
         )));
     }
 
-    let assess = snap
-        .list_kind("problem_assessment")
-        .into_values()
-        .rfind(|a| a.get("statement_id").and_then(Value::as_str) == Some(stmt_id));
+    let assess = find_latest_event_record(snap, "problem_assessment", |a| {
+        a.get("statement_id").and_then(Value::as_str) == Some(stmt_id)
+    })
+    .map(|(_, a)| a);
     match assess {
         None => obligations.push(Value::Object(build_statement_obligation(
             "problem_assessment_missing",
@@ -5326,26 +5999,84 @@ pub fn record_problem_decision(
     let meta = require_problem_meta(&snap)?;
 
     if action == "post" {
-        let is_v7 = is_meta_problem_review_v7(meta);
+        let has_v7_contracts = has_meta_v7_contracts(meta);
+        let is_v8 = is_meta_problem_review_v8(meta);
         let artifacts = store.build_artifact_store();
         let (mut obs, _, _, _, _) = evaluate_minimum_obligations(&snap, Some(&artifacts), None);
-        obs.extend(evaluate_problem_reviews(&snap));
-        if is_v7 {
+        let eval = evaluate_problem_reviews_detailed(&snap, Some(&artifacts));
+        let active_result_ids = eval.active_result_ids;
+        obs.extend(eval.obligations);
+        if has_v7_contracts {
             let aux_status = inspect_workspace_v7_auxiliary_status(&snap, Some(&artifacts), None);
             let verified_families = collect_verified_live_model_families(&snap);
             append_v7_auxiliary_obligations(&mut obs, &aux_status, verified_families.len());
             if verified_families.len() >= 3 {
-                let panel = compute_problem_panel_independence(&snap, false);
+                let panel = compute_problem_panel_independence(&snap, Some(&artifacts), false);
                 match panel.standing {
                     IndependenceStanding::CrossFamilyAttested => {}
                     IndependenceStanding::SingleFamilyDegraded => {
-                        validate_v7_degraded_post_decision(&snap, obj, &verified_families)?;
+                        validate_v7_degraded_post_decision(
+                            &snap,
+                            Some(&artifacts),
+                            obj,
+                            &verified_families,
+                        )?;
                     }
                     IndependenceStanding::Bypassed
                     | IndependenceStanding::UnknownIsolation
                     | IndependenceStanding::Contaminated => {
                         obs.push(json!({"code": "problem_cross_family_review_required"}));
                     }
+                }
+            }
+        }
+        if is_v8 {
+            if find_active_closed_report(&snap).is_some() {
+                obs.push(json!({"code": "problem_closed_without_open_problem"}));
+            }
+            let auth_post_id = find_authoritative_problem_post(&snap)
+                .and_then(|p| p.get("id").or_else(|| p.get("problem_id")))
+                .and_then(Value::as_str);
+            let curr_stmt_id = find_current_statement(&snap)
+                .and_then(|s| s.get("id").and_then(Value::as_str).map(str::to_string));
+            let correction =
+                compute_correction_standing(&snap, auth_post_id, curr_stmt_id.as_deref());
+            if correction.status != CorrectionStandingStatus::Clean {
+                obs.push(json!({
+                    "code": "problem_correction_standing_blocked",
+                    "status": correction.status.as_str(),
+                    "active_fact_ids": correction.active_fact_ids,
+                }));
+            }
+            if matches!(
+                resolve_active_lineage_current_standing(&snap),
+                Some(OriginStanding::ExploratoryNovelConcept)
+            ) {
+                obs.push(json!({"code": "problem_exploratory_cannot_post"}));
+            }
+            if let Some(sid) = curr_stmt_id.as_deref()
+                && find_latest_event_record(&snap, "problem_assessment", |a| {
+                    a.get("statement_id").and_then(Value::as_str) == Some(sid)
+                })
+                .and_then(|(_, a)| {
+                    a.pointer("/grades/formulation_value")
+                        .and_then(Value::as_u64)
+                })
+                .is_some_and(|v| v < 2)
+            {
+                obs.push(json!({"code": "problem_formulation_value_below_release_threshold"}));
+            }
+            for rid in &active_result_ids {
+                if snap
+                    .get_record("value_review", rid)
+                    .and_then(|rv| rv.pointer("/grades/formulation_value"))
+                    .and_then(Value::as_u64)
+                    .is_some_and(|v| v < 2)
+                {
+                    obs.push(json!({
+                        "code": "problem_formulation_value_below_release_threshold",
+                        "review_id": rid,
+                    }));
                 }
             }
         }
@@ -5603,12 +6334,43 @@ pub fn record_problem_post_fact(
     } else {
         return Err(CoreError::Validation("missing 'source'".into()));
     }
-    ResearchStore::open(workspace, false)?.mutate(
+    if let Some(effect_val) = obj.get("effect").filter(|v| !v.is_null()) {
+        let effect = effect_val
+            .as_str()
+            .ok_or_else(|| CoreError::Validation("field 'effect' must be a string".into()))?;
+        if !POST_FACT_EFFECTS.contains(&effect) {
+            return Err(CoreError::Validation(format!(
+                "invalid effect '{effect}' (expected one of: {})",
+                POST_FACT_EFFECTS.join(", ")
+            )));
+        }
+    }
+    let confirmed = match obj.get("confirmed").filter(|v| !v.is_null()) {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| CoreError::Validation("field 'confirmed' must be a boolean".into()))?,
+    };
+    let has_valid_effect = obj
+        .get("effect")
+        .and_then(Value::as_str)
+        .is_some_and(|e| POST_FACT_EFFECTS.contains(&e));
+    let store = ResearchStore::open(workspace, false)?;
+    let pre_snap = store.load_snapshot()?;
+    let _ = validate_correction_confirmation_ref(&pre_snap, obj, confirmed)?;
+    store.mutate(
         "problem.post_fact",
         payload.clone(),
         expected_revision,
         request_id,
         |tx| {
+            let meta = tx.get_record("problem_meta", "workspace");
+            if meta.is_some_and(is_meta_problem_review_v8) && !has_valid_effect {
+                return Err(CoreError::Validation(format!(
+                    "problem_v8_post_fact_effect_required: field 'effect' is required under {PROBLEM_REVIEW_PROTOCOL_V8} (expected one of: {})",
+                    POST_FACT_EFFECTS.join(", ")
+                )));
+            }
             if tx.get_record("problem_post", &post_id).is_none() {
                 return Err(CoreError::Validation(format!(
                     "unknown problem_post '{post_id}'"
@@ -5632,7 +6394,8 @@ pub fn record_problem_report(
 
     let store = ResearchStore::open(workspace, false)?;
     let snap = store.load_snapshot()?;
-    let _ = require_problem_meta(&snap)?;
+    let meta = require_problem_meta(&snap)?;
+    let is_v8 = is_meta_problem_review_v8(meta);
 
     let latest_form_disp: BTreeMap<String, String> =
         collect_latest_form_outcomes(&snap.list_kind("form_outcome"), &snap.events)
@@ -5660,7 +6423,7 @@ pub fn record_problem_report(
     let has_unassessed_post = posts
         .values()
         .any(|p| p.get("gate").and_then(Value::as_str) == Some("bypassed"));
-    let outcome = if !has_forms {
+    let default_outcome = if !has_forms {
         "No statement was formed"
     } else if posts.is_empty() {
         "Statements were formed and none was posted"
@@ -5669,13 +6432,86 @@ pub fn record_problem_report(
     } else {
         "Only ordinary problems were posted"
     };
-    let rec = json!({
+    let mut rec = json!({
         "id": id,
         "reopen_when": reopen_when,
-        "outcome": outcome,
+        "outcome": default_outcome,
         "form_count": latest_form_disp.len(),
         "post_count": posts.len(),
     });
+    if let Some(lid) = validate_optional_lineage_ref(&snap, obj, "lineage_id")?
+        && let Some(map) = rec.as_object_mut()
+    {
+        map.insert("lineage_id".into(), Value::String(lid));
+    }
+    if let Some(term_raw) = obj.get("terminal_outcome").filter(|v| !v.is_null()) {
+        if !is_v8 {
+            return Err(CoreError::Validation(format!(
+                "terminal_outcome is only supported under {PROBLEM_REVIEW_PROTOCOL_V8}"
+            )));
+        }
+        let term = term_raw.as_str().ok_or_else(|| {
+            CoreError::Validation("field 'terminal_outcome' must be a string".into())
+        })?;
+        if term != TERMINAL_OUTCOME_CLOSED_NO_OPEN_PROBLEM {
+            return Err(CoreError::Validation(format!(
+                "invalid terminal_outcome '{term}' (expected '{TERMINAL_OUTCOME_CLOSED_NO_OPEN_PROBLEM}')"
+            )));
+        }
+        let term_reason = require_enum(obj, "termination_reason", TERMINATION_REASONS)?;
+        let inv_gain_summary = require_str(obj, "investigation_gain_summary")?;
+        let lineage_ids = match obj.get("lineage_ids") {
+            Some(Value::Array(arr)) => {
+                let mut ids = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let lid = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "lineage_ids[{idx}] must be a non-empty string"
+                            ))
+                        })?;
+                    if snap.get_record("problem_lineage", lid).is_none() {
+                        return Err(CoreError::Validation(format!(
+                            "problem_v8_lineage_missing: unknown problem_lineage '{lid}'"
+                        )));
+                    }
+                    ids.push(lid.to_string());
+                }
+                ids
+            }
+            _ => {
+                return Err(CoreError::Validation(
+                    "closed_without_open_problem report requires 'lineage_ids' array".into(),
+                ));
+            }
+        };
+        let exp_summary = obj.get("expenditure_summary").filter(|v| match v {
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Object(m) => !m.is_empty(),
+            _ => false,
+        }).ok_or_else(|| {
+            CoreError::Validation(
+                "closed_without_open_problem report requires non-empty 'expenditure_summary' (string or object)".into(),
+            )
+        })?;
+        if let Some(map) = rec.as_object_mut() {
+            map.insert("outcome".into(), Value::String(term.to_string()));
+            map.insert("terminal_outcome".into(), Value::String(term.to_string()));
+            map.insert(
+                "termination_reason".into(),
+                Value::String(term_reason.to_string()),
+            );
+            map.insert(
+                "investigation_gain_summary".into(),
+                Value::String(inv_gain_summary.to_string()),
+            );
+            map.insert("lineage_ids".into(), json!(lineage_ids));
+            map.insert("expenditure_summary".into(), exp_summary.clone());
+        }
+    }
     store.mutate(
         "problem.report",
         payload,
@@ -5874,10 +6710,11 @@ fn collect_workspace_author_lineage(snap: &StoreSnapshot) -> Vec<ModelLineage> {
 
 fn compute_problem_panel_independence(
     snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
     force_bypassed: bool,
 ) -> PanelIndependence {
     let vrs = snap.list_kind("value_review");
-    let active_results = select_active_stage_reviews(snap, &vrs, "result", 2);
+    let active_results = select_stage_reviews_for_workspace(snap, artifacts, &vrs, "result", 2);
     let active_result_ids = collect_stage_review_ids(&active_results);
     let snap_src = RecordSource::Snapshot(snap);
     let is_actor_isolated = active_results.len() >= 2
@@ -5956,7 +6793,7 @@ impl V7AuxiliaryStatus {
     }
 }
 
-fn find_active_problem_value(snap: &StoreSnapshot) -> Option<&Value> {
+pub(crate) fn find_active_problem_value(snap: &StoreSnapshot) -> Option<&Value> {
     let stmt = find_current_statement(snap)?;
     let stmt_id = stmt.get("id").and_then(Value::as_str)?;
     snap.events
@@ -5983,10 +6820,10 @@ fn inspect_workspace_v7_auxiliary_status(
     artifacts: Option<&ArtifactStore>,
     verifier_dir_opt: Option<&Path>,
 ) -> V7AuxiliaryStatus {
-    let is_v7 = snap
+    let has_v7_contracts = snap
         .get_record("problem_meta", "workspace")
-        .is_some_and(is_meta_problem_review_v7);
-    if !is_v7 {
+        .is_some_and(has_meta_v7_contracts);
+    if !has_v7_contracts {
         return V7AuxiliaryStatus {
             has_unsurvived_strong_local: false,
             has_session_only_strong_local: false,
@@ -6160,9 +6997,12 @@ pub(crate) fn collect_verified_live_model_families(snap: &StoreSnapshot) -> BTre
     families
 }
 
-fn collect_active_result_reviewer_families(snap: &StoreSnapshot) -> BTreeSet<String> {
+fn collect_active_result_reviewer_families(
+    snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+) -> BTreeSet<String> {
     let vrs = snap.list_kind("value_review");
-    let active_results = select_active_stage_reviews(snap, &vrs, "result", 2);
+    let active_results = select_stage_reviews_for_workspace(snap, artifacts, &vrs, "result", 2);
     let mut families = BTreeSet::new();
     for (_, rv) in active_results {
         let att_route_id = rv
@@ -6192,6 +7032,7 @@ fn collect_active_result_reviewer_families(snap: &StoreSnapshot) -> BTreeSet<Str
 
 fn validate_v7_degraded_post_decision(
     snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
     decision_obj: &Map<String, Value>,
     verified_families: &BTreeSet<String>,
 ) -> CoreResult<()> {
@@ -6214,7 +7055,7 @@ fn validate_v7_degraded_post_decision(
         let probe_ids =
             parse_unique_non_empty_string_array(raw_failed, "failed_probe_ids", Some(ERR_PREFIX))?;
         if !probe_ids.is_empty() {
-            let reviewer_families = collect_active_result_reviewer_families(snap);
+            let reviewer_families = collect_active_result_reviewer_families(snap, artifacts);
             let latest_probe_ids = collect_latest_route_probe_ids(snap);
             let probes = snap.records.get("review_route_probe");
             let mut failed_probe_families = BTreeSet::new();
@@ -6332,6 +7173,7 @@ fn validate_v7_degraded_post_decision(
 
 fn is_v7_cross_family_review_missing(
     snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
     panel: PanelIndependence,
     active_post_decision: Option<&Map<String, Value>>,
 ) -> bool {
@@ -6342,7 +7184,7 @@ fn is_v7_cross_family_review_missing(
     match panel.standing {
         IndependenceStanding::CrossFamilyAttested => false,
         IndependenceStanding::SingleFamilyDegraded => active_post_decision.is_none_or(|dec| {
-            validate_v7_degraded_post_decision(snap, dec, &verified_families).is_err()
+            validate_v7_degraded_post_decision(snap, artifacts, dec, &verified_families).is_err()
         }),
         IndependenceStanding::Bypassed
         | IndependenceStanding::UnknownIsolation
@@ -6357,17 +7199,21 @@ fn build_problem_post_readiness(
     aux_status: &V7AuxiliaryStatus,
     beta_deferral: Option<Vec<Value>>,
 ) -> Value {
-    let is_v7 = snap
-        .get_record("problem_meta", "workspace")
-        .is_some_and(is_meta_problem_review_v7);
+    let meta = snap.get_record("problem_meta", "workspace");
+    let has_v7_contracts = meta.is_some_and(has_meta_v7_contracts);
+    let is_v8 = meta.is_some_and(is_meta_problem_review_v8);
     let (mut min_obs, has_slate, has_stmt, attempt_ok, mut open_ok) =
         evaluate_minimum_obligations(snap, artifacts, verifier_dir_opt);
+    let min_obs_excluding_beta = min_obs.is_empty();
     let is_beta_deferred = beta_deferral.is_some();
     if let Some(beta_items) = beta_deferral {
         append_beta_venue_recheck_obligation(&mut min_obs, beta_items);
         open_ok = false;
     }
-    let mut rev_obs = evaluate_problem_reviews(snap);
+    let eval = evaluate_problem_reviews_detailed(snap, artifacts);
+    let mut rev_obs = eval.obligations;
+    let active_result_ids = eval.active_result_ids;
+    let unresolved_objections = eval.unresolved_objections;
 
     let latest_post_decision = snap
         .events
@@ -6381,25 +7227,51 @@ fn build_problem_post_readiness(
     let active_post_decision = latest_post_decision
         .filter(|_| decided_post)
         .and_then(Value::as_object);
-    let panel = compute_problem_panel_independence(snap, false);
+    let panel = compute_problem_panel_independence(snap, artifacts, false);
 
-    if is_v7 {
+    if has_v7_contracts {
         let verified_family_count = collect_verified_live_model_families(snap).len();
         append_v7_auxiliary_obligations(&mut rev_obs, aux_status, verified_family_count);
-        if is_v7_cross_family_review_missing(snap, panel, active_post_decision) {
+        if is_v7_cross_family_review_missing(snap, artifacts, panel, active_post_decision) {
             rev_obs.push(json!({"code": "problem_cross_family_review_required"}));
         }
     }
-
-    let min_empty = min_obs.is_empty();
-    let rev_empty = rev_obs.is_empty();
 
     let authoritative_post = has_stmt
         .then(|| find_authoritative_problem_post(snap))
         .flatten();
     let already_posted = authoritative_post.is_some();
+    let active_post_id = authoritative_post
+        .and_then(|p| p.get("id").or_else(|| p.get("problem_id")))
+        .and_then(Value::as_str);
+    let curr_stmt_id = find_current_statement(snap)
+        .and_then(|s| s.get("id").and_then(Value::as_str).map(str::to_string));
+    let correction_standing =
+        compute_correction_standing(snap, active_post_id, curr_stmt_id.as_deref());
+    let active_closed_report = is_v8.then(|| find_active_closed_report(snap)).flatten();
+
+    let min_empty = min_obs.is_empty();
+    let rev_empty = rev_obs.is_empty();
 
     min_obs.extend(rev_obs);
+    if is_v8 && correction_standing.status != CorrectionStandingStatus::Clean {
+        min_obs.push(json!({
+            "code": "problem_correction_standing_blocked",
+            "status": correction_standing.status.as_str(),
+            "active_fact_ids": correction_standing.active_fact_ids,
+        }));
+    }
+    if active_closed_report.is_some() && !already_posted {
+        min_obs.push(json!({"code": "problem_closed_without_open_problem"}));
+    }
+    if is_v8
+        && matches!(
+            resolve_active_lineage_current_standing(snap),
+            Some(OriginStanding::ExploratoryNovelConcept)
+        )
+    {
+        min_obs.push(json!({"code": "problem_exploratory_cannot_post"}));
+    }
     if !decided_post {
         min_obs.push(json!({"code": "problem_decision_missing"}));
     }
@@ -6410,6 +7282,8 @@ fn build_problem_post_readiness(
 
     let milestone = if already_posted {
         "post"
+    } else if active_closed_report.is_some() {
+        "closed"
     } else if min_empty && rev_empty && decided_post {
         "value"
     } else if has_stmt && attempt_ok && open_ok {
@@ -6425,7 +7299,13 @@ fn build_problem_post_readiness(
     };
 
     let post_summary = authoritative_post.map(summarize_problem_post);
-    let terminal = already_posted.then_some("problem_already_posted");
+    let terminal = if already_posted {
+        Some("problem_already_posted")
+    } else if active_closed_report.is_some() {
+        Some(TERMINAL_OUTCOME_CLOSED_NO_OPEN_PROBLEM)
+    } else {
+        None
+    };
     let chains = project_review_chains(snap, authoritative_post);
     let source_kind = resolve_selected_candidate_source_kind(snap);
 
@@ -6442,6 +7322,7 @@ fn build_problem_post_readiness(
         "obligations": obligations,
         "revision": snap.revision,
     });
+    let snapshot_for_proj = is_v8.then(|| readiness.clone());
     if let Some(readiness_obj) = readiness.as_object_mut() {
         if let Some(standing_label) = aux_status.standing_label() {
             readiness_obj.insert(
@@ -6452,8 +7333,109 @@ fn build_problem_post_readiness(
         if is_beta_deferred {
             readiness_obj.insert("beta_venue_deferred".into(), Value::Bool(true));
         }
+        if is_v8 {
+            if let Ok(cs_val) = serde_json::to_value(&correction_standing) {
+                readiness_obj.insert("correction_standing".into(), cs_val);
+            }
+            let vrs = snap.list_kind("value_review");
+            let active_results_vec =
+                select_stage_reviews_for_workspace(snap, artifacts, &vrs, "result", 2);
+            let openness_standing =
+                derive_openness_standing(snap, is_beta_deferred, &correction_standing);
+            let posted_statement_id = authoritative_post
+                .and_then(|p| p.get("statement_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let proto = extract_review_protocol(meta.unwrap_or(&Value::Null))
+                .unwrap_or(PROBLEM_REVIEW_PROTOCOL_V8);
+            if let Some(ref snap_readiness) = snapshot_for_proj
+                && let Ok(proj) = build_admission_projection_value(AdmissionProjectionInput {
+                    snap,
+                    readiness: snap_readiness,
+                    review_protocol: proto,
+                    active_result_ids: &active_result_ids,
+                    active_result_reviews: &active_results_vec,
+                    unresolved_objections,
+                    openness_standing,
+                    correction_standing,
+                    min_obs_excluding_beta,
+                    rev_obs_empty: rev_empty,
+                    active_closed_report,
+                    post_id: active_post_id.map(str::to_string),
+                    posted_statement_id,
+                    auxiliary_claim_standing: aux_status.standing_label().map(str::to_string),
+                })
+            {
+                readiness_obj.insert("admission_projection".into(), proj);
+            }
+        }
     }
     readiness
+}
+
+pub(crate) fn compute_problem_admission_projection_from_snapshot(
+    snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+    verifier_dir_opt: Option<&Path>,
+) -> CoreResult<Value> {
+    let meta = require_problem_meta(snap)?;
+    let proto = extract_review_protocol(meta).unwrap_or(PROBLEM_REVIEW_PROTOCOL_V8);
+    let aux_status = inspect_workspace_v7_auxiliary_status(snap, artifacts, verifier_dir_opt);
+    let (is_beta_deferred, beta_items) = match artifacts {
+        Some(art) => is_latest_openness_beta_venue_deferred(snap, art)?,
+        None => (false, Vec::new()),
+    };
+    let readiness = build_problem_post_readiness(
+        snap,
+        artifacts,
+        verifier_dir_opt,
+        &aux_status,
+        is_beta_deferred.then_some(beta_items),
+    );
+    if let Some(existing) = readiness.get("admission_projection") {
+        return Ok(existing.clone());
+    }
+    let (min_obs, _, has_stmt, _, _) =
+        evaluate_minimum_obligations(snap, artifacts, verifier_dir_opt);
+    let eval = evaluate_problem_reviews_detailed(snap, artifacts);
+    let rev_obs = eval.obligations;
+    let active_result_ids = eval.active_result_ids;
+    let unresolved_objections = eval.unresolved_objections;
+    let authoritative_post = has_stmt
+        .then(|| find_authoritative_problem_post(snap))
+        .flatten();
+    let active_post_id = authoritative_post
+        .and_then(|p| p.get("id").or_else(|| p.get("problem_id")))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let posted_statement_id = authoritative_post
+        .and_then(|p| p.get("statement_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let curr_stmt_id = find_current_statement(snap)
+        .and_then(|s| s.get("id").and_then(Value::as_str).map(str::to_string));
+    let correction_standing =
+        compute_correction_standing(snap, active_post_id.as_deref(), curr_stmt_id.as_deref());
+    let openness_standing = derive_openness_standing(snap, is_beta_deferred, &correction_standing);
+    let vrs = snap.list_kind("value_review");
+    let active_results_vec = select_stage_reviews_for_workspace(snap, artifacts, &vrs, "result", 2);
+    let active_closed_report = find_active_closed_report(snap);
+    build_admission_projection_value(AdmissionProjectionInput {
+        snap,
+        readiness: &readiness,
+        review_protocol: proto,
+        active_result_ids: &active_result_ids,
+        active_result_reviews: &active_results_vec,
+        unresolved_objections,
+        openness_standing,
+        correction_standing,
+        min_obs_excluding_beta: min_obs.is_empty(),
+        rev_obs_empty: rev_obs.is_empty(),
+        active_closed_report,
+        post_id: active_post_id,
+        posted_statement_id,
+        auxiliary_claim_standing: aux_status.standing_label().map(str::to_string),
+    })
 }
 
 fn compute_problem_post_readiness_with_artifacts(
@@ -6773,10 +7755,8 @@ fn resolve_export_citation_bindings_prioritized(
             (false, None)
         };
 
-        let matching_citation_meta = snap
-            .list_kind("problem_citation_metadata")
-            .into_values()
-            .rfind(|meta| {
+        let matching_citation_meta =
+            find_latest_event_record(snap, "problem_citation_metadata", |meta| {
                 meta.get("verification_status").and_then(Value::as_str)
                     == Some("verified_by_record")
                     && ["work_id", "version_id"].iter().any(|field| {
@@ -6786,7 +7766,8 @@ fn resolve_export_citation_bindings_prioritized(
                                 || val.eq_ignore_ascii_case(&version_id)
                         })
                     })
-            });
+            })
+            .map(|(_, meta)| meta);
         if let Some(meta) = matching_citation_meta {
             if let Some(override_title) = meta
                 .get("title")
@@ -7392,16 +8373,14 @@ fn extract_export_binding_year(snap: &StoreSnapshot, identifier: &str) -> Option
             return Some(s.to_string());
         }
     }
-    let meta_match = snap
-        .list_kind("problem_citation_metadata")
-        .into_values()
-        .rfind(|m| {
-            ["work_id", "version_id"].iter().any(|field| {
-                m.get(*field).and_then(Value::as_str).is_some_and(|vid| {
-                    vid.eq_ignore_ascii_case(identifier) || vid.eq_ignore_ascii_case(&canonical_key)
-                })
+    let meta_match = find_latest_event_record(snap, "problem_citation_metadata", |m| {
+        ["work_id", "version_id"].iter().any(|field| {
+            m.get(*field).and_then(Value::as_str).is_some_and(|vid| {
+                vid.eq_ignore_ascii_case(identifier) || vid.eq_ignore_ascii_case(&canonical_key)
             })
-        });
+        })
+    })
+    .map(|(_, m)| m);
     meta_match.and_then(|m| {
         m.get("year").and_then(|y| {
             y.as_str()
@@ -7438,6 +8417,15 @@ fn format_post_ready_locator(binding: &Value) -> Option<String> {
             "pubmed" => {
                 if !bare_id.is_empty()
                     && bare_id.bytes().all(|b| b.is_ascii_digit())
+                    && let Some(abs_url) = format_persistent_abs_url(spec, bare_id)
+                {
+                    abs_url
+                } else {
+                    return None;
+                }
+            }
+            "iacr" => {
+                if is_valid_iacr_bare_id(bare_id)
                     && let Some(abs_url) = format_persistent_abs_url(spec, bare_id)
                 {
                     abs_url
@@ -7995,9 +8983,9 @@ pub fn export_problem_bundle_with_kind(
     let store = ResearchStore::open(workspace, false)?;
     let artifacts = store.build_artifact_store();
     let snap = store.load_snapshot()?;
-    let is_v7 = snap
+    let has_v7_contracts = snap
         .get_record("problem_meta", "workspace")
-        .is_some_and(is_meta_problem_review_v7);
+        .is_some_and(has_meta_v7_contracts);
     let stmt = find_current_statement(&snap)
         .ok_or_else(|| CoreError::Validation("problem_statement_missing".into()))?;
     let aux_status = inspect_workspace_v7_auxiliary_status(&snap, Some(&artifacts), None);
@@ -8016,7 +9004,7 @@ pub fn export_problem_bundle_with_kind(
         )));
     }
     let is_override_export = export_kind == "problem-override";
-    let panel = compute_problem_panel_independence(&snap, is_override_export);
+    let panel = compute_problem_panel_independence(&snap, Some(&artifacts), is_override_export);
     if is_override_export && let Some(readiness_obj) = readiness.as_object_mut() {
         readiness_obj.insert(
             "independence_standing".into(),
@@ -8027,7 +9015,7 @@ pub fn export_problem_bundle_with_kind(
             Value::Bool(panel.is_author_family_disjoint),
         );
     }
-    let value_rec = if is_v7 {
+    let value_rec = if has_v7_contracts {
         find_active_problem_value(&snap).cloned()
     } else {
         snap.find_latest_record("problem_value").cloned()
@@ -8078,7 +9066,7 @@ pub fn export_problem_bundle_with_kind(
             }
         }
     }
-    let classical_contrast_manifest = if is_v7
+    let classical_contrast_manifest = if has_v7_contracts
         && let Some(rendered) = value_rec
             .as_ref()
             .and_then(|val| val.get("classical_contrast"))
@@ -8097,7 +9085,7 @@ pub fn export_problem_bundle_with_kind(
     } else {
         None
     };
-    if is_v7 && !is_override_export && classical_contrast_manifest.is_none() {
+    if has_v7_contracts && !is_override_export && classical_contrast_manifest.is_none() {
         return Err(CoreError::Validation(
             "problem_v7_field_missing: exported v7 problem_value is missing classical_contrast.rendered_sentence"
                 .into(),
@@ -8131,7 +9119,7 @@ pub fn export_problem_bundle_with_kind(
         files_map.insert(fname.clone(), json!(compute_sha256_hex(bytes)));
     }
 
-    let forming_digests: Vec<String> = if is_v7 {
+    let forming_digests: Vec<String> = if has_v7_contracts {
         match value_rec
             .as_ref()
             .and_then(Value::as_object)
@@ -8180,7 +9168,7 @@ pub fn export_problem_bundle_with_kind(
         "is_author_family_disjoint".into(),
         Value::Bool(panel.is_author_family_disjoint),
     );
-    if is_v7 {
+    if has_v7_contracts {
         if is_override_export {
             manifest_obj.insert("gate".into(), Value::String("bypassed".into()));
         }
@@ -8200,7 +9188,7 @@ pub fn export_problem_bundle_with_kind(
     if let Some(contrast_meta) = classical_contrast_manifest {
         manifest_obj.insert("classical_contrast".into(), contrast_meta);
     }
-    if is_v7 || !forming_digests.is_empty() {
+    if has_v7_contracts || !forming_digests.is_empty() {
         manifest_obj.insert(
             "forming_evidence".into(),
             json!({ "digests": forming_digests }),
@@ -8473,6 +9461,7 @@ fn has_persistent_scholarly_work_id(raw: &str) -> bool {
         "doi" | "crossref" | "datacite" => is_valid_doi_suffix(bare_id),
         "arxiv" => is_valid_arxiv_suffix(bare_id),
         "pubmed" => !bare_id.is_empty() && bare_id.bytes().all(|b| b.is_ascii_digit()),
+        "iacr" => is_valid_iacr_bare_id(bare_id),
         _ => {
             is_valid_persistent_bare_id(bare_id)
                 && format_persistent_abs_url(spec, bare_id).is_some()
@@ -9245,6 +10234,158 @@ mod tests {
             checked["citations"][2]["reason"],
             json!("missing_persistent_identifier")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn v8_slate_subject_digests_and_degraded_result_families_require_artifacts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let ws = dir.path();
+        let store = ResearchStore::open(ws, true)?;
+        let artifacts = store.build_artifact_store();
+        let mut rev = 0;
+        let rcpt = init_problem_workspace(
+            ws,
+            json!({
+                "slug": "unit-v8-maj1",
+                "area": "math.CO",
+                "field": "Extremal bounds",
+                "authors": ["author-1"],
+            }),
+            rev,
+            "init",
+        )?;
+        rev = rcpt["revision"].as_u64().ok_or("rev")?;
+        let lin_rcpt = record_problem_lineage(
+            ws,
+            json!({
+                "id": "lin-1",
+                "origin_standing": "established_ground",
+                "current_standing": "established_ground",
+                "origin_order": "motivation_precedes_formulation",
+                "parents": [],
+                "transition_kind": "initial",
+                "self_generated_ancestry": true
+            }),
+            rev,
+            "lin-1",
+        )?;
+        rev = lin_rcpt["revision"].as_u64().ok_or("rev")?;
+        let lin_digest = lin_rcpt["result"]["lineage_digest"]
+            .as_str()
+            .ok_or("lin_digest")?
+            .to_string();
+        let stmt_rcpt = record_problem_statement(
+            ws,
+            json!({
+                "id": "stmt-1",
+                "title": "Unit extremal bound statement",
+                "area": "math.CO",
+                "statement": "For every integer n >= 1, determine the exact maximum value of B(n) over all admissible sequences.",
+                "resolution_criteria": "Provide a complete proof establishing the exact maximum value of B(n) for every integer n >= 1, or exhibit a counterexample.",
+                "lineage_id": "lin-1"
+            }),
+            rev,
+            "stmt-1",
+        )?;
+        rev = stmt_rcpt["revision"].as_u64().ok_or("rev")?;
+
+        let snap_before = store.load_snapshot()?;
+        let cand_dig = compute_candidate_set_digest(&find_current_candidates(&snap_before))?;
+        let carry_dig =
+            compute_carry_set_digest(&snap_before.list_kind("problem_objection_carry"))?;
+        let res_digests = compute_v8_subject_digests_from_snapshot(&snap_before)?;
+        let matching_slate_pkt = artifacts.put_bytes(
+            serde_json::to_vec(&json!({
+                "subject_digests": compute_v8_slate_subject_digests(&cand_dig, &carry_dig, Some(&lin_digest))
+            }))?
+            .as_slice(),
+            "application/json",
+        )?;
+        let stale_slate_pkt = artifacts.put_bytes(
+            serde_json::to_vec(&json!({
+                "subject_digests": compute_v8_slate_subject_digests(&cand_dig, &carry_dig, Some("deadbeef"))
+            }))?
+            .as_slice(),
+            "application/json",
+        )?;
+        let matching_res_pkt = artifacts.put_bytes(
+            serde_json::to_vec(&json!({ "subject_digests": res_digests }))?.as_slice(),
+            "application/json",
+        )?;
+
+        store.mutate("seed.v8.maj1", json!({}), rev, "seed", |tx| {
+            tx.put_record(
+                "review_route",
+                "route-openai",
+                json!({
+                    "id": "route-openai",
+                    "adapter": "openai_responses_v1",
+                    "model": "gpt-5",
+                    "endpoint": "https://api.openai.com/v1/responses",
+                    "route_digest": "1111111111111111111111111111111111111111111111111111111111111111"
+                }),
+            )?;
+            tx.put_record(
+                "review_assignment",
+                "asg-slate-ok",
+                json!({ "id": "asg-slate-ok", "slot_id": "s1", "role": "slate", "packet": matching_slate_pkt }),
+            )?;
+            tx.put_record(
+                "review_assignment",
+                "asg-slate-stale",
+                json!({ "id": "asg-slate-stale", "slot_id": "s2", "role": "slate", "packet": stale_slate_pkt }),
+            )?;
+            tx.put_record(
+                "review_assignment",
+                "asg-res-ok",
+                json!({ "id": "asg-res-ok", "slot_id": "r1", "role": "result", "route_id": "route-openai", "packet": matching_res_pkt }),
+            )?;
+            tx.put_record(
+                "value_review",
+                "vr-slate-ok",
+                json!({ "id": "vr-slate-ok", "stage": "slate", "assignment_id": "asg-slate-ok" }),
+            )?;
+            tx.put_record(
+                "value_review",
+                "vr-slate-stale",
+                json!({ "id": "vr-slate-stale", "stage": "slate", "assignment_id": "asg-slate-stale" }),
+            )?;
+            tx.put_record(
+                "value_review",
+                "vr-res-ok",
+                json!({ "id": "vr-res-ok", "stage": "result", "assignment_id": "asg-res-ok" }),
+            )?;
+            tx.put_record(
+                "problem_citation_metadata",
+                "z-meta-first",
+                json!({ "id": "z-meta-first", "work_id": "arxiv:2501.00001v1", "title": "First" }),
+            )?;
+            tx.put_record(
+                "problem_citation_metadata",
+                "a-meta-second",
+                json!({ "id": "a-meta-second", "work_id": "arxiv:2501.00001v1", "title": "Second" }),
+            )?;
+            Ok(json!({}))
+        })?;
+
+        let snap = store.load_snapshot()?;
+        let vrs = snap.list_kind("value_review");
+        let active_slates =
+            select_active_v8_stage_reviews(&snap, Some(&artifacts), &vrs, "slate", 2);
+        assert_eq!(active_slates.len(), 1);
+        assert_eq!(active_slates[0].0, "vr-slate-ok");
+
+        assert!(collect_active_result_reviewer_families(&snap, None).is_empty());
+        let fams = collect_active_result_reviewer_families(&snap, Some(&artifacts));
+        assert_eq!(fams, BTreeSet::from([String::from("openai")]));
+
+        let latest_meta = find_latest_event_record(&snap, "problem_citation_metadata", |m| {
+            m.get("work_id").and_then(Value::as_str) == Some("arxiv:2501.00001v1")
+        })
+        .ok_or("missing latest meta")?;
+        assert_eq!(latest_meta.0, "a-meta-second");
         Ok(())
     }
 }

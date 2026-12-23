@@ -5,7 +5,7 @@
       {
         "hooks": [
           {
-            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"PostToolUse\",\"exit_code\":1,\"host\":\"codex\",\"rule\":null,\"target\":\"check-references-edit\",\"version\":\"0.95.3\"}' >&2; exit 1; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex post-tool-use check-references-edit",
+            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"PostToolUse\",\"exit_code\":1,\"host\":\"codex\",\"rule\":null,\"target\":\"check-references-edit\",\"version\":\"0.96.0\"}' >&2; exit 1; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex post-tool-use check-references-edit",
             "timeout": 15,
             "type": "command"
           }
@@ -15,7 +15,7 @@
       {
         "hooks": [
           {
-            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"PostToolUse\",\"exit_code\":1,\"host\":\"codex\",\"rule\":null,\"target\":\"record-paper-authorship\",\"version\":\"0.95.3\"}' >&2; exit 1; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex post-tool-use record-paper-authorship",
+            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"PostToolUse\",\"exit_code\":1,\"host\":\"codex\",\"rule\":null,\"target\":\"record-paper-authorship\",\"version\":\"0.96.0\"}' >&2; exit 1; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex post-tool-use record-paper-authorship",
             "timeout": 15,
             "type": "command"
           }
@@ -25,7 +25,7 @@
       {
         "hooks": [
           {
-            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"PostToolUse\",\"exit_code\":1,\"host\":\"codex\",\"rule\":null,\"target\":\"record-attack-activity\",\"version\":\"0.95.3\"}' >&2; exit 1; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex post-tool-use record-attack-activity",
+            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"PostToolUse\",\"exit_code\":1,\"host\":\"codex\",\"rule\":null,\"target\":\"record-attack-activity\",\"version\":\"0.96.0\"}' >&2; exit 1; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex post-tool-use record-attack-activity",
             "timeout": 15,
             "type": "command"
           }
@@ -37,7 +37,7 @@
       {
         "hooks": [
           {
-            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"PreToolUse\",\"exit_code\":2,\"host\":\"codex\",\"rule\":null,\"target\":\"guard-attack-files\",\"version\":\"0.95.3\"}' >&2; exit 2; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex pre-tool-use guard-attack-files",
+            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"PreToolUse\",\"exit_code\":2,\"host\":\"codex\",\"rule\":null,\"target\":\"guard-attack-files\",\"version\":\"0.96.0\"}' >&2; exit 2; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex pre-tool-use guard-attack-files",
             "timeout": 30,
             "type": "command"
           }
@@ -47,12 +47,12 @@
       {
         "hooks": [
           {
-            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"PreToolUse\",\"exit_code\":2,\"host\":\"codex\",\"rule\":null,\"target\":\"guard-experiment-exec\",\"version\":\"0.95.3\"}' >&2; exit 2; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex pre-tool-use guard-experiment-exec",
+            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"PreToolUse\",\"exit_code\":2,\"host\":\"codex\",\"rule\":null,\"target\":\"guard-experiment-exec\",\"version\":\"0.96.0\"}' >&2; exit 2; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex pre-tool-use guard-experiment-exec",
             "timeout": 15,
             "type": "command"
           },
           {
-            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"PreToolUse\",\"exit_code\":2,\"host\":\"codex\",\"rule\":null,\"target\":\"enforce-decision-log\",\"version\":\"0.95.3\"}' >&2; exit 2; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex pre-tool-use enforce-decision-log",
+            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"PreToolUse\",\"exit_code\":2,\"host\":\"codex\",\"rule\":null,\"target\":\"enforce-decision-log\",\"version\":\"0.96.0\"}' >&2; exit 2; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex pre-tool-use enforce-decision-log",
             "timeout": 15,
             "type": "command"
           }
@@ -62,7 +62,7 @@
       {
         "hooks": [
           {
-            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"PreToolUse\",\"exit_code\":2,\"host\":\"codex\",\"rule\":null,\"target\":\"enforce-unit-flow\",\"version\":\"0.95.3\"}' >&2; exit 2; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex pre-tool-use enforce-unit-flow",
+            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"PreToolUse\",\"exit_code\":2,\"host\":\"codex\",\"rule\":null,\"target\":\"enforce-unit-flow\",\"version\":\"0.96.0\"}' >&2; exit 2; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex pre-tool-use enforce-unit-flow",
             "timeout": 15,
             "type": "command"
           }
@@ -74,12 +74,12 @@
       {
         "hooks": [
           {
-            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"SessionStart\",\"exit_code\":1,\"host\":\"codex\",\"rule\":null,\"target\":\"session-start\",\"version\":\"0.95.3\"}' >&2; exit 1; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex session-start session-start",
+            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"SessionStart\",\"exit_code\":1,\"host\":\"codex\",\"rule\":null,\"target\":\"session-start\",\"version\":\"0.96.0\"}' >&2; exit 1; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex session-start session-start",
             "timeout": 10,
             "type": "command"
           },
           {
-            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"SessionStart\",\"exit_code\":1,\"host\":\"codex\",\"rule\":null,\"target\":\"resume-attack\",\"version\":\"0.95.3\"}' >&2; exit 1; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex session-start resume-attack",
+            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"SessionStart\",\"exit_code\":1,\"host\":\"codex\",\"rule\":null,\"target\":\"resume-attack\",\"version\":\"0.96.0\"}' >&2; exit 1; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex session-start resume-attack",
             "timeout": 30,
             "type": "command"
           }
@@ -90,12 +90,12 @@
       {
         "hooks": [
           {
-            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"Stop\",\"exit_code\":0,\"host\":\"codex\",\"rule\":null,\"target\":\"continue-autopilot\",\"version\":\"0.95.3\"}' >&2; exit 0; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex stop continue-autopilot",
+            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"Stop\",\"exit_code\":0,\"host\":\"codex\",\"rule\":null,\"target\":\"continue-autopilot\",\"version\":\"0.96.0\"}' >&2; exit 0; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex stop continue-autopilot",
             "timeout": 30,
             "type": "command"
           },
           {
-            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"Stop\",\"exit_code\":0,\"host\":\"codex\",\"rule\":null,\"target\":\"continue-attack\",\"version\":\"0.95.3\"}' >&2; exit 0; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex stop continue-attack",
+            "command": "[ -x \"${PLUGIN_ROOT}/bin/exactory-hook\" ] || { printf '%s\\n' '{\"classification\":\"resolution_error\",\"code\":\"missing_hook_wrapper\",\"component\":\"exactory-hook\",\"cwd_id\":\"cdb4ee2aea69cc6a83331bbe\",\"event\":\"Stop\",\"exit_code\":0,\"host\":\"codex\",\"rule\":null,\"target\":\"continue-attack\",\"version\":\"0.96.0\"}' >&2; exit 0; }; exec \"${PLUGIN_ROOT}/bin/exactory-hook\" codex stop continue-attack",
             "timeout": 30,
             "type": "command"
           }

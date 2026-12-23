@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use exactory_core::assets::build_review_role_prompt;
+use exactory_core::assets::build_review_role_prompt_for_protocol;
 use exactory_core::fs_atomic::compute_sha256_hex;
 pub use exactory_core::review::ACCOUNT_CONTEXT_NOTICE;
 use exactory_core::review::{
@@ -335,8 +335,13 @@ pub async fn run_review_assignment_live(
         .and_then(|rec| rec.get("route_id"))
         .and_then(Value::as_str)
         .and_then(|route_id| build_route_exclusion_matrix(&snap, route_id));
-    let rendered_prompt =
-        build_review_role_prompt(role).map_err(|e| AgentError::InvalidResponse(e.to_string()))?;
+    let review_protocol = snap
+        .get_record("problem_meta", "workspace")
+        .and_then(|meta| meta.get("review_protocol"))
+        .and_then(Value::as_str)
+        .or_else(|| packet.get("review_protocol").and_then(Value::as_str));
+    let rendered_prompt = build_review_role_prompt_for_protocol(role, review_protocol)
+        .map_err(|e| AgentError::InvalidResponse(e.to_string()))?;
     let packet_text = serde_json::to_string_pretty(&packet)
         .map_err(|e| AgentError::InvalidResponse(e.to_string()))?;
 

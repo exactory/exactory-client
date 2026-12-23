@@ -1366,6 +1366,15 @@ pub enum ProblemCommand {
     Report(ResearchJsonMutationArgs),
     /// Record a post-slate search continuation step
     SearchStep(ResearchJsonMutationArgs),
+    /// Record an immutable v8 problem lineage DAG node
+    Lineage(ResearchJsonMutationArgs),
+    /// Record a pre-publication factual correction or suspension against a statement
+    ClaimCorrection(ResearchJsonMutationArgs),
+    /// Emit the read-only exactory-problem-admission-projection-v1 JSON projection
+    Admission {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
     /// Report current milestone, post readiness, and unresolved obligations as JSON. Exit status: 0 when ready is true, 1 when ready is false (including terminal problem_already_posted) or on error
     Readiness,
     /// Record provenance-backed UTF-8 citation metadata (title, authors, year) for an acquired work; export citations.json uses it in place of registry metadata

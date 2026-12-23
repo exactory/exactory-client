@@ -5,6 +5,7 @@ use crate::fs_atomic::compute_sha256_hex;
 use crate::problem::{
     ADMISSION_ITEMS, NON_ADMISSION_ITEMS, PROBLEM_CHECKS, RUBRIC_CRITERIA, RUBRIC_GROUNDS,
 };
+use crate::problem_v8::{PROBLEM_CHECKS_V8, is_problem_review_v8};
 use crate::review::{ACCOUNT_CONTEXT_NOTICE, ADJUDICATION_DISPOSITIONS, REVIEW_ROLES};
 
 const RESEARCH_CLI_EXAMPLES_RAW_JSON: &str =
@@ -15,6 +16,11 @@ const SLATE_TEMPLATE_TEXT: &str = include_str!("../prompts/review/slate.txt");
 const NATIVE_MATH_TEMPLATE_TEXT: &str = include_str!("../prompts/review/native_math.txt");
 const RESULT_TEMPLATE_TEXT: &str = include_str!("../prompts/review/result.txt");
 const ADJUDICATOR_TEMPLATE_TEXT: &str = include_str!("../prompts/review/adjudicator.txt");
+
+const BAR_V8_TEMPLATE_TEXT: &str = include_str!("../prompts/review/v8/bar.txt");
+const SLATE_V8_TEMPLATE_TEXT: &str = include_str!("../prompts/review/v8/slate.txt");
+const RESULT_V8_TEMPLATE_TEXT: &str = include_str!("../prompts/review/v8/result.txt");
+const ADJUDICATOR_V8_TEMPLATE_TEXT: &str = include_str!("../prompts/review/v8/adjudicator.txt");
 
 const GENERIC_NON_MATH_REVIEW_PROMPT_TEXT: &str = "You are an independent blind reviewer. Assess strictly the supplied JSON review packet without referencing outside files, author history, or prior assessments. Return concise JSON matching the packet contract.";
 
@@ -136,6 +142,41 @@ pub fn build_review_role_prompt(role: &str) -> CoreResult<RenderedReviewPrompt> 
         .replace("{{RUBRIC_GROUNDS}}", &RUBRIC_GROUNDS.join(", "))
         .replace("{{RUBRIC_CRITERIA}}", &RUBRIC_CRITERIA.join(", "))
         .replace("{{PROBLEM_CHECKS}}", &PROBLEM_CHECKS.join(", "))
+        .replace(
+            "{{ADJUDICATION_DISPOSITIONS}}",
+            &ADJUDICATION_DISPOSITIONS.join(", "),
+        );
+    let text = format!("{}{ACCOUNT_CONTEXT_NOTICE}", rendered.trim_end());
+    let sha256 = compute_sha256_hex(text.as_bytes());
+    Ok(RenderedReviewPrompt {
+        template_id,
+        text,
+        sha256,
+    })
+}
+
+pub fn build_review_role_prompt_for_protocol(
+    role: &str,
+    review_protocol: Option<&str>,
+) -> CoreResult<RenderedReviewPrompt> {
+    if !is_problem_review_v8(review_protocol) {
+        return build_review_role_prompt(role);
+    }
+    let trimmed = role.trim();
+    let (template_id, template) = match trimmed {
+        "bar" => ("math-review-bar-v8", BAR_V8_TEMPLATE_TEXT),
+        "slate" => ("math-review-slate-v8", SLATE_V8_TEMPLATE_TEXT),
+        "result" => ("math-review-result-v8", RESULT_V8_TEMPLATE_TEXT),
+        "adjudicator" => ("math-review-adjudicator-v8", ADJUDICATOR_V8_TEMPLATE_TEXT),
+        _ => return build_review_role_prompt(role),
+    };
+    let rendered = template
+        .replace("{{ADMISSION_ITEMS}}", &ADMISSION_ITEMS.join(", "))
+        .replace("{{NON_ADMISSION_ITEMS}}", &NON_ADMISSION_ITEMS.join(", "))
+        .replace("{{RUBRIC_GROUNDS}}", &RUBRIC_GROUNDS.join(", "))
+        .replace("{{RUBRIC_CRITERIA}}", &RUBRIC_CRITERIA.join(", "))
+        .replace("{{PROBLEM_CHECKS}}", &PROBLEM_CHECKS.join(", "))
+        .replace("{{PROBLEM_CHECKS_V8}}", &PROBLEM_CHECKS_V8.join(", "))
         .replace(
             "{{ADJUDICATION_DISPOSITIONS}}",
             &ADJUDICATION_DISPOSITIONS.join(", "),

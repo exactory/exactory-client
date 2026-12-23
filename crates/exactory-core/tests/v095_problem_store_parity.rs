@@ -7,10 +7,10 @@ use exactory_core::check::RegistryEndpoints;
 use exactory_core::error::CoreError;
 use exactory_core::math_preflight::{build_expected_math_renderer, check_math_page};
 use exactory_core::problem::{
-    PROBLEM_REVIEW_PROTOCOL_V7, compute_statement_digest, export_problem_bundle_with_kind,
-    init_problem_workspace, record_form_outcome, record_forming_call, record_problem_assessment,
-    record_problem_candidate, record_problem_post_external, record_problem_post_fact,
-    record_problem_statement, record_problem_value,
+    compute_statement_digest, export_problem_bundle_with_kind, init_problem_workspace,
+    record_form_outcome, record_forming_call, record_problem_assessment, record_problem_candidate,
+    record_problem_post_external, record_problem_post_fact, record_problem_statement,
+    record_problem_value,
 };
 use exactory_core::research::{record_literature_search, record_reading, record_reading_batch};
 use exactory_core::review::{
@@ -495,7 +495,10 @@ fn init_problem_workspace_defaults_to_v7_and_slate_strips_self_grades() -> Resul
     let ws = tempdir()?;
     let rev = init_default_problem(ws.path())?;
     let bar_pkt = build_strategy_packet(ws.path(), Some("problem"), "bar", "bar-rev-1", json!({}))?;
-    assert_eq!(bar_pkt["protocol"], PROBLEM_REVIEW_PROTOCOL_V7);
+    assert_eq!(
+        bar_pkt["protocol"],
+        exactory_core::problem::PROBLEM_REVIEW_PROTOCOL_V8
+    );
 
     let missing_v6 = record_problem_candidate(
         ws.path(),
