@@ -1,0 +1,9 @@
+{
+  "entries": [],
+  "schema_version": "exactory-lean-cashout-bundle-v1",
+  "source": {
+    "attack_root_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+    "slug": "empty-cycle-attack",
+    "source_tool": "math_solver"
+  }
+}

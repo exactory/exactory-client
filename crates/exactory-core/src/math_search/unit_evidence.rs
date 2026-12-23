@@ -14,6 +14,9 @@ use sha2::{Digest, Sha256};
 use super::{UNIT_FORMS, is_valid_step_dir_name, require_enum, require_obj, require_str};
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::compute_sha256_hex;
+use crate::lean_cashout::{
+    CashoutUnitKind, CashoutUpstreamReadiness, is_valid_cashout_step_dir, validate_non_blank,
+};
 use crate::store::{
     SEALED_PROBE_MARKER_FILE_NAME, compute_canonical_digest, reject_sealed_path_with_base,
     validate_sha256_hex,
@@ -21,6 +24,78 @@ use crate::store::{
 use crate::validation::{DEFAULT_JSON_MAX_DEPTH, parse_strict_json};
 
 const METADATA_LIMIT: u64 = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnitCashoutProposal {
+    pub unit_kind: CashoutUnitKind,
+    pub statement_summary: String,
+    #[serde(default)]
+    pub step_dir: Option<String>,
+    #[serde(default)]
+    pub module: Option<String>,
+    #[serde(default)]
+    pub declaration_name: Option<String>,
+    #[serde(default)]
+    pub lineage_ids: Vec<String>,
+    #[serde(default)]
+    pub compression_rationale: Option<String>,
+    #[serde(default)]
+    pub upstream_readiness: Option<CashoutUpstreamReadiness>,
+    #[serde(default)]
+    pub unformalized_reason: Option<String>,
+    #[serde(default)]
+    pub expected_verified: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnitLeanCashoutMetadata {
+    pub entries: Vec<UnitCashoutProposal>,
+}
+
+pub fn parse_unit_lean_cashout_metadata(
+    unit: &Value,
+) -> CoreResult<Option<UnitLeanCashoutMetadata>> {
+    let Some(raw) = unit.get("lean_cashout") else {
+        return Ok(None);
+    };
+    let parsed: UnitLeanCashoutMetadata = serde_json::from_value(raw.clone()).map_err(|err| {
+        CoreError::Validation(format!(
+            "invalid_unit_lean_cashout: unit.json 'lean_cashout' rejected: {err}"
+        ))
+    })?;
+    for (idx, entry) in parsed.entries.iter().enumerate() {
+        let label = format!("unit.json lean_cashout.entries[{idx}]");
+        validate_non_blank(
+            &entry.statement_summary,
+            &format!("{label}.statement_summary"),
+        )?;
+        if let Some(ref step) = entry.step_dir
+            && !is_valid_cashout_step_dir(step)
+        {
+            return Err(CoreError::Validation(format!(
+                "invalid_unit_lean_cashout: {label}.step_dir '{step}' is invalid"
+            )));
+        }
+        if let Some(ref m) = entry.module {
+            validate_non_blank(m, &format!("{label}.module"))?;
+        }
+        if let Some(ref d) = entry.declaration_name {
+            validate_non_blank(d, &format!("{label}.declaration_name"))?;
+        }
+        for lid in &entry.lineage_ids {
+            validate_non_blank(lid, &format!("{label}.lineage_ids"))?;
+        }
+        if let Some(ref r) = entry.compression_rationale {
+            validate_non_blank(r, &format!("{label}.compression_rationale"))?;
+        }
+        if let Some(ref reason) = entry.unformalized_reason {
+            validate_non_blank(reason, &format!("{label}.unformalized_reason"))?;
+        }
+    }
+    Ok(Some(parsed))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -375,6 +450,7 @@ fn validate_unit_semantics(unit: &Value, journal: &[Value]) -> CoreResult<()> {
             "form '{form}' forbids 'constructivity' cost"
         )));
     }
+    let _ = parse_unit_lean_cashout_metadata(unit)?;
     Ok(())
 }
 
@@ -400,6 +476,7 @@ fn is_reserved_component(part: &str) -> bool {
             | "verifier"
             | ".verifier"
             | "verified-steps"
+            | "verified-declarations"
             | "verifier-state"
             | "verifier.lock"
             | "step-locks"
@@ -746,6 +823,17 @@ pub fn verify_unit_stamp_read_only(
     unit_num: u64,
     require_full_semantics: bool,
 ) -> CoreResult<VerifiedUnitStamp> {
+    verify_unit_stamp_and_read_metadata_read_only(attack_dir, unit_num, require_full_semantics)
+        .map(|(stamp, _)| stamp)
+}
+
+/// Verify a stamp and return the parsed `unit.json` metadata from the same
+/// confined directory snapshot without modifying files.
+pub fn verify_unit_stamp_and_read_metadata_read_only(
+    attack_dir: &Path,
+    unit_num: u64,
+    require_full_semantics: bool,
+) -> CoreResult<(VerifiedUnitStamp, Value)> {
     let dirs = UnitDirs::open(attack_dir, unit_num)?;
     let stamp = dirs.unit.read_file("check-unit.json").map_err(|e| CoreError::Validation(format!(
         "invalid_unit_stamp: units/{unit_num}/check-unit.json must be a readable regular file: {e}"
@@ -766,16 +854,19 @@ pub fn verify_unit_stamp_read_only(
             "stale_unit_metadata: units/{unit_num}/check-unit.json does not match current unit.json. Re-run check-unit."
         )));
     }
+    let unit = parse_unit(&raw)?;
     let bound = matches!(recorded, ParsedUnitStamp::Extended(_));
     if !bound && !require_full_semantics {
-        return Ok(VerifiedUnitStamp {
-            standing: UnitStampStanding::LegacyMetadataOnly,
-            unit_sha256: digest,
-            evidence_sha256: String::new(),
-            evidence_manifest: Vec::new(),
-        });
+        return Ok((
+            VerifiedUnitStamp {
+                standing: UnitStampStanding::LegacyMetadataOnly,
+                unit_sha256: digest,
+                evidence_sha256: String::new(),
+                evidence_manifest: Vec::new(),
+            },
+            unit,
+        ));
     }
-    let unit = parse_unit(&raw)?;
     if require_full_semantics {
         dirs.validate_inventory()?;
         validate_unit_semantics(&unit, &dirs.read_journal()?)?;
@@ -807,12 +898,15 @@ pub fn verify_unit_stamp_read_only(
     } else {
         UnitStampStanding::LegacyMetadataOnly
     };
-    Ok(VerifiedUnitStamp {
-        standing,
-        unit_sha256: live.unit_sha256,
-        evidence_sha256: live.evidence_sha256,
-        evidence_manifest: live.evidence_manifest,
-    })
+    Ok((
+        VerifiedUnitStamp {
+            standing,
+            unit_sha256: live.unit_sha256,
+            evidence_sha256: live.evidence_sha256,
+            evidence_manifest: live.evidence_manifest,
+        },
+        unit,
+    ))
 }
 
 /// Return the verified attack-relative paths a combined patch must protect.

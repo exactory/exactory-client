@@ -6176,5 +6176,33 @@
       "Synthetic scientific judgments test software contracts only."
     ],
     "source_requests": []
+  },
+  "problem-cashout": {
+    "id": "cashout-1",
+    "entries": [
+      {
+        "entry_id": "lemma-1",
+        "unit_kind": "lemma",
+        "statement_summary": "Baseline arithmetic identity pending formal check.",
+        "subject_statement_id": "statement-1"
+      }
+    ]
+  },
+  "problem-lean-first-audit": {
+    "protocol": "exactory-lean-first-audit-v1",
+    "id": "audit-1",
+    "cashout_record_id": "cashout-1",
+    "cashout_entry_id": "lemma-1",
+    "reviewer_actor_id": "reviewer-independent",
+    "author_actor_id": "author-1",
+    "proposer_actor_id": "proposer-1",
+    "subject_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "formal_artifact_digests": [
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    ],
+    "semantic_correspondence_verdict": "approved",
+    "definition_choices_audit": "Definitions match the intended mathematical class.",
+    "mathlib_convenience_check": "No convenience drift detected.",
+    "contribution_assessment": "Adds verified baseline coverage."
   }
 }

@@ -42,9 +42,11 @@ use crate::validation::{DEFAULT_JSON_MAX_DEPTH, parse_strict_json};
 
 pub mod analytical;
 pub mod budget;
+pub mod cashout_export;
 pub mod catalogue;
 pub mod computation;
 mod controller_v3;
+pub mod lean_declaration;
 pub mod lineage;
 pub mod native_audit;
 pub mod planning;
@@ -3598,7 +3600,7 @@ pub(crate) fn verify_adverse_review_against_attestation_output(
     )
 }
 
-fn is_valid_step_dir_name(step_dir: &str) -> bool {
+pub(crate) fn is_valid_step_dir_name(step_dir: &str) -> bool {
     if step_dir.is_empty() || step_dir.contains('/') || step_dir.contains('\\') {
         return false;
     }
@@ -5656,6 +5658,52 @@ pub(crate) fn verify_authenticated_step_verification_record_in_verifier_dir(
     Ok(())
 }
 
+fn read_verified_step_from_host_ledger(
+    canon_attack_root: &str,
+    receipt_sha256: &str,
+    result_val: &Value,
+    verifier_dir_opt: Option<&Path>,
+) -> CoreResult<Option<Value>> {
+    let standing = result_val
+        .get("verifier_standing")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(base_verifier_dir) =
+        validate_verifier_authority_dir(verifier_dir_opt, &[Path::new(canon_attack_root)], false)?
+    else {
+        return Ok(None);
+    };
+    let authority_dir = if standing == STEP_VERIFIER_STANDING_PRODUCTION {
+        base_verifier_dir
+    } else {
+        base_verifier_dir.join(VERIFIER_SIMULATED_SUBDIR_NAME)
+    };
+    let ledger_dir = authority_dir.join(VERIFIED_STEPS_DIR_NAME);
+    match fs::symlink_metadata(&ledger_dir) {
+        Ok(_) => verify_private_owned_dir_metadata(&ledger_dir, "host verifier ledger directory")?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CoreError::format_io(&ledger_dir, err)),
+    }
+    let canon_ledger_dir =
+        fs::canonicalize(&ledger_dir).map_err(|e| CoreError::format_io(&ledger_dir, e))?;
+    let ledger_key = compute_verifier_ledger_key(canon_attack_root, receipt_sha256)?;
+    let ledger_file_name = format!("{ledger_key}.json");
+    let ledger_path = canon_ledger_dir.join(&ledger_file_name);
+    match fs::symlink_metadata(&ledger_path) {
+        Ok(_) => verify_private_owned_file_metadata(&ledger_path, "host verifier ledger entry")?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CoreError::format_io(&ledger_path, err)),
+    }
+    let ledger_bytes =
+        read_confined_regular_file(&canon_ledger_dir, &ledger_path, &ledger_file_name)?;
+    let ledger_text = String::from_utf8(ledger_bytes).map_err(|e| {
+        CoreError::Validation(format!(
+            "evidence_verifier_record_invalid: host verifier ledger entry invalid UTF-8: {e}"
+        ))
+    })?;
+    parse_strict_json(&ledger_text, DEFAULT_JSON_MAX_DEPTH).map(Some)
+}
+
 fn resolve_verified_step_registry_record(
     attack_root: &Path,
     slug_opt: Option<&str>,
@@ -5666,55 +5714,67 @@ fn resolve_verified_step_registry_record(
     verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<Option<Value>> {
     validate_sha256_hex(receipt_sha256)?;
-    let search_dir = attack_root.join(".search");
-    let search_meta = match fs::symlink_metadata(&search_dir) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(CoreError::format_io(&search_dir, err)),
-    };
-    if search_meta.file_type().is_symlink() || !search_meta.is_dir() {
-        return Err(CoreError::Validation(
-            "evidence_verifier_record_invalid: .search directory is not a confined directory"
-                .into(),
-        ));
-    }
-    let reg_dir = search_dir.join(VERIFIED_STEPS_DIR_NAME);
-    let reg_meta = match fs::symlink_metadata(&reg_dir) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(CoreError::format_io(&reg_dir, err)),
-    };
-    if reg_meta.file_type().is_symlink() || !reg_meta.is_dir() {
-        return Err(CoreError::Validation(
-            "evidence_verifier_record_invalid: .search/verified-steps is not a confined directory"
-                .into(),
-        ));
-    }
-    let canon_reg_dir =
-        fs::canonicalize(&reg_dir).map_err(|e| CoreError::format_io(&reg_dir, e))?;
-    let file_name = format!("{receipt_sha256}.json");
-    let rec_path = canon_reg_dir.join(&file_name);
-    let rec_meta = match fs::symlink_metadata(&rec_path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(CoreError::format_io(&rec_path, err)),
-    };
-    if rec_meta.file_type().is_symlink() || !rec_meta.is_file() {
-        return Err(CoreError::Validation(format!(
-            "evidence_verifier_record_invalid: verifier record '{file_name}' is not a regular file"
-        )));
-    }
-    let bytes = read_confined_regular_file(&canon_reg_dir, &rec_path, &file_name)?;
-    let text = String::from_utf8(bytes).map_err(|err| {
-        CoreError::Validation(format!(
-            "evidence_verifier_record_invalid: verifier record '{file_name}' is invalid UTF-8: {err}"
-        ))
-    })?;
-    let rec = parse_strict_json(&text, DEFAULT_JSON_MAX_DEPTH)?;
     let canon_attack_root = fs::canonicalize(attack_root)
         .unwrap_or_else(|_| attack_root.to_path_buf())
         .display()
         .to_string();
+    let file_name = format!("{receipt_sha256}.json");
+    let search_dir = attack_root.join(".search");
+    let rec = match fs::symlink_metadata(&search_dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // Standalone native attacks without `.search/` rely solely on the host ledger.
+            match read_verified_step_from_host_ledger(
+                &canon_attack_root,
+                receipt_sha256,
+                result_val,
+                verifier_dir_opt,
+            )? {
+                Some(rec) => rec,
+                None => return Ok(None),
+            }
+        }
+        Err(err) => return Err(CoreError::format_io(&search_dir, err)),
+        Ok(search_meta) => {
+            if search_meta.file_type().is_symlink() || !search_meta.is_dir() {
+                return Err(CoreError::Validation(
+                    "evidence_verifier_record_invalid: .search directory is not a confined directory"
+                        .into(),
+                ));
+            }
+            let reg_dir = search_dir.join(VERIFIED_STEPS_DIR_NAME);
+            let reg_meta = match fs::symlink_metadata(&reg_dir) {
+                Ok(m) => m,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(CoreError::format_io(&reg_dir, err)),
+            };
+            if reg_meta.file_type().is_symlink() || !reg_meta.is_dir() {
+                return Err(CoreError::Validation(
+                    "evidence_verifier_record_invalid: .search/verified-steps is not a confined directory"
+                        .into(),
+                ));
+            }
+            let canon_reg_dir =
+                fs::canonicalize(&reg_dir).map_err(|e| CoreError::format_io(&reg_dir, e))?;
+            let rec_path = canon_reg_dir.join(&file_name);
+            let rec_meta = match fs::symlink_metadata(&rec_path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(CoreError::format_io(&rec_path, err)),
+            };
+            if rec_meta.file_type().is_symlink() || !rec_meta.is_file() {
+                return Err(CoreError::Validation(format!(
+                    "evidence_verifier_record_invalid: verifier record '{file_name}' is not a regular file"
+                )));
+            }
+            let bytes = read_confined_regular_file(&canon_reg_dir, &rec_path, &file_name)?;
+            let text = String::from_utf8(bytes).map_err(|err| {
+                CoreError::Validation(format!(
+                    "evidence_verifier_record_invalid: verifier record '{file_name}' is invalid UTF-8: {err}"
+                ))
+            })?;
+            parse_strict_json(&text, DEFAULT_JSON_MAX_DEPTH)?
+        }
+    };
     let receipt_body = result_val
         .get("verification_receipt")
         .filter(|v| v.is_object())

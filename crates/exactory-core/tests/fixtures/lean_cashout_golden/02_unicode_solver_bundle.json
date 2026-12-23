@@ -1,0 +1,135 @@
+{
+  "entries": [
+    {
+      "axiom_status": "standard_only",
+      "cashout_id": "241ff7cff0a9da6c94b594116b6b9920b5bcc93e87330d8234cde4e04686bab3",
+      "compression_rationale": null,
+      "correspondence_attestation_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "kernel": {
+        "declaration_name": "Barriers.Cauchy.zero_weight_obstruction",
+        "lean_program_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "lean_toolchain": "leanprover/lean4:v4.35.0",
+        "material": {
+          "declaration_receipt_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "dependency_closure_digest": "6666666666666666666666666666666666666666666666666666666666666666",
+          "dependency_declarations": [
+            "Finset.sum_const_zero"
+          ],
+          "environment_digest": "7777777777777777777777777777777777777777777777777777777777777777",
+          "lean_file": {
+            "path": "Barriers/Cauchy.lean",
+            "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+          },
+          "mathlib_commit": "0123456789abcdef0123456789abcdef01234567",
+          "mathlib_imports": [
+            "Mathlib.Algebra.BigOperators.Group.Finset"
+          ],
+          "type_digest": "4444444444444444444444444444444444444444444444444444444444444444",
+          "value_digest": "5555555555555555555555555555555555555555555555555555555555555555"
+        },
+        "module": "Barriers.Cauchy",
+        "theorem": {
+          "formal_obligation_expression": "¬ (∀ w : Fin n → ℝ, ∑ i, w i = 0 → 0 < ∑ i, w i)",
+          "formal_semantics_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "formal_target_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "outcome": "obstruction",
+          "receipt_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+          "result_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "step_dir": "step-002"
+        }
+      },
+      "lineage_ids": [],
+      "origins": [
+        {
+          "kind": "declaration",
+          "receipt_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        {
+          "kind": "step",
+          "result_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "step_dir": "step-002"
+        }
+      ],
+      "semantic_correspondence_standing": "review_attested",
+      "statement_summary": "Cauchy-Schwarz barrier fails when Σ wᵢ = 0.",
+      "unformalized_reason": null,
+      "unit_kind": "scoped_obstruction",
+      "upstream_readiness": "library_local",
+      "verification_standing": "lean_kernel_verified"
+    },
+    {
+      "axiom_status": "standard_only",
+      "cashout_id": "780ecf7bdb20ade0aad0ef5f8424ffcacabdd7327ceabcc950be1f69fa91c112",
+      "compression_rationale": "Compresses three spectral bounds into one unified inequality.",
+      "correspondence_attestation_digest": null,
+      "kernel": {
+        "declaration_name": "Unicode.Bounds.alpha_le_beta",
+        "lean_program_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "lean_toolchain": "leanprover/lean4:v4.35.0",
+        "material": {
+          "declaration_receipt_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "dependency_closure_digest": "8888888888888888888888888888888888888888888888888888888888888888",
+          "dependency_declarations": [
+            "Nat.add_comm",
+            "Real.le_refl"
+          ],
+          "environment_digest": "9999999999999999999999999999999999999999999999999999999999999999",
+          "lean_file": {
+            "path": "Bounds/Alpha.lean",
+            "sha256": "5555555555555555555555555555555555555555555555555555555555555555"
+          },
+          "mathlib_commit": "0123456789abcdef0123456789abcdef01234567",
+          "mathlib_imports": [
+            "Mathlib.Data.Real.Basic",
+            "Mathlib.Order.Basic"
+          ],
+          "type_digest": "6666666666666666666666666666666666666666666666666666666666666666",
+          "value_digest": "7777777777777777777777777777777777777777777777777777777777777777"
+        },
+        "module": "Unicode.Bounds",
+        "theorem": {
+          "formal_obligation_expression": "∀ x ∈ ℝ, α ≤ β",
+          "formal_semantics_digest": "4444444444444444444444444444444444444444444444444444444444444444",
+          "formal_target_digest": "3333333333333333333333333333333333333333333333333333333333333333",
+          "outcome": "proof",
+          "receipt_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+          "result_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "step_dir": "step-001"
+        }
+      },
+      "lineage_ids": [
+        "lin-alpha",
+        "lin-beta"
+      ],
+      "origins": [
+        {
+          "evidence_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "kind": "unit",
+          "unit_number": 1,
+          "unit_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "kind": "declaration",
+          "receipt_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        },
+        {
+          "kind": "step",
+          "result_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "step_dir": "step-001"
+        }
+      ],
+      "semantic_correspondence_standing": "direct",
+      "statement_summary": "For all ∀ x ∈ ℝ, α ≤ β holds.\nQuote: \"exact\\path\"\tEnd.",
+      "unformalized_reason": null,
+      "unit_kind": "theorem",
+      "upstream_readiness": "mathlib_candidate",
+      "verification_standing": "lean_kernel_verified"
+    }
+  ],
+  "schema_version": "exactory-lean-cashout-bundle-v1",
+  "source": {
+    "attack_root_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "slug": "unicode-bounds-attack",
+    "source_tool": "math_solver"
+  }
+}

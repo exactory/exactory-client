@@ -3948,3 +3948,22 @@ and `research-query`):
   (`terminal_outcome: "closed_without_open_problem"`).
 - Do not widen a statement, raise a potential grade without new evidence or pose a refused
   statement again to pass a slate. No threshold of "The rubric" changes during the search.
+
+## Granular Lean cashout inventory
+
+Record proposed reusable Lean artifacts as immutable additive
+`problem_lean_cashout` records with `exactory problem cashout --file FILE [--check]`.
+Keep author records limited to proposal metadata and one-way references to
+existing records. Never supply verification, axiom, attestation, kernel,
+dependency, or receipt fields.
+
+For semantic correspondence, definition choices, Mathlib-convenience checks,
+and contribution assessments, record an independent
+`exactory-lean-first-audit-v1` review with
+`exactory problem lean-first-audit --file FILE [--check]`. Keep the reviewer
+actor distinct from both the author and the proposer.
+
+Run `exactory problem cashout-export --dir W --json` to project a read-only
+`exactory-lean-cashout-bundle-v1` bundle. An empty verified inventory is valid,
+including on `closed_without_open_problem` workspaces. Existing `v8` grading,
+admission, and stopping rules stay unchanged.

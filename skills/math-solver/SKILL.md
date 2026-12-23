@@ -725,6 +725,13 @@ A legacy metadata-only stamp cannot establish unchanged evidence. An empty
 array binds no content. Re-run `check-unit` after any metadata or evidence edit
 and before drafting. A unit check grants no controller acceptance.
 
+For granular Lean and Mathlib reuse, run
+`exactory math verify lean-declaration SLUG STEP --module MODULE --declaration NAME`
+for safe definitions and theorems, optionally include author-only
+`lean_cashout` proposal metadata in `units/N/unit.json`, and run the read-only
+`exactory math cashout-export --slug SLUG --json` exporter. An empty verified
+inventory is valid. Existing stopping rules and admission rules stay unchanged.
+
 When the objective is a problem posted in the exactory Mathematics section and the controller has accepted a unit's result through its independent result review, prepare the unit's post under `CASHOUT.md`, section "Preparing a post to a posted problem". The preparation posts nothing; the post follows the user's instruction.
 
 ## Stage 8: write

@@ -264,3 +264,30 @@ The claim follows what the unit's evidence proves, read against the exact posted
 The method follows the unit's evidence, not its form: `written-proof` for a human-readable argument; `counterexample` for an exhibited object with its verification; `computer-assisted` for an argument that depends on an exhaustive or certified computation (a deterministic step with `result.json` status `pass` among the unit's evidence); `formal-proof` for a Lean proof with no separate human-readable argument as the main evidence.
 
 A partial result never resolves the problem.
+
+## Granular Lean and Mathlib cashout inventory
+
+Every attack can record a granular Lean cashout inventory without changing
+existing stopping rules or Stage 7 admission rules. An empty verified inventory
+is valid when an attack finishes or stalls with no verified Lean declarations.
+
+1. Run `exactory math verify lean-declaration SLUG STEP --module MODULE --declaration NAME`
+   for each safe definition or theorem that serves as reusable source material.
+   The command writes an authenticated `exactory-lean-declaration-receipt-v1`
+   record under the external verifier ledger (`verified-declarations/`), and
+   never writes inside `deterministic/STEP/`.
+2. Optionally add a `lean_cashout` object to `units/N/unit.json` with author
+   proposal fields only (`unit_kind`, `statement_summary`, optional `step_dir`,
+   `module`, `declaration_name`, `lineage_ids`, `compression_rationale`,
+   `upstream_readiness`, `unformalized_reason`, `expected_verified`). Never add
+   verification, axiom, attestation, kernel, dependency, or receipt fields to
+   `unit.json`. Independent Lean-first audit attestations live in
+   `problem_lean_first_audit` via `exactory problem lean-first-audit`.
+3. Never list nested `deterministic/STEP/file.lean` paths inside `evidence[]`.
+   List `deterministic/STEP` instead so the step manifest and confined Lean
+   source inventory both stay valid.
+4. Run `exactory math --workspace-root W --attack-root A cashout-export --slug SLUG --json`
+   to emit a read-only `exactory-lean-cashout-bundle-v1` bundle covering
+   evidence-bound units, standalone verified Lean steps, and standalone
+   declaration receipts. Unresolved attacks can export valid bundles without
+   triggering Stage 7 or creating synthetic units.

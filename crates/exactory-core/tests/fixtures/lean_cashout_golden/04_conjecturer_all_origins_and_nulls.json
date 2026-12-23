@@ -1,0 +1,63 @@
+{
+  "entries": [
+    {
+      "axiom_status": null,
+      "cashout_id": "4ad22280a7867730eb9e92cad98536fd139ce629fd54eee7e47fc1035810450d",
+      "compression_rationale": null,
+      "correspondence_attestation_digest": null,
+      "kernel": null,
+      "lineage_ids": [
+        "lin-conj-1"
+      ],
+      "origins": [
+        {
+          "claim_id": "aux-1",
+          "kind": "auxiliary_claim",
+          "value_digest": "5555555555555555555555555555555555555555555555555555555555555555",
+          "value_id": "val-001"
+        },
+        {
+          "kind": "problem_lean_cashout",
+          "record_digest": "4444444444444444444444444444444444444444444444444444444444444444",
+          "record_id": "plc-001"
+        }
+      ],
+      "semantic_correspondence_standing": "requires_review",
+      "statement_summary": "Pending Lean verification: λ₁(G) ≥ c / √d.",
+      "unformalized_reason": null,
+      "unit_kind": "partial_bound",
+      "upstream_readiness": null,
+      "verification_standing": "pending_verification"
+    },
+    {
+      "axiom_status": null,
+      "cashout_id": "4d0c6361744fbf44839e236596c8d8ca5bfc7b8e6189472509472e9c7dd4a3d7",
+      "compression_rationale": null,
+      "correspondence_attestation_digest": null,
+      "kernel": null,
+      "lineage_ids": [
+        "lin-conj-1"
+      ],
+      "origins": [
+        {
+          "acceptance_id": "acc-001",
+          "attempt_digest": "6666666666666666666666666666666666666666666666666666666666666666",
+          "kind": "native_acceptance"
+        }
+      ],
+      "semantic_correspondence_standing": "requires_review",
+      "statement_summary": "Unformalized frontier witness for non-compact manifold.",
+      "unformalized_reason": "Required cohomology library absent from pinned Mathlib commit.",
+      "unit_kind": "counterexample",
+      "upstream_readiness": null,
+      "verification_standing": "unformalized_frontier"
+    }
+  ],
+  "schema_version": "exactory-lean-cashout-bundle-v1",
+  "source": {
+    "event_history_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "source_revision": 42,
+    "source_tool": "math_conjecturer",
+    "workspace_slug": "conj-spectral-2026"
+  }
+}
