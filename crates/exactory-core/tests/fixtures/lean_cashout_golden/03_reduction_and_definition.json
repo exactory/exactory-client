@@ -1,0 +1,111 @@
+{
+  "entries": [
+    {
+      "axiom_status": "standard_only",
+      "cashout_id": "7ed6b89c8a46cc590b3baa53698317f12b622581c408e62ecbf744a73f23de2c",
+      "compression_rationale": "Reduces extremal bound to GoodCone finiteness.",
+      "correspondence_attestation_digest": null,
+      "kernel": {
+        "declaration_name": "Reductions.Main.p_implies_q",
+        "lean_program_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "lean_toolchain": "leanprover/lean4:v4.35.0",
+        "material": {
+          "declaration_receipt_sha256": "9999999999999999999999999999999999999999999999999999999999999999",
+          "dependency_closure_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+          "dependency_declarations": [
+            "Defs.Cone.GoodCone"
+          ],
+          "environment_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+          "lean_file": {
+            "path": "Reductions/Main.lean",
+            "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          },
+          "mathlib_commit": null,
+          "mathlib_imports": [],
+          "type_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "value_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "module": "Reductions.Main",
+        "theorem": {
+          "formal_obligation_expression": "P → Q",
+          "formal_semantics_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "formal_target_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "outcome": "reduction",
+          "receipt_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "result_sha256": "8888888888888888888888888888888888888888888888888888888888888888",
+          "step_dir": "step-red-1"
+        }
+      },
+      "lineage_ids": [
+        "lin-def-1"
+      ],
+      "origins": [
+        {
+          "kind": "declaration",
+          "receipt_sha256": "9999999999999999999999999999999999999999999999999999999999999999"
+        },
+        {
+          "kind": "step",
+          "result_sha256": "8888888888888888888888888888888888888888888888888888888888888888",
+          "step_dir": "step-red-1"
+        }
+      ],
+      "semantic_correspondence_standing": "direct",
+      "statement_summary": "Reduction: P → Q preserves ordered premise list.",
+      "unformalized_reason": null,
+      "unit_kind": "reduction",
+      "upstream_readiness": "exploratory_scratch",
+      "verification_standing": "lean_kernel_verified"
+    },
+    {
+      "axiom_status": "standard_only",
+      "cashout_id": "fc4f4c7f68663a66de688c298fb290c4d2d2c8728d03e27df936e7c2c47743be",
+      "compression_rationale": null,
+      "correspondence_attestation_digest": null,
+      "kernel": {
+        "declaration_name": "Defs.Cone.GoodCone",
+        "lean_program_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "lean_toolchain": "leanprover/lean4:v4.35.0",
+        "material": {
+          "declaration_receipt_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+          "dependency_closure_digest": "6666666666666666666666666666666666666666666666666666666666666666",
+          "dependency_declarations": [
+            "Nat.zero"
+          ],
+          "environment_digest": "7777777777777777777777777777777777777777777777777777777777777777",
+          "lean_file": {
+            "path": "Defs/Cone.lean",
+            "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+          },
+          "mathlib_commit": null,
+          "mathlib_imports": [],
+          "type_digest": "4444444444444444444444444444444444444444444444444444444444444444",
+          "value_digest": "5555555555555555555555555555555555555555555555555555555555555555"
+        },
+        "module": "Defs.Cone",
+        "theorem": null
+      },
+      "lineage_ids": [
+        "lin-def-1"
+      ],
+      "origins": [
+        {
+          "kind": "declaration",
+          "receipt_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+        }
+      ],
+      "semantic_correspondence_standing": "direct",
+      "statement_summary": "Standalone kernel-checked definition: GoodCone(S).",
+      "unformalized_reason": null,
+      "unit_kind": "definition",
+      "upstream_readiness": "library_local",
+      "verification_standing": "lean_kernel_verified"
+    }
+  ],
+  "schema_version": "exactory-lean-cashout-bundle-v1",
+  "source": {
+    "attack_root_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "slug": "defn-and-reduction-attack",
+    "source_tool": "math_solver"
+  }
+}

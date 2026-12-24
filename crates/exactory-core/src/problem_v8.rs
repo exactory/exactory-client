@@ -2056,7 +2056,10 @@ pub fn record_problem_claim_correction(
     )
 }
 
-fn effect_to_correction_status(effect: &str, confirmed: bool) -> CorrectionStandingStatus {
+pub(crate) fn effect_to_correction_status(
+    effect: &str,
+    confirmed: bool,
+) -> CorrectionStandingStatus {
     match effect {
         "factual_correction" => CorrectionStandingStatus::ReassessmentRequired,
         "prior_work_found" => CorrectionStandingStatus::OpennessSuspended,

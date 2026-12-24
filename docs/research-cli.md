@@ -8398,6 +8398,42 @@ top-level `grades` on each active v6 `result` review: missing top-level `grades`
 returns `problem_rubric_review_required`, and invalid top-level `grades` that
 fail `assess_rubric_grades` return `problem_rubric_regrade_required`.
 
+### Granular Lean cashout and Lean-first audit (v0.97.0)
+
+Version `0.97.0` adds declaration-level Lean verification, additive cashout
+proposals, independent `exactory-lean-first-audit-v1` audits, and read-only
+`exactory-lean-cashout-bundle-v1` exporters while keeping `v5` through `v8`
+protocols, prompt templates, `STORE_SCHEMA_VERSION = 2`,
+`REQUIRED_EXPORT_FILES`, and `exactory-problem-admission-projection-v1`
+unchanged.
+
+- `exactory math verify lean-declaration <SLUG> <STEP> --module <MODULE> --declaration <NAME> [--check]`:
+  verifies a single safe `.defnInfo` definition or `.thmInfo` theorem inside
+  the production OS sandbox using `env.getModuleIdxFor?` ownership checks and
+  writes an authenticated `exactory-lean-declaration-receipt-v1` record under
+  the external verifier ledger namespace (`verified-declarations/`). Does not
+  write inside `deterministic/<STEP>/`.
+- `exactory math [--workspace-root <W>] [--attack-root <A>] cashout-export --slug <SLUG> [--json]`:
+  read-only exporter projecting evidence-bound `units/<n>/unit.json`
+  `lean_cashout` proposals, standalone authenticated Lean steps, and
+  standalone declaration receipts into `exactory-lean-cashout-bundle-v1`. Makes
+  zero writes, runs zero Lean commands, initializes no verifier keys, and
+  accepts no caller-selected verifier authority.
+- `exactory problem cashout --file <FILE> [--request-id <ID>] [--expected-revision <REV>] [--check]`:
+  records an immutable additive `problem_lean_cashout` proposal with one-way
+  references to existing records. Rejects author-supplied verification, axiom,
+  attestation, kernel, derived dependency, and receipt fields.
+- `exactory problem lean-first-audit --file <FILE> [--request-id <ID>] [--expected-revision <REV>] [--check]`:
+  records an immutable `exactory-lean-first-audit-v1` audit with independent
+  reviewer actor separation binding `subject_digest` and
+  `formal_artifact_digests`.
+- `exactory problem cashout-export [--dir <W>] [--json]`: read-only exporter
+  projecting `exactory-lean-cashout-bundle-v1` by revalidating authenticated
+  native Lean acceptances and closures. Confirmed factual corrections downgrade
+  `semantic_correspondence_standing` to `requires_review` and clear
+  `correspondence_attestation_digest`. Empty bundles (`entries: []`) are valid,
+  including on `closed_without_open_problem` workspaces.
+
 ### Problem review protocol v8
 
 Since `0.96.0`, new workspaces created with `exactory problem init` default to

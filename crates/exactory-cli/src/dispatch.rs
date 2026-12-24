@@ -2497,11 +2497,62 @@ async fn dispatch_problem(
         return Ok(EXIT_CODE_OK);
     }
 
+    if let ProblemCommand::CashoutExport { dir, json: compact } = action {
+        let ws = resolve_research_root(dir.or(workspace), &ctx.cwd)?;
+        let bundle = exactory_core::problem_lean_cashout::export_problem_cashout_bundle(&ws)?;
+        if compact {
+            write_stdout_line(
+                &exactory_core::lean_cashout::encode_lean_cashout_bundle_canonical(&bundle)?,
+            )?;
+        } else {
+            let val = serde_json::to_value(&bundle).map_err(|e| CoreError::Json(e.to_string()))?;
+            print_json(&val)?;
+        }
+        return Ok(EXIT_CODE_OK);
+    }
+
     let ws = resolve_research_root(workspace, &ctx.cwd)?;
     match action {
         ProblemCommand::Init { .. }
         | ProblemCommand::StageClaimLinks { .. }
-        | ProblemCommand::Admission { .. } => Ok(EXIT_CODE_OK),
+        | ProblemCommand::Admission { .. }
+        | ProblemCommand::CashoutExport { .. } => Ok(EXIT_CODE_OK),
+        ProblemCommand::Cashout(args) => {
+            if args.check {
+                let payload = read_json_payload_file(&args.file)?;
+                print_json(
+                    &exactory_core::problem_lean_cashout::preview_problem_lean_cashout(
+                        &ws, &payload,
+                    )?,
+                )?;
+                Ok(EXIT_CODE_OK)
+            } else {
+                execute_json_mutation(
+                    &ws,
+                    "problem cashout",
+                    args,
+                    exactory_core::problem_lean_cashout::record_problem_lean_cashout,
+                )
+            }
+        }
+        ProblemCommand::LeanFirstAudit(args) => {
+            if args.check {
+                let payload = read_json_payload_file(&args.file)?;
+                print_json(
+                    &exactory_core::problem_lean_cashout::preview_problem_lean_first_audit(
+                        &ws, &payload,
+                    )?,
+                )?;
+                Ok(EXIT_CODE_OK)
+            } else {
+                execute_json_mutation(
+                    &ws,
+                    "problem lean-first-audit",
+                    args,
+                    exactory_core::problem_lean_cashout::record_problem_lean_first_audit,
+                )
+            }
+        }
         ProblemCommand::Lineage(args) => {
             if args.check {
                 let payload = read_json_payload_file(&args.file)?;
@@ -2818,6 +2869,24 @@ async fn dispatch_math(
         MathCommand::Audit { args } => {
             dispatch_math_audit(&attack_root, workspace_root.as_deref(), args)
         }
+        MathCommand::CashoutExport {
+            slug,
+            json: compact,
+        } => {
+            let bundle = exactory_core::math_search::cashout_export::export_math_cashout_bundle(
+                &root, &slug,
+            )?;
+            if compact {
+                write_stdout_line(
+                    &exactory_core::lean_cashout::encode_lean_cashout_bundle_canonical(&bundle)?,
+                )?;
+            } else {
+                let val =
+                    serde_json::to_value(&bundle).map_err(|e| CoreError::Json(e.to_string()))?;
+                print_json(&val)?;
+            }
+            Ok(EXIT_CODE_OK)
+        }
         MathCommand::Fail {
             slug,
             strategy,
@@ -2872,6 +2941,26 @@ async fn dispatch_math(
             }
         },
         MathCommand::Verify { action: sub } => {
+            if let MathVerifyCommand::LeanDeclaration {
+                slug,
+                step_dir,
+                module,
+                declaration,
+                check,
+            } = sub
+            {
+                refuse_math_check(check, "verify lean-declaration")?;
+                let res = exactory_core::math_search::lean_declaration::verify_lean_declaration(
+                    &root,
+                    &slug,
+                    &step_dir,
+                    &module,
+                    &declaration,
+                )
+                .await?;
+                print_json(&res)?;
+                return Ok(EXIT_CODE_OK);
+            }
             let (slug, step_dir, kind, label, check) = match sub {
                 MathVerifyCommand::Lean {
                     slug,
@@ -2889,6 +2978,11 @@ async fn dispatch_math(
                     "verify certificate",
                     check,
                 ),
+                MathVerifyCommand::LeanDeclaration { .. } => {
+                    return Err(CoreError::Validation(
+                        "unexpected lean-declaration dispatch branch".into(),
+                    ));
+                }
             };
             refuse_math_check(check, label)?;
             let res = verify_attack_step(&root, &slug, &step_dir, kind).await?;

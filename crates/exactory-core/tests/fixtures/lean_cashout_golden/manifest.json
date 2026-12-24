@@ -1,0 +1,78 @@
+{
+  "canonicalization": "sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False,no_floats",
+  "fixtures": [
+    {
+      "canonical_utf8_byte_length": 220,
+      "canonical_utf8_sha256": "d8fba07683d9283128c0f3f1f636b7b0cf8568973d5246c2f5fc84c8f32625cb",
+      "coverage_tags": [
+        "empty_bundle",
+        "math_solver"
+      ],
+      "entry_cashout_ids": [],
+      "filename": "01_empty_bundle.json",
+      "schema_version": "exactory-lean-cashout-bundle-v1",
+      "source_tool": "math_solver"
+    },
+    {
+      "canonical_utf8_byte_length": 4906,
+      "canonical_utf8_sha256": "e1837d39196bd590c3cc2480a44409b195188712089ef81999d48b3ad1e8dd12",
+      "coverage_tags": [
+        "unicode_math",
+        "escaped_chars",
+        "unit_origin",
+        "step_origin",
+        "declaration_origin",
+        "mathlib_commit",
+        "scoped_obstruction",
+        "review_attested",
+        "empty_lineage_ids"
+      ],
+      "entry_cashout_ids": [
+        "241ff7cff0a9da6c94b594116b6b9920b5bcc93e87330d8234cde4e04686bab3",
+        "780ecf7bdb20ade0aad0ef5f8424ffcacabdd7327ceabcc950be1f69fa91c112"
+      ],
+      "filename": "02_unicode_solver_bundle.json",
+      "schema_version": "exactory-lean-cashout-bundle-v1",
+      "source_tool": "math_solver"
+    },
+    {
+      "canonical_utf8_byte_length": 3771,
+      "canonical_utf8_sha256": "f7af3bf2e8f3e1dc551033be611dd6faf3b952eb7493dc793e73d943217ed5a2",
+      "coverage_tags": [
+        "standalone_definition",
+        "reduction",
+        "null_theorem",
+        "null_mathlib_commit"
+      ],
+      "entry_cashout_ids": [
+        "7ed6b89c8a46cc590b3baa53698317f12b622581c408e62ecbf744a73f23de2c",
+        "fc4f4c7f68663a66de688c298fb290c4d2d2c8728d03e27df936e7c2c47743be"
+      ],
+      "filename": "03_reduction_and_definition.json",
+      "schema_version": "exactory-lean-cashout-bundle-v1",
+      "source_tool": "math_solver"
+    },
+    {
+      "canonical_utf8_byte_length": 1710,
+      "canonical_utf8_sha256": "dd7b0bf1dc5f427bdbd1126f8a83b6d67311f77d5b205c53f4f4394c67b6b1ec",
+      "coverage_tags": [
+        "math_conjecturer",
+        "problem_lean_cashout_origin",
+        "native_acceptance_origin",
+        "auxiliary_claim_origin",
+        "pending_verification",
+        "unformalized_frontier",
+        "null_fields",
+        "unicode_math"
+      ],
+      "entry_cashout_ids": [
+        "4ad22280a7867730eb9e92cad98536fd139ce629fd54eee7e47fc1035810450d",
+        "4d0c6361744fbf44839e236596c8d8ca5bfc7b8e6189472509472e9c7dd4a3d7"
+      ],
+      "filename": "04_conjecturer_all_origins_and_nulls.json",
+      "schema_version": "exactory-lean-cashout-bundle-v1",
+      "source_tool": "math_conjecturer"
+    }
+  ],
+  "schema_version": "exactory-lean-cashout-bundle-v1"
+}

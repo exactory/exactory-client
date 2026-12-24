@@ -1370,6 +1370,18 @@ pub enum ProblemCommand {
     Lineage(ResearchJsonMutationArgs),
     /// Record a pre-publication factual correction or suspension against a statement
     ClaimCorrection(ResearchJsonMutationArgs),
+    /// Record an immutable additive problem_lean_cashout proposal record
+    Cashout(ResearchJsonMutationArgs),
+    /// Record an immutable exactory-lean-first-audit-v1 review record
+    LeanFirstAudit(ResearchJsonMutationArgs),
+    /// Emit a read-only exactory-lean-cashout-bundle-v1 JSON bundle
+    CashoutExport {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Print compact canonical JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Emit the read-only exactory-problem-admission-projection-v1 JSON projection
     Admission {
         #[arg(long)]
@@ -1718,6 +1730,14 @@ pub enum MathCommand {
         #[command(flatten)]
         args: MathAuditArgs,
     },
+    /// Export a read-only exactory-lean-cashout-bundle-v1 JSON bundle for an attack
+    CashoutExport {
+        #[arg(long)]
+        slug: String,
+        /// Print compact canonical JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Record a failed strategy in preconditions.json at the current move count
     ///
     /// The failure resets the consecutive failure count without refunding moves.
@@ -1961,6 +1981,17 @@ pub enum MathVerifyCommand {
     Lean {
         slug: String,
         step_dir: String,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Verify a single Lean definition or theorem declaration and issue a declaration receipt
+    LeanDeclaration {
+        slug: String,
+        step_dir: String,
+        #[arg(long)]
+        module: String,
+        #[arg(long)]
+        declaration: String,
         #[arg(long)]
         check: bool,
     },
