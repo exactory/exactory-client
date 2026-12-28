@@ -1631,3 +1631,165 @@ fn blocks_security_review_shell_path_symlink_and_comment_bypasses() -> Result<()
     assert!(!claude_text.contains("codex/README.md"));
     Ok(())
 }
+
+#[test]
+fn allows_host_plan_transition_and_ui_control_tools_through_guard_attack_files()
+-> Result<(), Box<dyn Error>> {
+    let ws = tempdir()?;
+    let managed = make_managed_search_root(ws.path())?;
+    let protected_args = json!({
+        "plan": "Inspect .exactory/study.json, attack/.search/tree.json, and final/report.md"
+    });
+
+    // Antigravity: allow plan-mode and UI control tools with protected-path args, null/omitted args, and inside managed root.
+    for name in [
+        "enter_plan_mode",
+        "exit_plan_mode",
+        "ask_question",
+        "update_steps",
+    ] {
+        for payload in [
+            json!({
+                "cwd": ws.path(),
+                "conversationId": "conv-plan",
+                "hookEventName": "PreToolUse",
+                "toolCall": { "name": name, "args": protected_args }
+            }),
+            json!({
+                "cwd": managed,
+                "conversationId": "conv-plan",
+                "hookEventName": "PreToolUse",
+                "toolCall": { "name": name, "args": Value::Null }
+            }),
+            json!({
+                "cwd": managed,
+                "conversationId": "conv-plan",
+                "hookEventName": "PreToolUse",
+                "toolCall": { "name": name }
+            }),
+        ] {
+            let response = execute_plugin_hook(
+                PluginHost::Antigravity,
+                HookEvent::PreToolUse,
+                HookTarget::GuardAttackFiles,
+                None,
+                &payload.to_string(),
+            );
+            assert_eq!(response.exit_code, 0, "antigravity {name} {payload}");
+            assert!(
+                response.stderr.is_none(),
+                "unexpected stderr for {name}: {:?}",
+                response.stderr
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(
+                    response.stdout.as_deref().ok_or("missing allow stdout")?
+                )?,
+                json!({"decision": "allow"}),
+                "expected allow for antigravity {name}"
+            );
+        }
+    }
+
+    // Claude Code: allow plan-mode, question, and session task/todo tools.
+    for name in [
+        "EnterPlanMode",
+        "ExitPlanMode",
+        "AskUserQuestion",
+        "TodoRead",
+        "TodoWrite",
+        "TaskCreate",
+        "TaskUpdate",
+        "TaskList",
+        "TaskGet",
+    ] {
+        for cwd in [ws.path(), managed.as_path()] {
+            let payload = json!({
+                "cwd": cwd,
+                "hook_event_name": "PreToolUse",
+                "tool_name": name,
+                "tool_input": protected_args
+            });
+            let response = execute_plugin_hook(
+                PluginHost::Claude,
+                HookEvent::PreToolUse,
+                HookTarget::GuardAttackFiles,
+                None,
+                &payload.to_string(),
+            );
+            assert_eq!(response.exit_code, 0, "claude {name}");
+            assert!(
+                response.stdout.is_none() && response.stderr.is_none(),
+                "expected allow for claude {name}: {response:?}"
+            );
+        }
+    }
+
+    // Codex: allow update_plan and request_user_input (both bare and functions.* forms).
+    for name in [
+        "update_plan",
+        "functions.update_plan",
+        "request_user_input",
+        "functions.request_user_input",
+    ] {
+        for cwd in [ws.path(), managed.as_path()] {
+            let payload = json!({
+                "cwd": cwd,
+                "hook_event_name": "PreToolUse",
+                "tool_name": name,
+                "tool_input": protected_args
+            });
+            let response = execute_plugin_hook(
+                PluginHost::Codex,
+                HookEvent::PreToolUse,
+                HookTarget::GuardAttackFiles,
+                None,
+                &payload.to_string(),
+            );
+            assert_eq!(response.exit_code, 0, "codex {name}");
+            assert!(
+                response.stdout.is_none() && response.stderr.is_none(),
+                "expected allow for codex {name}: {response:?}"
+            );
+        }
+    }
+
+    // Negative fail-closed cases stay denied on all three hosts.
+    for name in [
+        "manage_task",
+        "call_mcp_tool",
+        "invoke_subagent",
+        "run_workflow",
+        "CustomPatchTool",
+    ] {
+        let diag = check_pre_tool_denial(
+            PluginHost::Antigravity,
+            HookTarget::GuardAttackFiles,
+            json!({
+                "cwd": ws.path(),
+                "toolCall": { "name": name, "args": protected_args }
+            }),
+            "policy_denial",
+        )?;
+        assert_eq!(diag["rule"], "guard-attack-files");
+    }
+    for (host, name) in [
+        (PluginHost::Claude, "Skill"),
+        (PluginHost::Claude, "Agent"),
+        (PluginHost::Claude, "CustomPatchTool"),
+        (PluginHost::Codex, "CustomPatchTool"),
+    ] {
+        let diag = check_pre_tool_denial(
+            host,
+            HookTarget::GuardAttackFiles,
+            json!({
+                "cwd": ws.path(),
+                "tool_name": name,
+                "tool_input": protected_args
+            }),
+            "policy_denial",
+        )?;
+        assert_eq!(diag["rule"], "guard-attack-files");
+    }
+    Ok(())
+}

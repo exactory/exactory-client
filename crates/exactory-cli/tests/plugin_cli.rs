@@ -555,3 +555,69 @@ fn generates_and_checks_twenty_nine_files_without_touching_checkout() -> Result<
     assert!(!wrapper.exists());
     Ok(())
 }
+
+#[test]
+fn allows_antigravity_exit_plan_mode_via_hook_cli_and_denies_unsupported_tool()
+-> Result<(), Box<dyn Error>> {
+    let ws = tempdir()?;
+    let hook = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin/exactory-hook");
+    let allow_payload = json!({
+        "cwd": ws.path(),
+        "conversationId": "conv-plan",
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "name": "exit_plan_mode",
+            "args": { "plan": "Review .exactory/study.json and final/report.md" }
+        }
+    })
+    .to_string();
+
+    for wrapper in [false, true] {
+        let mut cmd = if wrapper {
+            let mut cmd = Command::new(&hook);
+            cmd.env("EXACTORY_BIN", assert_cmd::cargo::cargo_bin!("exactory"))
+                .args(["antigravity", "pre-tool-use", "guard-attack-files"]);
+            cmd
+        } else {
+            let mut cmd = make_exactory_cmd()?;
+            cmd.args(build_hook_args(
+                "antigravity",
+                "pre-tool-use",
+                "guard-attack-files",
+            ));
+            cmd
+        };
+        let out = cmd
+            .current_dir(ws.path())
+            .write_stdin(allow_payload.clone())
+            .output()?;
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty(), "unexpected stderr: {:?}", out.stderr);
+        let parsed: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(parsed, json!({"decision": "allow"}));
+    }
+
+    let deny_payload = json!({
+        "cwd": ws.path(),
+        "conversationId": "conv-plan",
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "name": "CustomPatchTool",
+            "args": { "target": ".exactory/study.json" }
+        }
+    })
+    .to_string();
+    let denied = make_exactory_cmd()?
+        .current_dir(ws.path())
+        .args(build_hook_args(
+            "antigravity",
+            "pre-tool-use",
+            "guard-attack-files",
+        ))
+        .write_stdin(deny_payload)
+        .output()?;
+    check_host_denial(&denied, "antigravity")?;
+    let diagnostic = check_hook_diagnostic(&denied, "antigravity", "policy_denial")?;
+    assert_eq!(diagnostic["rule"], "guard-attack-files");
+    Ok(())
+}
