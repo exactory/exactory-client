@@ -89,7 +89,7 @@ The wrapper runs `exactory plugin hook --host antigravity ...` synchronously wit
 - Read the `PreToolUse` JSON decision. Antigravity receives `allow` or
   `deny` on stdout. A policy refusal, missing binary or malformed JSON
   can return a denial with exit 0.
-- The `GuardAttackFiles` `PreToolUse` hook enforces direct file-tool writes and structured shell/interpreter screening for `.exactory/` and managed attack records, while allowing read-only version probes, plain listing globs, and null/fd redirections (`2>/dev/null`, `>&1`). It is a policy screen rather than an OS sandbox; untrusted child processes remain confined by the staging/execution environment and workspace integrity checks.
+- The `GuardAttackFiles` `PreToolUse` hook enforces direct file-tool writes and structured shell/interpreter screening for `.exactory/` and managed attack records. It allows read-only version probes, plain listing globs, null/fd redirections (`2>/dev/null`, `>&1`), and non-writing host plan-mode and UI control tools (`enter_plan_mode`, `exit_plan_mode`, `ask_question`, `update_steps`). Mutating, subagent, MCP, and unknown tools remain fail-closed. It is a policy screen rather than an OS sandbox, so untrusted child processes remain confined by the staging/execution environment and workspace integrity checks.
 - The `agy plugin disable exactory` command turns off the plugin and keeps its files on disk.
 - The `PostToolUse` hook queues `.bib` advisories under `<artifactDirectoryPath>/scratch/exactory-advisories/`, and `PreInvocation` flushes them.
 - If `fullyIdle` is `false` or `terminationReason` is terminal or canceled, the `Stop` hook bypasses continuation.
