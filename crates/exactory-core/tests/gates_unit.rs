@@ -928,3 +928,196 @@ mod unit_flow {
         Ok(())
     }
 }
+
+#[test]
+fn allows_non_writing_control_tools_and_keeps_mutating_or_unknown_tools_fail_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    use exactory_core::gates::{evaluate_attack_files_gate, is_read_only_fallback_action};
+    use exactory_core::math_search::{SearchCommandRequest, execute_search_command};
+    use serde_json::json;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().canonicalize()?;
+    init_study_workspace(&ws, "plan-mode-study", None)?;
+    let managed = ws.join("attack");
+    std::fs::create_dir_all(&managed)?;
+    execute_search_command(
+        &managed,
+        &SearchCommandRequest {
+            command: "init",
+            target: None,
+            spec: json!({
+                "schema_version": 1,
+                "original_claim": {
+                    "statement": "For all n >= 1, P(n)",
+                    "quantifiers": ["forall n >= 1"],
+                    "assumption_ids": ["A1"],
+                    "proof_policy": "reviewed",
+                    "scope": {"kind": "named", "name": "plan_lemma"}
+                },
+                "assumption_ids": ["A1"],
+                "root_obligation": "obligation-000001",
+                "root_attack_slug": "demo",
+                "requested_outcome": "proof",
+                "proof_policy": "reviewed",
+                "required_deliverables": ["proof.tex"],
+                "resource_policy": {"max_total_moves": 24, "max_total_runs": 10, "max_workers": 1}
+            }),
+            workspace_root: Some(&ws),
+            expected_revision: None,
+            request_id: Some("plan-init"),
+            is_check: false,
+        },
+    )?;
+
+    let protected_payload = json!({
+        "plan": "Inspect .exactory/store-v2.json, attack/.search/tree.json, final/report.md, journal.jsonl, and verifier-key-v1.bin."
+    })
+    .to_string();
+
+    let allowed_control_tools = [
+        // Antigravity
+        "enter_plan_mode",
+        "exit_plan_mode",
+        "ask_question",
+        "update_steps",
+        // Claude Code
+        "EnterPlanMode",
+        "ExitPlanMode",
+        "AskUserQuestion",
+        "TodoRead",
+        "TodoWrite",
+        "TaskCreate",
+        "TaskUpdate",
+        "TaskList",
+        "TaskGet",
+        // Codex
+        "update_plan",
+        "functions.update_plan",
+        "request_user_input",
+        "functions.request_user_input",
+    ];
+    for name in allowed_control_tools {
+        let protected_action = ToolAction::Other {
+            name: name.to_string(),
+            raw_input: protected_payload.clone(),
+        };
+        let empty_action = ToolAction::Other {
+            name: name.to_string(),
+            raw_input: "{}".to_string(),
+        };
+        assert!(
+            is_read_only_fallback_action(&protected_action),
+            "expected read-only fallback true for {name}"
+        );
+        assert_eq!(
+            evaluate_attack_files_gate(&ws, &protected_action),
+            GateDecision::Allow,
+            "expected attack-files allow outside managed root for {name}"
+        );
+        assert_eq!(
+            evaluate_pre_tool_gate(&ws, &protected_action),
+            GateDecision::Allow,
+            "expected pre-tool allow outside managed root for {name}"
+        );
+        assert_eq!(
+            evaluate_attack_files_gate(&managed, &empty_action),
+            GateDecision::Allow,
+            "expected attack-files allow inside managed root for {name}"
+        );
+    }
+
+    let denied_tools = [
+        "manage_task",
+        "run_workflow",
+        "invoke_subagent",
+        "define_subagent",
+        "manage_subagents",
+        "send_message",
+        "swarm",
+        "schedule",
+        "call_mcp_tool",
+        "list_resources",
+        "read_resource",
+        "generate_image",
+        "Agent",
+        "Task",
+        "TaskOutput",
+        "TaskStop",
+        "Skill",
+        "CronCreate",
+        "CronDelete",
+        "Artifact",
+        "CodeHost",
+        "CustomPatchTool",
+        "mcp_filesystem_write",
+        "Exit_Plan_Mode",
+        "EXIT_PLAN_MODE",
+        "exit_plan_mode_v2",
+        "my_exit_plan_mode",
+        "functions.exit_plan_mode",
+        "functions.CustomTool",
+    ];
+    for name in denied_tools {
+        let protected_action = ToolAction::Other {
+            name: name.to_string(),
+            raw_input: protected_payload.clone(),
+        };
+        let empty_action = ToolAction::Other {
+            name: name.to_string(),
+            raw_input: "{}".to_string(),
+        };
+        assert!(
+            !is_read_only_fallback_action(&protected_action),
+            "expected read-only fallback false for {name}"
+        );
+        assert!(
+            matches!(
+                evaluate_attack_files_gate(&ws, &protected_action),
+                GateDecision::Deny { rule, .. } if rule == "guard-attack-files"
+            ),
+            "expected protected-path deny for {name}"
+        );
+        assert!(
+            matches!(
+                evaluate_attack_files_gate(&managed, &empty_action),
+                GateDecision::Deny { rule, .. } if rule == "guard-attack-files"
+            ),
+            "expected managed-tree deny for {name}"
+        );
+    }
+
+    // Corrupt math-search.json still permits non-writing control tools so the agent can exit plan mode or ask the user.
+    let registry = ws.join(".exactory/math-search.json");
+    std::fs::remove_file(&registry)?;
+    std::fs::write(&registry, b"{corrupt json")?;
+    for name in [
+        "exit_plan_mode",
+        "ask_question",
+        "ExitPlanMode",
+        "update_plan",
+    ] {
+        assert_eq!(
+            evaluate_attack_files_gate(
+                &ws,
+                &ToolAction::Other {
+                    name: name.to_string(),
+                    raw_input: protected_payload.clone(),
+                },
+            ),
+            GateDecision::Allow,
+            "expected allow with corrupt registry for {name}"
+        );
+    }
+    assert!(matches!(
+        evaluate_attack_files_gate(
+            &ws,
+            &ToolAction::Other {
+                name: "CustomPatchTool".to_string(),
+                raw_input: "{}".to_string(),
+            },
+        ),
+        GateDecision::Deny { rule, .. } if rule.code == "registry_verification_failed"
+    ));
+    Ok(())
+}
