@@ -346,6 +346,35 @@ const READ_ONLY_TOOL_NAMES: &[&str] = &[
     "ToolSearch",
 ];
 
+// Host session, plan-mode, and UI control tools that perform no filesystem
+// writes, no shell execution, and no host file reads.
+const NON_WRITING_CONTROL_TOOL_NAMES: &[&str] = &[
+    // Antigravity
+    "enter_plan_mode",
+    "exit_plan_mode",
+    "ask_question",
+    "update_steps",
+    // Claude Code
+    "EnterPlanMode",
+    "ExitPlanMode",
+    "AskUserQuestion",
+    "TodoRead",
+    "TodoWrite",
+    "TaskCreate",
+    "TaskUpdate",
+    "TaskList",
+    "TaskGet",
+    // Codex
+    "update_plan",
+    "functions.update_plan",
+    "request_user_input",
+    "functions.request_user_input",
+];
+
+fn is_non_writing_tool_name(name: &str) -> bool {
+    READ_ONLY_TOOL_NAMES.contains(&name) || NON_WRITING_CONTROL_TOOL_NAMES.contains(&name)
+}
+
 fn get_deny_regexes() -> &'static Vec<(Result<Regex, String>, &'static str)> {
     static COMPILED: OnceLock<Vec<(Result<Regex, String>, &'static str)>> = OnceLock::new();
     COMPILED.get_or_init(|| {
@@ -3669,7 +3698,7 @@ pub fn is_read_only_fallback_action(action: &ToolAction) -> bool {
         ToolAction::ReadFile { .. } | ToolAction::ListDir { .. } | ToolAction::LoadSkill { .. } => {
             true
         }
-        ToolAction::Other { name, .. } => READ_ONLY_TOOL_NAMES.contains(&name.as_str()),
+        ToolAction::Other { name, .. } => is_non_writing_tool_name(name),
         ToolAction::RunCommand { command } => {
             if command.trim().is_empty()
                 || command
@@ -3866,7 +3895,7 @@ pub fn evaluate_attack_files_gate_with_plugin_root(
                 .unwrap_or(GateDecision::Allow)
         }
         ToolAction::Other { name, raw_input } => {
-            if READ_ONLY_TOOL_NAMES.contains(&name.as_str()) {
+            if is_non_writing_tool_name(name) {
                 return GateDecision::Allow;
             }
             let state = match discover_registries_strict(cwd, &[]) {

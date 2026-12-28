@@ -1088,7 +1088,9 @@ fn allows_non_writing_control_tools_and_keeps_mutating_or_unknown_tools_fail_clo
     }
 
     // Corrupt math-search.json still permits non-writing control tools so the agent can exit plan mode or ask the user.
-    std::fs::write(ws.join(".exactory/math-search.json"), b"{corrupt json")?;
+    let registry = ws.join(".exactory/math-search.json");
+    std::fs::remove_file(&registry)?;
+    std::fs::write(&registry, b"{corrupt json")?;
     for name in [
         "exit_plan_mode",
         "ask_question",
